@@ -16,12 +16,14 @@ pub mod goto;
 pub mod ime;
 pub mod lineindex;
 pub mod open;
+pub mod piecetable;
 pub mod scroll;
 pub mod selection;
 pub mod source;
 pub mod status;
 pub mod text;
 pub mod theme;
+pub mod undo;
 pub mod view;
 
 #[cfg(test)]
