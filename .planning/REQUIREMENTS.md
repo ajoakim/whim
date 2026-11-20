@@ -23,7 +23,7 @@ Requirements for initial release. Each maps to roadmap phases.
 - [ ] **EDIT-02**: User can cut and paste text (with a size cap/warning for huge clipboard operations)
 - [x] **EDIT-10**: User can select text with mouse and keyboard and copy it in the read-only viewer (with a size cap/warning for huge selections)
 - [x] **EDIT-03**: User can undo and redo edits; undo history is bounded so memory does not grow without limit
-- [ ] **EDIT-04**: User can type using OS input methods (IME) for CJK and other composed scripts
+- [x] **EDIT-04**: User can type using OS input methods (IME) for CJK and other composed scripts
 - [x] **EDIT-05**: User can toggle word wrap (automatically disabled on huge files, with a notice)
 - [x] **EDIT-06**: User can toggle line numbers
 
@@ -59,7 +59,7 @@ Requirements for initial release. Each maps to roadmap phases.
 ### Hex (HEX)
 
 - [x] **HEX-01**: User can view any file (including huge ones) in a hex view with offset, hex and ASCII columns
-- [ ] **HEX-02**: User can overwrite individual bytes in the hex view and save
+- [x] **HEX-02**: User can overwrite individual bytes in the hex view and save
 - [x] **HEX-03**: User can jump to an offset in hex view
 - [x] **HEX-04**: Switching between text and hex view keeps the same byte position, and both views share one undo history
 - [x] **HEX-05**: Binary files open as text, with a banner offering to switch to hex (never auto-switches)
@@ -168,8 +168,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | EDIT-01 | Phase 3 | Complete |
 | EDIT-02 | Phase 3 | Pending |
 | EDIT-03 | Phase 3 | Complete |
-| EDIT-04 | Phase 3 | Pending |
-| HEX-02 | Phase 3 | Pending |
+| EDIT-04 | Phase 3 | Complete |
+| HEX-02 | Phase 3 | Complete |
 | HEX-04 | Phase 3 | Complete |
 | SAVE-01 | Phase 4 | Pending |
 | SAVE-02 | Phase 4 | Pending |
