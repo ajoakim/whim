@@ -20,7 +20,7 @@ Requirements for initial release. Each maps to roadmap phases.
 ### Editing (EDIT)
 
 - [x] **EDIT-01**: User can insert, delete and replace text anywhere in a file of any size
-- [ ] **EDIT-02**: User can cut and paste text (with a size cap/warning for huge clipboard operations)
+- [x] **EDIT-02**: User can cut and paste text (with a size cap/warning for huge clipboard operations)
 - [x] **EDIT-10**: User can select text with mouse and keyboard and copy it in the read-only viewer (with a size cap/warning for huge selections)
 - [x] **EDIT-03**: User can undo and redo edits; undo history is bounded so memory does not grow without limit
 - [x] **EDIT-04**: User can type using OS input methods (IME) for CJK and other composed scripts
@@ -166,7 +166,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | UI-01 | Phase 2 | Complete |
 | UI-05 | Phase 2 | Complete |
 | EDIT-01 | Phase 3 | Complete |
-| EDIT-02 | Phase 3 | Pending |
+| EDIT-02 | Phase 3 | Complete |
 | EDIT-03 | Phase 3 | Complete |
 | EDIT-04 | Phase 3 | Complete |
 | HEX-02 | Phase 3 | Complete |

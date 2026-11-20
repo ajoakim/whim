@@ -8,10 +8,13 @@ use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, ViewMode};
 use crate::goto;
 use crate::lineindex::Exactness;
 use crate::open::{self, OpenResult};
-use crate::source::EolKind;
+use crate::selection::Selection;
+use crate::source::{EolKind, TextSource, read_clamped};
 use crate::status::{self, Status, StatusCtx, copy_size_text};
 use crate::theme;
-use crate::view::textview::TextViewCtx;
+use crate::undo::EditOrigin;
+use crate::view::hexview::HexEditIntent;
+use crate::view::textview::{TextEditIntent, TextViewCtx};
 use eframe::egui::{
     self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, Stroke, vec2,
 };
@@ -20,6 +23,13 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 const NOTICE_TTL: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Debug)]
+enum PendingClipboardOp {
+    Copy(CopyKind),
+    Cut(std::ops::Range<u64>),
+    Paste(String),
+}
 
 pub struct WhimApp {
     doc: Option<Doc>,
@@ -31,6 +41,8 @@ pub struct WhimApp {
     copy_gen: u64,
     copying_label: Option<String>,
     copy_dialog: CopyDialog,
+    pending_clip_op: Option<PendingClipboardOp>,
+    active_cut_range: Option<std::ops::Range<u64>>,
     status: Status,
     goto_visible: bool,
     goto_input: String,
@@ -62,6 +74,8 @@ impl WhimApp {
             copy_gen: 0,
             copying_label: None,
             copy_dialog: CopyDialog::default(),
+            pending_clip_op: None,
+            active_cut_range: None,
             status: Status::new(),
             goto_visible: false,
             goto_input: String::new(),
@@ -94,18 +108,32 @@ impl WhimApp {
         ));
     }
 
-    fn start_copy(&mut self, ctx: &egui::Context, kind: CopyKind) {
+    fn new_empty_doc(&mut self) {
+        self.pending_open = None;
+        self.open_error = None;
+        self.status.clear();
+        self.open_gen = self.open_gen.wrapping_add(1);
+        self.doc = Some(Doc::new_empty(self.open_gen));
+    }
+
+    fn start_copy(
+        &mut self,
+        ctx: &egui::Context,
+        kind: CopyKind,
+        cut_range: Option<std::ops::Range<u64>>,
+    ) {
         let Some(doc) = self.doc.as_mut() else {
             return;
         };
         if doc.sel.is_empty() {
             return;
         }
-        let range = doc.sel.range();
+        let range = cut_range.clone().unwrap_or_else(|| doc.sel.range());
         let snap = doc.buffer.snapshot();
         self.copy_gen = self.copy_gen.wrapping_add(1);
         let generation = self.copy_gen;
         let ctx_c = ctx.clone();
+        self.active_cut_range = cut_range;
         doc.copy_job = Some(spawn_copy(
             generation,
             Box::new(snap),
@@ -129,12 +157,171 @@ impl WhimApp {
         let bytes = doc.sel.len();
         let out_bytes = copy::output_size(kind, bytes);
         match copy::tier(kind, bytes) {
-            CopyTier::Immediate => self.start_copy(ctx, kind),
+            CopyTier::Immediate => self.start_copy(ctx, kind, None),
             CopyTier::Confirm => {
+                self.pending_clip_op = Some(PendingClipboardOp::Copy(kind));
                 self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(out_bytes));
             }
             CopyTier::OverCap => {
+                self.pending_clip_op = None;
                 self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(out_bytes));
+            }
+        }
+    }
+
+    fn trigger_cut(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if doc.mode != ViewMode::Text || doc.sel.is_empty() || doc.frozen {
+            return;
+        }
+        let range = doc.sel.range();
+        let bytes = range.end - range.start;
+        match copy::tier(CopyKind::Text, bytes) {
+            CopyTier::Immediate => self.start_copy(ctx, CopyKind::Text, Some(range)),
+            CopyTier::Confirm => {
+                self.pending_clip_op = Some(PendingClipboardOp::Cut(range));
+                self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(bytes));
+            }
+            CopyTier::OverCap => {
+                self.pending_clip_op = None;
+                self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(bytes));
+            }
+        }
+    }
+
+    fn trigger_paste(&mut self, text: String) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        if doc.mode != ViewMode::Text || doc.frozen || text.is_empty() {
+            return;
+        }
+        let bytes = text.len() as u64;
+        match copy::tier(CopyKind::Text, bytes) {
+            CopyTier::Immediate => {
+                let range = doc.sel.range();
+                if let Err(e) = doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false) {
+                    doc.frozen = true;
+                    self.status.show_error(e.to_string());
+                } else {
+                    let _ = doc
+                        .text_view
+                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                }
+            }
+            CopyTier::Confirm => {
+                self.pending_clip_op = Some(PendingClipboardOp::Paste(text));
+                self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(bytes));
+            }
+            CopyTier::OverCap => {
+                self.pending_clip_op = None;
+                self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(bytes));
+            }
+        }
+    }
+
+    fn apply_text_intents(&mut self, ctx: &egui::Context, intents: Vec<TextEditIntent>) {
+        for intent in intents {
+            match intent {
+                TextEditIntent::Cut => self.trigger_cut(ctx),
+                TextEditIntent::Paste(s) => self.trigger_paste(s),
+                TextEditIntent::InsertText(s) => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let range = doc.sel.range();
+                        let coalescable = range.is_empty() && s.chars().count() == 1;
+                        if let Err(e) =
+                            doc.apply_edit(range, s.as_bytes(), EditOrigin::Text, coalescable)
+                        {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        } else {
+                            let _ = doc
+                                .text_view
+                                .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                        }
+                    }
+                }
+                TextEditIntent::ImeCommit(s) => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let range = doc.sel.range();
+                        if let Err(e) = doc.apply_edit(range, s.as_bytes(), EditOrigin::Text, false)
+                        {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        } else {
+                            let _ = doc
+                                .text_view
+                                .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                        }
+                    }
+                }
+                TextEditIntent::Enter => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let range = doc.sel.range();
+                        let eol = doc.eol_bytes();
+                        if let Err(e) = doc.apply_edit(range, eol, EditOrigin::Text, false) {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        } else {
+                            let _ = doc
+                                .text_view
+                                .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                        }
+                    }
+                }
+                TextEditIntent::Tab => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let range = doc.sel.range();
+                        if let Err(e) = doc.apply_edit(range, b"\t", EditOrigin::Text, false) {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        } else {
+                            let _ = doc
+                                .text_view
+                                .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                        }
+                    }
+                }
+                TextEditIntent::Backspace => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let range = if !doc.sel.is_empty() {
+                            doc.sel.range()
+                        } else if doc.sel.head > 0 {
+                            let prev = prev_char_start(&doc.buffer, doc.sel.head);
+                            prev..doc.sel.head
+                        } else {
+                            continue;
+                        };
+                        let coalescable = doc.sel.is_empty();
+                        if let Err(e) = doc.apply_edit(range, &[], EditOrigin::Text, coalescable) {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        } else {
+                            let _ = doc
+                                .text_view
+                                .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                        }
+                    }
+                }
+                TextEditIntent::Delete => {
+                    if let Some(doc) = self.doc.as_mut() {
+                        let len = doc.len();
+                        let range = if !doc.sel.is_empty() {
+                            doc.sel.range()
+                        } else if doc.sel.head < len {
+                            let next = next_char_end(&doc.buffer, doc.sel.head);
+                            doc.sel.head..next
+                        } else {
+                            continue;
+                        };
+                        if let Err(e) = doc.apply_edit(range, &[], EditOrigin::Text, false) {
+                            doc.frozen = true;
+                            self.status.show_error(e.to_string());
+                        }
+                    }
+                }
             }
         }
     }
@@ -217,16 +404,65 @@ impl WhimApp {
                 }
                 if let Some(res) = doc.handle_copy_msg(m) {
                     self.copying_label = None;
+                    let cut_range = self.active_cut_range.take();
                     match res {
-                        Ok(text) => ctx.copy_text(text),
+                        Ok(text) => {
+                            ctx.copy_text(text);
+                            if let Some(r) = cut_range
+                                && let Err(e) = doc.apply_edit(r, &[], EditOrigin::Text, false)
+                            {
+                                doc.frozen = true;
+                                self.status.show_error(e.to_string());
+                            }
+                        }
                         Err(e) => self.status.show_error(e),
                     }
                 } else {
                     self.copying_label = None;
+                    self.active_cut_range = None;
                 }
             }
         }
     }
+}
+
+fn prev_char_start(src: &dyn TextSource, off: u64) -> u64 {
+    if off == 0 {
+        return 0;
+    }
+    let back = off.min(4);
+    let start = off - back;
+    let Ok(bytes) = read_clamped(src, start, back as usize) else {
+        return off - 1;
+    };
+    // Handle CRLF as a single Backspace step.
+    if bytes.len() >= 2 && bytes[bytes.len() - 2] == b'\r' && bytes[bytes.len() - 1] == b'\n' {
+        return off - 2;
+    }
+    let mut i = bytes.len() - 1;
+    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    start + i as u64
+}
+
+fn next_char_end(src: &dyn TextSource, off: u64) -> u64 {
+    let len = src.len();
+    if off >= len {
+        return len;
+    }
+    let Ok(bytes) = read_clamped(src, off, 4) else {
+        return (off + 1).min(len);
+    };
+    if bytes.len() >= 2 && bytes[0] == b'\r' && bytes[1] == b'\n' {
+        return (off + 2).min(len);
+    }
+    if let Some(chunk) = bytes.utf8_chunks().next()
+        && let Some(c) = chunk.valid().chars().next()
+    {
+        return (off + c.len_utf8() as u64).min(len);
+    }
+    (off + 1).min(len)
 }
 
 fn truncate_middle(name: &str, max_chars: usize) -> String {
@@ -262,15 +498,26 @@ impl eframe::App for WhimApp {
         }
 
         // Global shortcuts.
+        let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
         let quit_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
         let open_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
+        let save_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        let undo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
+        let redo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
+        let redo_shift_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+        let cut_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::X);
         let copy_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
+        let paste_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
+        let select_all_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
         let goto_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
         let hex_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
         let wrap_sc = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
 
         if ui.input_mut(|i| i.consume_shortcut(&quit_sc)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&new_sc)) {
+            self.new_empty_doc();
         }
         if ui.input_mut(|i| i.consume_shortcut(&open_sc)) && self.pending_dialog.is_none() {
             self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
@@ -295,12 +542,30 @@ impl eframe::App for WhimApp {
                     ctx.request_repaint_after(NOTICE_TTL);
                 }
             }
-            if !self.goto_visible
-                && !self.copy_dialog.shown()
-                && !self.show_about
-                && ui.input_mut(|i| i.consume_shortcut(&copy_sc))
-            {
-                self.trigger_copy(&ctx);
+            if !self.goto_visible && !self.copy_dialog.shown() && !self.show_about {
+                if ui.input_mut(|i| {
+                    i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
+                }) && let Some(doc) = self.doc.as_mut()
+                    && doc.redo()
+                {
+                    let _ = doc
+                        .text_view
+                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                }
+                if ui.input_mut(|i| i.consume_shortcut(&undo_sc))
+                    && let Some(doc) = self.doc.as_mut()
+                    && doc.undo()
+                {
+                    let _ = doc
+                        .text_view
+                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                }
+                if ui.input_mut(|i| i.consume_shortcut(&copy_sc)) {
+                    self.trigger_copy(&ctx);
+                }
+                if ui.input_mut(|i| i.consume_shortcut(&cut_sc)) {
+                    self.trigger_cut(&ctx);
+                }
             }
         }
 
@@ -320,9 +585,16 @@ impl eframe::App for WhimApp {
             }
         }
 
+        let new_text = ctx.format_shortcut(&new_sc);
         let open_text = ctx.format_shortcut(&open_sc);
+        let save_text = ctx.format_shortcut(&save_sc);
         let quit_text = ctx.format_shortcut(&quit_sc);
+        let undo_text = ctx.format_shortcut(&undo_sc);
+        let redo_text = ctx.format_shortcut(&redo_sc);
+        let cut_text_sc = ctx.format_shortcut(&cut_sc);
         let copy_text_sc = ctx.format_shortcut(&copy_sc);
+        let paste_text_sc = ctx.format_shortcut(&paste_sc);
+        let select_all_text = ctx.format_shortcut(&select_all_sc);
         let goto_text = ctx.format_shortcut(&goto_sc);
         let hex_text = ctx.format_shortcut(&hex_sc);
         let wrap_text = ctx.format_shortcut(&wrap_sc);
@@ -339,6 +611,13 @@ impl eframe::App for WhimApp {
                 egui::MenuBar::new().ui(ui, |ui| {
                     ui.menu_button("File", |ui| {
                         if ui
+                            .add(egui::Button::new("New").shortcut_text(new_text))
+                            .clicked()
+                        {
+                            self.new_empty_doc();
+                            ui.close();
+                        }
+                        if ui
                             .add(egui::Button::new("Open...").shortcut_text(open_text))
                             .clicked()
                         {
@@ -348,6 +627,9 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
+                        ui.add_enabled(false, egui::Button::new("Save").shortcut_text(save_text))
+                            .on_disabled_hover_text("Coming in Phase 4");
+                        ui.separator();
                         if ui
                             .add(egui::Button::new("Quit").shortcut_text(quit_text))
                             .clicked()
@@ -356,10 +638,62 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.menu_button("Edit", |ui| {
-                        let can_copy = self
+                        let (can_undo, can_redo, can_copy, can_cut, can_select_all) = self
                             .doc
                             .as_ref()
-                            .is_some_and(|d| !d.sel.is_empty() && !d.frozen);
+                            .map(|d| {
+                                (
+                                    d.undo.can_undo() && !d.frozen,
+                                    d.undo.can_redo() && !d.frozen,
+                                    !d.sel.is_empty() && !d.frozen,
+                                    d.mode == ViewMode::Text && !d.sel.is_empty() && !d.frozen,
+                                    !d.frozen,
+                                )
+                            })
+                            .unwrap_or((false, false, false, false, false));
+                        if ui
+                            .add_enabled(
+                                can_undo,
+                                egui::Button::new("Undo").shortcut_text(undo_text),
+                            )
+                            .clicked()
+                        {
+                            if let Some(doc) = self.doc.as_mut()
+                                && doc.undo()
+                            {
+                                let _ = doc
+                                    .text_view
+                                    .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                            }
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                can_redo,
+                                egui::Button::new("Redo").shortcut_text(redo_text),
+                            )
+                            .clicked()
+                        {
+                            if let Some(doc) = self.doc.as_mut()
+                                && doc.redo()
+                            {
+                                let _ = doc
+                                    .text_view
+                                    .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                            }
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                can_cut,
+                                egui::Button::new("Cut").shortcut_text(cut_text_sc),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_cut(&ctx);
+                            ui.close();
+                        }
                         if ui
                             .add_enabled(
                                 can_copy,
@@ -368,6 +702,24 @@ impl eframe::App for WhimApp {
                             .clicked()
                         {
                             self.trigger_copy(&ctx);
+                            ui.close();
+                        }
+                        ui.add_enabled(
+                            false,
+                            egui::Button::new("Paste").shortcut_text(paste_text_sc),
+                        )
+                        .on_disabled_hover_text("Use Ctrl+V / Cmd+V in the editor");
+                        ui.separator();
+                        if ui
+                            .add_enabled(
+                                can_select_all,
+                                egui::Button::new("Select All").shortcut_text(select_all_text),
+                            )
+                            .clicked()
+                        {
+                            if let Some(doc) = self.doc.as_mut() {
+                                doc.sel = Selection::select_all(doc.len());
+                            }
                             ui.close();
                         }
                     });
@@ -454,9 +806,14 @@ impl eframe::App for WhimApp {
                 });
             });
 
-        // Tab strip (24 pt, UI-SPEC D-08): visible only when a file is open.
+        // Tab strip (24 pt, UI-SPEC D-08, D-11): visible only when a file is open; `•` when dirty.
         if let Some(doc) = &self.doc {
-            let tab_title = truncate_middle(&doc.name, 30);
+            let base_title = truncate_middle(&doc.name, 30);
+            let tab_title = if doc.is_dirty() {
+                format!("\u{2022} {base_title}")
+            } else {
+                base_title
+            };
             let full_path = doc
                 .path
                 .as_ref()
@@ -629,6 +986,8 @@ impl eframe::App for WhimApp {
         let keys_blocked = self.show_about || self.goto_visible || self.copy_dialog.shown();
         let mut view_error: Option<String> = None;
         let mut font_notice: Option<&'static str> = None;
+        let mut text_edits: Vec<TextEditIntent> = Vec::new();
+        let mut hex_edits: Vec<HexEditIntent> = Vec::new();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -649,14 +1008,24 @@ impl eframe::App for WhimApp {
                             if let Some(n) = out.notice {
                                 font_notice = Some(n);
                             }
+                            text_edits = out.edits;
                         }
                         ViewMode::Hex => {
                             doc.hex_view.frozen = doc.frozen;
                             doc.hex_view.keys_blocked = keys_blocked;
-                            let _ = doc.hex_view.show(ui, &doc.buffer, &mut doc.sel);
+                            let buf = &doc.buffer;
+                            let mask_fn =
+                                |start: u64, count: usize| buf.modified_mask(start, count);
+                            let _ = doc.hex_view.show_with_modified(
+                                ui,
+                                buf,
+                                &mut doc.sel,
+                                Some(&mask_fn),
+                            );
                             if let Some(err) = doc.hex_view.last_error.take() {
                                 view_error = Some(err.to_string());
                             }
+                            hex_edits = std::mem::take(&mut doc.hex_view.pending_edits);
                         }
                     }
                 } else if let Some(err) = &self.open_error {
@@ -669,7 +1038,7 @@ impl eframe::App for WhimApp {
                         ui.label(RichText::new("No file open").size(14.0).color(theme::TEXT));
                         ui.label(
                             RichText::new(
-                                "Drop a file here, or choose File > Open to view a file.",
+                                "Drop a file here, or choose File > Open (or File > New) to start.",
                             )
                             .size(14.0)
                             .color(theme::MUTED),
@@ -677,6 +1046,21 @@ impl eframe::App for WhimApp {
                     });
                 }
             });
+
+        if !text_edits.is_empty() {
+            self.apply_text_intents(&ctx, text_edits);
+        }
+        if !hex_edits.is_empty()
+            && let Some(doc) = self.doc.as_mut()
+        {
+            for HexEditIntent::Overwrite { offset, byte } in hex_edits {
+                if let Err(e) = doc.overwrite_byte(offset, byte) {
+                    doc.frozen = true;
+                    self.status.show_error(e.to_string());
+                    break;
+                }
+            }
+        }
 
         if let Some(err) = view_error {
             if let Some(doc) = self.doc.as_mut() {
@@ -766,16 +1150,34 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Copy-size confirmation / hard-cap dialog (D-14).
-        if let Some(res) = confirm_copy_ui(&ctx, &mut self.copy_dialog)
-            && res == CopyResult::Copy
-            && let Some(doc) = &self.doc
-        {
-            let kind = match doc.mode {
-                ViewMode::Text => CopyKind::Text,
-                ViewMode::Hex => CopyKind::Hex,
-            };
-            self.start_copy(&ctx, kind);
+        // Copy/Cut/Paste confirmation / hard-cap dialog (D-14, D-06).
+        if let Some(res) = confirm_copy_ui(&ctx, &mut self.copy_dialog) {
+            let pending = self.pending_clip_op.take();
+            if res == CopyResult::Copy
+                && let Some(op) = pending
+            {
+                match op {
+                    PendingClipboardOp::Copy(kind) => self.start_copy(&ctx, kind, None),
+                    PendingClipboardOp::Cut(range) => {
+                        self.start_copy(&ctx, CopyKind::Text, Some(range))
+                    }
+                    PendingClipboardOp::Paste(text) => {
+                        if let Some(doc) = self.doc.as_mut() {
+                            let range = doc.sel.range();
+                            if let Err(e) =
+                                doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false)
+                            {
+                                doc.frozen = true;
+                                self.status.show_error(e.to_string());
+                            } else {
+                                let _ = doc
+                                    .text_view
+                                    .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // About dialog.

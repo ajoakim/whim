@@ -13,7 +13,7 @@ Whim is built core-first. Phase 1 is a gate: it proves the toolkit and footprint
 - [x] **Phase 1: Toolkit & Footprint Gate** - Walking skeleton on all three OSes that measures startup, RAM, HiDPI and IME and decides egui vs. fallback
  (completed 2026-11-01)
 - [x] **Phase 2: Core Storage & Read-Only Viewers** - Open any-size file instantly (File > Open, drag & drop) in virtualized text and hex views with background line index (completed 2026-11-20)
-- [ ] **Phase 3: Editing, Undo & Hex Overwrite** - Insert/delete/replace anywhere, selection, clipboard, IME, bounded undo, byte overwrite
+- [x] **Phase 3: Editing, Undo & Hex Overwrite** - Insert/delete/replace anywhere, selection, clipboard, IME, bounded undo, byte overwrite (completed 2026-11-20)
 - [ ] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
 - [ ] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety
 - [ ] **Phase 6: Search, Replace & Tail** - Streaming find/replace with regex on huge files, results list, follow-a-growing-file mode
@@ -96,7 +96,7 @@ Plans:
 - [x] 03-01-PLAN.md — B-tree PieceTable (TextSource impl, snapshot, modified mask) + bounded coalescing UndoStack
 - [x] 03-02-PLAN.md — LineIndex incremental edit deltas + Doc integration (PieceTable, UndoStack, File > New, dirty state)
 - [x] 03-03-PLAN.md — TextView editing intents, static caret & inline IME + HexView nibble/ASCII overwrite & ACCENT highlight
-- [ ] 03-04-PLAN.md — App shell wiring (menus, shortcuts, Cut/Paste caps, File > New, dirty dot), size gate & Phase 3 verification
+- [x] 03-04-PLAN.md — App shell wiring (menus, shortcuts, Cut/Paste caps, File > New, dirty dot), size gate & Phase 3 verification
 
 ### Phase 4: Safe Save & Recovery
 **Goal**: User can save edits to huge files without ever risking the original, and can recover unsaved work after a crash
@@ -171,7 +171,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 |-------|----------------|--------|-----------|
 | 1. Toolkit & Footprint Gate | 5/5 | Complete    | 2026-11-01 |
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
-| 3. Editing, Undo & Hex Overwrite | 3/4 | In Progress|  |
+| 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 0/TBD | Not started | - |
 | 5. Encoding, Tabs & File-Change Safety | 0/TBD | Not started | - |
 | 6. Search, Replace & Tail | 0/TBD | Not started | - |
