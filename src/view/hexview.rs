@@ -114,6 +114,26 @@ pub fn align_row(off: u64) -> u64 {
     off & !15
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HexSubColumn {
+    Hex,
+    Ascii,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HexEditIntent {
+    Overwrite { offset: u64, byte: u8 },
+}
+
+pub fn hex_nibble(c: char) -> Option<u8> {
+    match c {
+        '0'..='9' => Some(c as u8 - b'0'),
+        'a'..='f' => Some(c as u8 - b'a' + 10),
+        'A'..='F' => Some(c as u8 - b'A' + 10),
+        _ => None,
+    }
+}
+
 pub struct HexView {
     anchor: u64,
     sub_px: f32,
@@ -123,9 +143,12 @@ pub struct HexView {
     focus_requested: bool,
     last_good_anchor: u64,
     last_good_bytes: Vec<u8>,
+    pub sub_col: HexSubColumn,
+    pub pending_nibble: Option<(u64, u8)>,
     pub keys_blocked: bool,
     pub frozen: bool,
     pub last_error: Option<SourceError>,
+    pub pending_edits: Vec<HexEditIntent>,
 }
 
 impl Default for HexView {
@@ -145,9 +168,12 @@ impl HexView {
             focus_requested: false,
             last_good_anchor: 0,
             last_good_bytes: Vec::new(),
+            sub_col: HexSubColumn::Hex,
+            pending_nibble: None,
             keys_blocked: false,
             frozen: false,
             last_error: None,
+            pending_edits: Vec::new(),
         }
     }
 
@@ -159,7 +185,51 @@ impl HexView {
         self.focus_requested = false;
         self.last_good_anchor = 0;
         self.last_good_bytes.clear();
+        self.sub_col = HexSubColumn::Hex;
+        self.pending_nibble = None;
         self.last_error = None;
+        self.pending_edits.clear();
+    }
+
+    /// Processes one typed character in hex or ASCII sub-column (HEX-02, D-09).
+    /// Returns `Some(HexEditIntent)` when a full byte overwrite is ready.
+    pub fn apply_typed_char(&mut self, c: char, caret: u64, len: u64) -> Option<HexEditIntent> {
+        if caret >= len {
+            return None;
+        }
+        match self.sub_col {
+            HexSubColumn::Hex => {
+                let nib = hex_nibble(c)?;
+                match self.pending_nibble {
+                    Some((off, hi)) if off == caret => {
+                        self.pending_nibble = None;
+                        Some(HexEditIntent::Overwrite {
+                            offset: caret,
+                            byte: (hi << 4) | nib,
+                        })
+                    }
+                    _ => {
+                        self.pending_nibble = Some((caret, nib));
+                        None
+                    }
+                }
+            }
+            HexSubColumn::Ascii => {
+                self.pending_nibble = None;
+                if c.is_ascii() && (0x20..=0x7E).contains(&(c as u8)) {
+                    Some(HexEditIntent::Overwrite {
+                        offset: caret,
+                        byte: c as u8,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    pub fn cancel_pending_nibble(&mut self) -> bool {
+        self.pending_nibble.take().is_some()
     }
 
     pub fn top(&self) -> u64 {
@@ -223,7 +293,20 @@ impl HexView {
         source: &dyn TextSource,
         sel: &mut Selection,
     ) -> egui::Response {
+        self.show_with_modified(ui, source, sel, None)
+    }
+
+    /// Shows the hex view with an optional modified-byte mask provider (`modified_fn(start, count)`)
+    /// so bytes overwritten in the `PieceTable` render in `ACCENT` (D-12).
+    pub fn show_with_modified(
+        &mut self,
+        ui: &mut egui::Ui,
+        source: &dyn TextSource,
+        sel: &mut Selection,
+        modified_fn: Option<&dyn Fn(u64, usize) -> Vec<bool>>,
+    ) -> egui::Response {
         self.last_error = None;
+        self.pending_edits.clear();
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::DOMINANT);
@@ -275,6 +358,8 @@ impl HexView {
                 &cols,
                 self.last_good_anchor,
                 &self.last_good_bytes,
+                &[],
+                None,
                 sel,
                 false,
                 ppp,
@@ -324,9 +409,12 @@ impl HexView {
             }
         }
 
-        // Keyboard navigation & selection.
+        // Keyboard navigation, selection & hex/ASCII byte overwrite (HEX-02, D-09).
         if focused && !self.keys_blocked && !ui.ctx().any_popup_open() {
             let page = (visible_rows as i64 - 1).max(1);
+            let mut typed_chars: Vec<char> = Vec::new();
+            let mut toggle_col = false;
+            let mut cancel_nib = false;
             ui.input(|i| {
                 let cmd = i.modifiers.command;
                 let shift = i.modifiers.shift;
@@ -334,19 +422,35 @@ impl HexView {
                     *sel = Selection::select_all(len);
                     return;
                 }
+                if i.key_pressed(Key::Tab) {
+                    toggle_col = true;
+                }
+                if i.key_pressed(Key::Escape) {
+                    cancel_nib = true;
+                }
+                for ev in &i.events {
+                    if let egui::Event::Text(s) = ev {
+                        typed_chars.extend(s.chars());
+                    }
+                }
                 if i.key_pressed(Key::ArrowDown) {
+                    self.pending_nibble = None;
                     self.step_rows(1, len);
                 }
                 if i.key_pressed(Key::ArrowUp) {
+                    self.pending_nibble = None;
                     self.step_rows(-1, len);
                 }
                 if i.key_pressed(Key::PageDown) {
+                    self.pending_nibble = None;
                     self.step_rows(page, len);
                 }
                 if i.key_pressed(Key::PageUp) {
+                    self.pending_nibble = None;
                     self.step_rows(-page, len);
                 }
                 if cmd && i.key_pressed(Key::Home) {
+                    self.pending_nibble = None;
                     self.anchor = 0;
                     self.sub_px = 0.0;
                     self.bump_scroll();
@@ -357,6 +461,7 @@ impl HexView {
                     }
                 }
                 if cmd && i.key_pressed(Key::End) {
+                    self.pending_nibble = None;
                     let last_row = align_row(len - 1);
                     let back =
                         (visible_rows.saturating_sub(1) as u64).saturating_mul(BYTES_PER_ROW);
@@ -370,6 +475,7 @@ impl HexView {
                     }
                 }
                 if i.key_pressed(Key::ArrowRight) {
+                    self.pending_nibble = None;
                     let next = sel.head.saturating_add(1).min(len);
                     if shift {
                         sel.extend_to(next);
@@ -378,6 +484,7 @@ impl HexView {
                     }
                 }
                 if i.key_pressed(Key::ArrowLeft) {
+                    self.pending_nibble = None;
                     let prev = sel.head.saturating_sub(1);
                     if shift {
                         sel.extend_to(prev);
@@ -386,6 +493,23 @@ impl HexView {
                     }
                 }
             });
+            if toggle_col {
+                self.pending_nibble = None;
+                self.sub_col = match self.sub_col {
+                    HexSubColumn::Hex => HexSubColumn::Ascii,
+                    HexSubColumn::Ascii => HexSubColumn::Hex,
+                };
+            }
+            if cancel_nib {
+                self.pending_nibble = None;
+            }
+            let mut caret = sel.head.min(len);
+            for ch in typed_chars {
+                if let Some(edit) = self.apply_typed_char(ch, caret, len) {
+                    self.pending_edits.push(edit);
+                    caret = caret.saturating_add(1).min(len);
+                }
+            }
         }
 
         // Read visible bytes (16 * (visible_rows + 1)).
@@ -422,6 +546,12 @@ impl HexView {
                     sel.anchor = byte_off;
                     sel.head = byte_off.saturating_add(1).min(len);
                 } else if response.drag_started() || response.clicked() {
+                    self.pending_nibble = None;
+                    self.sub_col = if pos.x >= cols.ascii_x {
+                        HexSubColumn::Ascii
+                    } else {
+                        HexSubColumn::Hex
+                    };
                     if shift {
                         sel.extend_to(byte_off.saturating_add(1).min(len));
                     } else {
@@ -438,7 +568,10 @@ impl HexView {
             }
         }
 
-        // Paint rows.
+        // Paint rows with optional modified-byte ACCENT highlighting (D-12).
+        let modified = modified_fn
+            .map(|f| f(self.last_good_anchor, self.last_good_bytes.len()))
+            .unwrap_or_default();
         let content_painter = ui.painter_at(content_rect);
         paint_hex_rows(
             &content_painter,
@@ -446,6 +579,8 @@ impl HexView {
             &cols,
             self.last_good_anchor,
             &self.last_good_bytes,
+            &modified,
+            self.pending_nibble,
             sel,
             focused,
             ppp,
@@ -525,6 +660,8 @@ fn paint_hex_rows(
     cols: &HexColumns,
     base_anchor: u64,
     bytes: &[u8],
+    modified: &[bool],
+    pending_nibble: Option<(u64, u8)>,
     sel: &Selection,
     focused: bool,
     ppp: f32,
@@ -547,6 +684,7 @@ fn paint_hex_rows(
         theme::SELECTION_INACTIVE
     };
     let half_gap = cols.cell_w * 0.5;
+    let hex_digits = b"0123456789ABCDEF";
 
     for (row_i, chunk) in bytes.chunks(BYTES_PER_ROW as usize).enumerate() {
         let y = snap::row_y(content_rect.top(), row_i, theme::ROW_HEIGHT, ppp);
@@ -555,6 +693,7 @@ fn paint_hex_rows(
         }
         let row_start = base_anchor.saturating_add((row_i as u64).saturating_mul(BYTES_PER_ROW));
         let row_end = row_start.saturating_add(chunk.len() as u64);
+        let row_base_idx = row_i * BYTES_PER_ROW as usize;
 
         // Paint selection highlights in both hex and ASCII columns before text.
         if !sel_range.is_empty() && sel_range.start < row_end && sel_range.end > row_start {
@@ -572,6 +711,12 @@ fn paint_hex_rows(
                 let arect = Rect::from_min_size(pos2(ax, y), vec2(cols.cell_w, theme::ROW_HEIGHT));
                 painter.rect_filled(arect, 0.0, sel_fill);
             }
+        } else if focused && sel.is_empty() && sel.head >= row_start && sel.head < row_end {
+            // Static caret box on the active byte.
+            let col = (sel.head - row_start) as usize;
+            let hx = cols.hex_byte_x(col);
+            let hrect = Rect::from_min_size(pos2(hx, y), vec2(2.0 * cols.cell_w, theme::ROW_HEIGHT));
+            painter.rect_stroke(hrect, 0.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
         }
 
         let (off_s, g0, g1, ascii) = format_hex_row(row_start, chunk);
@@ -583,26 +728,62 @@ fn paint_hex_rows(
             font.clone(),
             theme::MUTED,
         );
-        if !g0.is_empty() {
-            painter.text(
-                pos2(snap::snap(cols.hex_g0_x, ppp), cy),
-                Align2::LEFT_CENTER,
-                g0,
-                font.clone(),
-                theme::TEXT,
-            );
+
+        let any_row_mod = modified
+            .get(row_base_idx..row_base_idx + chunk.len())
+            .is_some_and(|m| m.iter().any(|&v| v));
+        let has_pending = pending_nibble.is_some_and(|(po, _)| po >= row_start && po < row_end);
+
+        if !any_row_mod && !has_pending {
+            if !g0.is_empty() {
+                painter.text(
+                    pos2(snap::snap(cols.hex_g0_x, ppp), cy),
+                    Align2::LEFT_CENTER,
+                    g0,
+                    font.clone(),
+                    theme::TEXT,
+                );
+            }
+            if !g1.is_empty() {
+                painter.text(
+                    pos2(snap::snap(cols.hex_g1_x, ppp), cy),
+                    Align2::LEFT_CENTER,
+                    g1,
+                    font.clone(),
+                    theme::TEXT,
+                );
+            }
+        } else {
+            for (col, &b) in chunk.iter().enumerate() {
+                let abs_off = row_start + col as u64;
+                let is_mod = modified.get(row_base_idx + col).copied().unwrap_or(false);
+                let (label, color) = match pending_nibble {
+                    Some((po, hi)) if po == abs_off => {
+                        let s = format!("{}·", hex_digits[hi as usize] as char);
+                        (s, theme::ACCENT)
+                    }
+                    _ => {
+                        let s = format!("{b:02X}");
+                        (s, if is_mod { theme::ACCENT } else { theme::TEXT })
+                    }
+                };
+                let hx = snap::snap(cols.hex_byte_x(col), ppp);
+                painter.text(pos2(hx, cy), Align2::LEFT_CENTER, label, font.clone(), color);
+                if matches!(pending_nibble, Some((po, _)) if po == abs_off) {
+                    let uy = y + theme::ROW_HEIGHT - 2.0;
+                    painter.line_segment(
+                        [pos2(hx, uy), pos2(hx + 2.0 * cols.cell_w, uy)],
+                        Stroke::new(1.5, theme::ACCENT),
+                    );
+                }
+            }
         }
-        if !g1.is_empty() {
-            painter.text(
-                pos2(snap::snap(cols.hex_g1_x, ppp), cy),
-                Align2::LEFT_CENTER,
-                g1,
-                font.clone(),
-                theme::TEXT,
-            );
-        }
+
         for (i, (ch, is_dim)) in ascii.into_iter().enumerate() {
-            let color = if is_dim {
+            let is_mod = modified.get(row_base_idx + i).copied().unwrap_or(false);
+            let color = if is_mod {
+                theme::ACCENT
+            } else if is_dim {
                 theme::MUTED_DIM
             } else {
                 theme::TEXT
@@ -725,5 +906,44 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(hv_e.last_error.is_none());
+    }
+
+    #[test]
+    fn nibble_and_ascii_overwrite_state_machine() {
+        let mut hv = HexView::new();
+        assert_eq!(hv.sub_col, HexSubColumn::Hex);
+        // Non-hex ignored
+        assert_eq!(hv.apply_typed_char('z', 4, 16), None);
+        assert_eq!(hv.pending_nibble, None);
+
+        // High nibble 'a', then Esc cancels
+        assert_eq!(hv.apply_typed_char('a', 4, 16), None);
+        assert_eq!(hv.pending_nibble, Some((4, 0x0A)));
+        assert!(hv.cancel_pending_nibble());
+        assert_eq!(hv.pending_nibble, None);
+
+        // High nibble '4' + low nibble 'C' => 0x4C at offset 4
+        assert_eq!(hv.apply_typed_char('4', 4, 16), None);
+        assert_eq!(
+            hv.apply_typed_char('c', 4, 16),
+            Some(HexEditIntent::Overwrite {
+                offset: 4,
+                byte: 0x4C
+            })
+        );
+        assert_eq!(hv.pending_nibble, None);
+
+        // ASCII sub-column overwrites printable chars and ignores controls
+        hv.sub_col = HexSubColumn::Ascii;
+        assert_eq!(
+            hv.apply_typed_char('Q', 5, 16),
+            Some(HexEditIntent::Overwrite {
+                offset: 5,
+                byte: b'Q'
+            })
+        );
+        assert_eq!(hv.apply_typed_char('\n', 5, 16), None);
+        // Past EOF rejected
+        assert_eq!(hv.apply_typed_char('A', 16, 16), None);
     }
 }

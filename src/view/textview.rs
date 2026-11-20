@@ -261,6 +261,18 @@ pub(crate) fn gutter_mark_for_row(
 // egui TextView
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextEditIntent {
+    InsertText(String),
+    Backspace,
+    Delete,
+    Enter,
+    Tab,
+    Paste(String),
+    Cut,
+    ImeCommit(String),
+}
+
 pub struct TextViewCtx<'a> {
     pub source: &'a dyn TextSource,
     pub index: &'a LineIndex,
@@ -274,6 +286,7 @@ pub struct TextViewOutput {
     pub top: u64,
     pub visible_bytes: u64,
     pub notice: Option<&'static str>,
+    pub edits: Vec<TextEditIntent>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -376,6 +389,78 @@ impl TextView {
         };
         self.sub_px = 0.0;
         Ok(())
+    }
+
+    /// Ensures byte `off` is within the visible viewport by jumping if it is above `anchor`
+    /// or beyond the last visible row.
+    pub fn ensure_caret_visible(
+        &mut self,
+        src: &dyn TextSource,
+        off: u64,
+    ) -> Result<(), SourceError> {
+        let len = src.len();
+        if len == 0 {
+            self.anchor = 0;
+            return Ok(());
+        }
+        let target = off.min(len.saturating_sub(1));
+        if target < self.anchor {
+            self.anchor = scroll::segment_start(src, target)?;
+            self.sub_px = 0.0;
+            return Ok(());
+        }
+        if let Some(last) = self.last_good.last()
+            && off > last.seg.end
+        {
+            self.anchor = scroll::segment_start(src, target)?;
+            self.sub_px = 0.0;
+        }
+        Ok(())
+    }
+
+    /// Screen-space `(x, y)` of a static caret at byte offset `off`, if `off` is in `last_good`.
+    pub(crate) fn caret_screen_pos(
+        &self,
+        text_rect: Rect,
+        off: u64,
+        ppp: f32,
+    ) -> Option<egui::Pos2> {
+        if self.last_good.is_empty() {
+            return Some(pos2(
+                snap::snap(text_rect.left(), ppp),
+                snap::snap(text_rect.top(), ppp),
+            ));
+        }
+        for (vis_idx, row) in self.last_good.iter().enumerate() {
+            let in_seg = (off >= row.seg.start && off < row.seg.end)
+                || (off == row.seg.end && !row.seg.newline_end && vis_idx + 1 == self.last_good.len());
+            if !in_seg {
+                continue;
+            }
+            let Some(placed) = row.galley.rows.get(row.row_in_seg) else {
+                continue;
+            };
+            let rel = off.saturating_sub(row.seg.start) as u32;
+            let char_idx = text::char_for_byte(&row.decoded, rel);
+            let mut row_first_c = 0usize;
+            for prev in row.galley.rows.iter().take(row.row_in_seg) {
+                let c: usize = prev.row.char_count_excluding_newline().into();
+                row_first_c += c;
+            }
+            let row_len: usize = placed.row.char_count_excluding_newline().into();
+            let row_end_c = row_first_c + row_len;
+            let is_last_row_in_seg = row.row_in_seg + 1 == row.galley.rows.len();
+            if char_idx >= row_first_c && (char_idx < row_end_c || (is_last_row_in_seg && char_idx == row_end_c)) {
+                let col_in_row = char_idx - row_first_c;
+                let x = snap::snap(
+                    text_rect.left() - self.hscroll_px + placed.row.x_offset(col_in_row.into()),
+                    ppp,
+                );
+                let y = snap::row_y(text_rect.top(), vis_idx, theme::ROW_HEIGHT, ppp);
+                return Some(pos2(x, y));
+            }
+        }
+        None
     }
 
     fn bump_scroll(&mut self) {
@@ -683,19 +768,62 @@ impl TextView {
         let len = cx.source.len();
         if len == 0 && !cx.frozen {
             self.anchor = 0;
-            painter.text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                "This file is empty.",
-                FontId::proportional(theme::MONO_SIZE),
-                theme::MUTED,
-            );
+            self.last_good.clear();
+            let mut edits = Vec::new();
+            if response.clicked() || !self.focus_requested {
+                response.request_focus();
+                self.focus_requested = true;
+            }
+            let focused = response.has_focus();
+            if focused && !cx.keys_blocked && !ui.ctx().any_popup_open() {
+                collect_edit_events(ui, &mut self.ime, &mut edits);
+            }
+            let ox = snap::snap(rect.left() + TEXT_LEFT_PAD_NO_GUTTER, ppp);
+            let oy = snap::snap(rect.top(), ppp);
+            if focused {
+                let mut caret_x = ox;
+                if self.ime.is_composing() {
+                    let pre = painter.layout_no_wrap(
+                        self.ime.preedit().to_owned(),
+                        font.clone(),
+                        theme::TEXT,
+                    );
+                    let w = pre.size().x;
+                    painter.galley(pos2(ox, oy), pre, theme::TEXT);
+                    let uy = oy + theme::ROW_HEIGHT - 3.0;
+                    painter.line_segment(
+                        [pos2(ox, uy), pos2(ox + w, uy)],
+                        Stroke::new(1.0, theme::ACCENT),
+                    );
+                    caret_x = snap::snap(ox + w, ppp);
+                }
+                let caret_rect =
+                    Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
+                painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
+                ui.ctx().output_mut(|o| {
+                    o.ime = Some(egui::output::IMEOutput {
+                        purpose: egui::IMEPurpose::Normal,
+                        rect,
+                        cursor_rect: caret_rect,
+                        should_interrupt_composition: false,
+                    });
+                });
+            } else {
+                painter.text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "This file is empty.",
+                    FontId::proportional(theme::MONO_SIZE),
+                    theme::MUTED,
+                );
+            }
             return TextViewOutput {
                 response,
                 error: None,
                 top: 0,
                 visible_bytes: 0,
                 notice: None,
+                edits,
             };
         }
 
@@ -756,6 +884,7 @@ impl TextView {
                 top: self.anchor,
                 visible_bytes: 0,
                 notice: None,
+                edits: Vec::new(),
             };
         }
 
@@ -767,24 +896,15 @@ impl TextView {
             len,
         });
 
-        // Focus & IME probe (Phase 1 contract).
+        // Focus & editing/IME events (D-05, D-07).
         if response.clicked() || !self.focus_requested {
             response.request_focus();
             self.focus_requested = true;
         }
         let focused = response.has_focus();
-        if focused {
-            let ime = &mut self.ime;
-            ui.input(|i| {
-                for ev in &i.events {
-                    if let egui::Event::Ime(ime_ev) = ev {
-                        ime.apply(ime_ev);
-                    }
-                }
-            });
-            if !self.ime.is_composing() && ui.input(|i| i.key_pressed(Key::Escape)) {
-                self.ime.escape();
-            }
+        let mut edits = Vec::new();
+        if focused && !cx.keys_blocked && !ui.ctx().any_popup_open() {
+            collect_edit_events(ui, &mut self.ime, &mut edits);
         }
         let composing = self.ime.is_composing();
 
@@ -930,41 +1050,32 @@ impl TextView {
             ui,
         );
 
-        // IME probe strip + caret (Phase 1 behaviour).
-        if focused {
-            let ox = snap::snap(text_rect.left(), ppp);
-            let oy = snap::snap(text_rect.top(), ppp);
-            let mut caret_x = ox;
-            if composing || !self.ime.committed().is_empty() {
-                let strip = Rect::from_min_size(
-                    pos2(text_rect.left(), text_rect.top()),
-                    vec2(text_rect.width(), 2.0 * theme::ROW_HEIGHT),
-                );
-                painter.rect_filled(strip, 0.0, theme::SECONDARY);
+        // Inline IME preedit + static caret at sel.head (D-05, D-07).
+        if focused && let Some(caret_pos) = self.caret_screen_pos(text_rect, sel.head, ppp) {
+            let mut caret_x = caret_pos.x;
+            let oy = caret_pos.y;
+            if composing {
                 let pre = painter.layout_no_wrap(
                     self.ime.preedit().to_owned(),
                     font.clone(),
                     theme::TEXT,
                 );
                 let w = pre.size().x;
+                let bg = Rect::from_min_size(pos2(caret_x, oy), vec2(w.max(2.0), theme::ROW_HEIGHT));
+                painter.rect_filled(bg, 0.0, theme::SECONDARY);
+                painter.galley(pos2(caret_x, oy), pre, theme::TEXT);
                 let underline_y = oy + theme::ROW_HEIGHT - 3.0;
-                painter.galley(pos2(ox, oy), pre, theme::TEXT);
-                if composing {
-                    painter.line_segment(
-                        [pos2(ox, underline_y), pos2(ox + w, underline_y)],
-                        Stroke::new(1.0, theme::ACCENT),
-                    );
-                }
-                caret_x = snap::snap(ox + w, ppp);
-                let done = painter.layout_no_wrap(
-                    self.ime.committed().to_owned(),
-                    font.clone(),
-                    theme::TEXT,
+                painter.line_segment(
+                    [pos2(caret_x, underline_y), pos2(caret_x + w, underline_y)],
+                    Stroke::new(1.0, theme::ACCENT),
                 );
-                painter.galley(pos2(ox, oy + theme::ROW_HEIGHT), done, theme::TEXT);
+                caret_x = snap::snap(caret_x + w, ppp);
             }
-            let caret_rect = Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
-            painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
+            let caret_rect =
+                Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
+            if text_rect.contains(caret_rect.center()) {
+                painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
+            }
             ui.ctx().output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
                     purpose: egui::IMEPurpose::Normal,
@@ -1042,6 +1153,7 @@ impl TextView {
             top: self.anchor,
             visible_bytes,
             notice,
+            edits,
         }
     }
 
@@ -1131,6 +1243,59 @@ impl RowLayouter for EguiLayouter<'_> {
             self.view.max_row_w = row_w;
         }
         rows
+    }
+}
+
+fn collect_edit_events(
+    ui: &egui::Ui,
+    ime: &mut ImeProbe,
+    edits: &mut Vec<TextEditIntent>,
+) {
+    ui.input(|i| {
+        for ev in &i.events {
+            match ev {
+                egui::Event::Ime(ime_ev) => {
+                    ime.apply(ime_ev);
+                    if let egui::ImeEvent::Commit(text) = ime_ev
+                        && !text.is_empty()
+                    {
+                        edits.push(TextEditIntent::ImeCommit(text.clone()));
+                    }
+                }
+                egui::Event::Text(text) => {
+                    if !ime.is_composing() && !text.is_empty() && !text.chars().all(char::is_control)
+                    {
+                        edits.push(TextEditIntent::InsertText(text.clone()));
+                    }
+                }
+                egui::Event::Paste(text) => {
+                    if !ime.is_composing() && !text.is_empty() {
+                        edits.push(TextEditIntent::Paste(text.clone()));
+                    }
+                }
+                egui::Event::Cut => {
+                    if !ime.is_composing() {
+                        edits.push(TextEditIntent::Cut);
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !ime.is_composing() && !modifiers.command && !modifiers.alt => match key {
+                    Key::Backspace => edits.push(TextEditIntent::Backspace),
+                    Key::Delete => edits.push(TextEditIntent::Delete),
+                    Key::Enter => edits.push(TextEditIntent::Enter),
+                    Key::Tab => edits.push(TextEditIntent::Tab),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    });
+    if !ime.is_composing() && ui.input(|i| i.key_pressed(Key::Escape)) {
+        ime.escape();
     }
 }
 
@@ -1616,5 +1781,13 @@ mod tests {
         let before = view.scroll_epoch;
         view.increment_scroll_epoch();
         assert_eq!(view.scroll_epoch, before + 1);
+
+        // Caret position lookup on visible rows.
+        let p0 = view.caret_screen_pos(text_rect, 0, 1.0).unwrap();
+        let p5 = view.caret_screen_pos(text_rect, 5, 1.0).unwrap();
+        assert!(p5.x > p0.x);
+        assert_eq!(p5.y, p0.y);
+        let p_row2 = view.caret_screen_pos(text_rect, 16, 1.0).unwrap();
+        assert!(p_row2.y > p0.y);
     }
 }
