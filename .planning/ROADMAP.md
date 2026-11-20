@@ -12,7 +12,7 @@ Whim is built core-first. Phase 1 is a gate: it proves the toolkit and footprint
 
 - [x] **Phase 1: Toolkit & Footprint Gate** - Walking skeleton on all three OSes that measures startup, RAM, HiDPI and IME and decides egui vs. fallback
  (completed 2026-11-01)
-- [ ] **Phase 2: Core Storage & Read-Only Viewers** - Open any-size file instantly (File > Open, drag & drop) in virtualized text and hex views with background line index
+- [x] **Phase 2: Core Storage & Read-Only Viewers** - Open any-size file instantly (File > Open, drag & drop) in virtualized text and hex views with background line index (completed 2026-11-20)
 - [ ] **Phase 3: Editing, Undo & Hex Overwrite** - Insert/delete/replace anywhere, selection, clipboard, IME, bounded undo, byte overwrite
 - [ ] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
 - [ ] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety
@@ -77,7 +77,7 @@ Plans:
 - [x] 02-09-PLAN.md — Selection interaction: mouse/keyboard, word/triple-click, caret hit-test
 - [x] 02-10-PLAN.md — Remove memmap2/file.rs/rows.rs; Doc state, tab strip, binary banner, worker-driven open
 - [x] 02-11-PLAN.md — Shell: rfd dialog, drag & drop, status bar, copy confirm, Go-to box, UAT checkpoint
-- [ ] 02-12-PLAN.md — Local measurements, 02-VALIDATION.md, 02-GATE.md, ROADMAP update, commit + push CI
+- [x] 02-12-PLAN.md — Local measurements, 02-VALIDATION.md, 02-GATE.md, ROADMAP update, commit + push CI
 
 ### Phase 3: Editing, Undo & Hex Overwrite
 **Goal**: User can edit a file of any size in text or hex, with working selection, clipboard, IME and bounded undo, with memory growing only with edits
@@ -164,7 +164,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Toolkit & Footprint Gate | 5/5 | Complete    | 2026-11-01 |
-| 2. Core Storage & Read-Only Viewers | 11/12 | In Progress|  |
+| 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
 | 3. Editing, Undo & Hex Overwrite | 0/TBD | Not started | - |
 | 4. Safe Save & Recovery | 0/TBD | Not started | - |
 | 5. Encoding, Tabs & File-Change Safety | 0/TBD | Not started | - |

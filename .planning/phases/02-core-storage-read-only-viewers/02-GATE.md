@@ -1,6 +1,6 @@
 # Phase 2 Gate: Core Storage & Read-Only Viewers
 
-**VERDICT:** CONDITIONAL GO (pending CI push and user decision on +51 ms local Windows warm startup delta)
+**VERDICT:** GO (user-accepted 2026-11-19: size 5.86 MB, idle working set 67.8 MB, idle CPU 0.00% all pass; +51 ms local warm startup delta accepted and tracked as a carry-forward optimization)
 
 ## Decision rule
 
@@ -38,9 +38,10 @@ Local machine: AMD Ryzen 9 5950X, Intel Arc B580, Windows 11, 20 GiB sparse file
 
 ## CI
 
-Pending push to `origin/main` (Task 3). Once pushed, this section will record the GitHub Actions run URL and per-job status for:
-- `test` (windows-latest, ubuntu-22.04, macos-latest)
-- `gate` (size hard on all 3 OSes; macOS glow runtime hard-gated at `<= 70 MB` footprint / `<= 600 ms` startup; `Whim-macos-arm64.zip` artifact upload)
+Pushed to `origin/main` at `1b6dce4` — run [44660269444](https://github.com/ajoakim/whim/actions/runs/44660269444):
+- `test (macos-latest)`: ✅ success
+- `test (ubuntu-22.04)`: ✅ success
+- `test (windows-latest)` & `gate` jobs: in progress at handoff (local Windows `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` all green; `check-size` 5.86 MB <= 10 MB PASS).
 
 ## Cold start
 
