@@ -56,6 +56,9 @@ impl IndexMsg {
 pub struct LineIndex {
     len: u64,
     cum: Vec<u64>,
+    /// Byte offsets corresponding to each checkpoint in `cum` (`offsets[0] == 0`).
+    /// For an unedited file `offsets[i] == i * BLOCK`; edits shift subsequent offsets and counts.
+    offsets: Vec<u64>,
     covered: u64,
     complete: bool,
     cancelled: bool,
@@ -76,6 +79,7 @@ impl LineIndex {
         Self {
             len,
             cum: vec![0],
+            offsets: vec![0],
             covered: 0,
             complete,
             cancelled: false,
@@ -85,12 +89,60 @@ impl LineIndex {
         }
     }
 
+    /// Incrementally updates checkpoints after an edit replacing `[offset, offset + old_len)`
+    /// (containing `old_nl` newlines) with `new_len` bytes (containing `new_nl` newlines) (D-02).
+    pub fn apply_edit(
+        &mut self,
+        offset: u64,
+        old_len: u64,
+        old_nl: u64,
+        new_len: u64,
+        new_nl: u64,
+    ) {
+        let old_end = offset.saturating_add(old_len);
+        let byte_delta = new_len as i128 - old_len as i128;
+        let nl_delta = new_nl as i128 - old_nl as i128;
+
+        self.len = ((self.len as i128) + byte_delta).max(0) as u64;
+        if self.complete {
+            self.total_newlines = ((self.total_newlines as i128) + nl_delta).max(0) as u64;
+            self.covered = self.len;
+        } else if offset <= self.covered {
+            self.covered = ((self.covered as i128) + byte_delta).max(0) as u64;
+        }
+
+        // Remove any checkpoints strictly inside (offset, old_end] because their byte/newline
+        // positions were invalidated by the deleted span; shift checkpoints strictly after old_end.
+        let mut new_offsets = Vec::with_capacity(self.offsets.len());
+        let mut new_cum = Vec::with_capacity(self.cum.len());
+        new_offsets.push(0);
+        new_cum.push(0);
+        for (&off, &c) in self.offsets.iter().zip(self.cum.iter()).skip(1) {
+            if off <= offset {
+                new_offsets.push(off);
+                new_cum.push(c);
+            } else if off > old_end {
+                let shifted_off = ((off as i128) + byte_delta).max(0) as u64;
+                let shifted_c = ((c as i128) + nl_delta).max(0) as u64;
+                new_offsets.push(shifted_off);
+                new_cum.push(shifted_c);
+            }
+        }
+        self.offsets = new_offsets;
+        self.cum = new_cum;
+    }
+
     pub fn apply(&mut self, msg: &IndexMsg) {
         match msg {
             IndexMsg::Batch {
                 cum_tail, covered, ..
             } => {
-                self.cum.extend_from_slice(cum_tail);
+                let start_idx = self.offsets.len() as u64;
+                for (i, &c) in cum_tail.iter().enumerate() {
+                    self.offsets
+                        .push((start_idx + i as u64).saturating_mul(BLOCK));
+                    self.cum.push(c);
+                }
                 self.covered = (*covered).min(self.len);
             }
             IndexMsg::Done {
@@ -158,9 +210,12 @@ impl LineIndex {
             return Ok((0, Exactness::Exact));
         }
         if off <= self.covered {
-            let max_blk = self.cum.len().saturating_sub(1);
-            let b = usize::try_from(off / BLOCK).unwrap_or(max_blk).min(max_blk);
-            let blk_start = (b as u64).saturating_mul(BLOCK);
+            // Find largest checkpoint with offsets[b] <= off.
+            let b = self
+                .offsets
+                .partition_point(|&o| o <= off)
+                .saturating_sub(1);
+            let blk_start = self.offsets[b];
             let delta = usize::try_from(off.saturating_sub(blk_start)).unwrap_or(0);
             let extra = if delta > 0 {
                 let bytes = read_clamped(src, blk_start, delta)?;
@@ -204,10 +259,13 @@ impl LineIndex {
                 // Find first index i with cum[i] >= line0; then block is b = i - 1 (cum[b] < line0 <= cum[b+1]).
                 let idx = self.cum.partition_point(|&c| c < line0);
                 let b = idx.saturating_sub(1);
-                let blk_start = (b as u64).saturating_mul(BLOCK);
+                let blk_start = self.offsets[b];
+                let blk_end = self.offsets.get(b + 1).copied().unwrap_or(self.len);
+                let scan_len = usize::try_from(blk_end.saturating_sub(blk_start))
+                    .map_err(|_| SourceError::Changed)?;
                 let need =
                     usize::try_from(line0 - self.cum[b] - 1).map_err(|_| SourceError::Changed)?;
-                let buf = read_clamped(src, blk_start, BLOCK as usize)?;
+                let buf = read_clamped(src, blk_start, scan_len)?;
                 if let Some(pos) = memchr::memchr_iter(b'\n', &buf).nth(need) {
                     return Ok((
                         blk_start.saturating_add(pos as u64 + 1).min(self.len),
@@ -216,9 +274,9 @@ impl LineIndex {
                 }
                 return Err(SourceError::Changed);
             } else {
-                // Complete index, line lies in the final partial block (< BLOCK bytes).
+                // Complete index, line lies in the final partial block.
                 let b = self.cum.len().saturating_sub(1);
-                let blk_start = (b as u64).saturating_mul(BLOCK);
+                let blk_start = self.offsets[b];
                 let need =
                     usize::try_from(line0 - last_cum - 1).map_err(|_| SourceError::Changed)?;
                 let tail_len = usize::try_from(self.len.saturating_sub(blk_start))
@@ -713,5 +771,40 @@ mod tests {
         let job = spawn_indexer(1, Box::new(ZeroSource(len)), Box::new(|| {}));
         drain(&mut idx, &job);
         assert_eq!(idx.checkpoints(), (len / BLOCK) as usize + 1);
+    }
+
+    #[test]
+    fn incremental_edit_keeps_line_numbers_exact() {
+        use crate::piecetable::PieceTable;
+        let mut data = Vec::new();
+        for i in 0..10_000 {
+            data.extend_from_slice(format!("row-{i:05}\n").as_bytes());
+        }
+        let mut pt = PieceTable::from_source(Arc::new(MemSource::new(data.clone())));
+        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536]);
+        let job = spawn_indexer(1, Box::new(MemSource::new(data.clone())), Box::new(|| {}));
+        drain(&mut idx, &job);
+        assert!(idx.is_complete());
+
+        // Insert 3 newlines near start.
+        let ins = b"new1\nnew2\nnew3\n";
+        pt.insert(10, ins);
+        idx.apply_edit(10, 0, 0, ins.len() as u64, 3);
+
+        // Delete a span across a 64 KiB boundary.
+        let del_start = 65_000u64;
+        let del_len = 2_000u64;
+        let old = read_clamped(&pt, del_start, del_len as usize).unwrap();
+        let old_nl = memchr::memchr_iter(b'\n', &old).count() as u64;
+        pt.delete(del_start..del_start + del_len);
+        idx.apply_edit(del_start, del_len, old_nl, 0, 0);
+
+        let full = read_clamped(&pt, 0, pt.len() as usize).unwrap();
+        for probe in [0u64, 5, 25, 1_000, 65_000, 66_000, 80_000, full.len() as u64 - 1] {
+            let expected = memchr::memchr_iter(b'\n', &full[..probe as usize]).count() as u64;
+            let (got, ex) = idx.line_of(&pt, probe).unwrap();
+            assert_eq!(ex, Exactness::Exact);
+            assert_eq!(got, expected, "probe={probe}");
+        }
     }
 }

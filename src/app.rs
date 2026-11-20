@@ -102,17 +102,13 @@ impl WhimApp {
             return;
         }
         let range = doc.sel.range();
-        let Ok(scan_src) = doc.source.reopen() else {
-            doc.frozen = true;
-            self.status.show_error("file changed on disk");
-            return;
-        };
+        let snap = doc.buffer.snapshot();
         self.copy_gen = self.copy_gen.wrapping_add(1);
         let generation = self.copy_gen;
         let ctx_c = ctx.clone();
         doc.copy_job = Some(spawn_copy(
             generation,
-            Box::new(scan_src),
+            Box::new(snap),
             range,
             kind,
             Box::new(move || ctx_c.request_repaint()),
@@ -461,7 +457,11 @@ impl eframe::App for WhimApp {
         // Tab strip (24 pt, UI-SPEC D-08): visible only when a file is open.
         if let Some(doc) = &self.doc {
             let tab_title = truncate_middle(&doc.name, 30);
-            let full_path = doc.path.display().to_string();
+            let full_path = doc
+                .path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| doc.name.clone());
             egui::Panel::top("tabs")
                 .exact_size(theme::TAB_H)
                 .frame(
@@ -555,7 +555,7 @@ impl eframe::App for WhimApp {
                 let off = doc.current_top();
                 let (ln0, ex) = doc
                     .index
-                    .line_of(&doc.source, off)
+                    .line_of(&doc.buffer, off)
                     .unwrap_or((0, Exactness::Estimated));
                 let pct = if doc.index_job.is_some() && !doc.index.is_complete() {
                     Some(doc.index.progress_pct())
@@ -637,7 +637,7 @@ impl eframe::App for WhimApp {
                     match doc.mode {
                         ViewMode::Text => {
                             let cx = TextViewCtx {
-                                source: &doc.source,
+                                source: &doc.buffer,
                                 index: &doc.index,
                                 frozen: doc.frozen,
                                 keys_blocked,
@@ -653,7 +653,7 @@ impl eframe::App for WhimApp {
                         ViewMode::Hex => {
                             doc.hex_view.frozen = doc.frozen;
                             doc.hex_view.keys_blocked = keys_blocked;
-                            let _ = doc.hex_view.show(ui, &doc.source, &mut doc.sel);
+                            let _ = doc.hex_view.show(ui, &doc.buffer, &mut doc.sel);
                             if let Some(err) = doc.hex_view.last_error.take() {
                                 view_error = Some(err.to_string());
                             }
@@ -740,10 +740,10 @@ impl eframe::App for WhimApp {
                 });
 
             if commit_jump && let Ok(target) = goto::parse_goto(&self.goto_input, hex_mode) {
-                if let Ok(resolved) = goto::resolve(target, &doc.source, &doc.index) {
+                if let Ok(resolved) = goto::resolve(target, &doc.buffer, &doc.index) {
                     match doc.mode {
                         ViewMode::Text => {
-                            let _ = doc.text_view.jump_to(&doc.source, resolved.offset);
+                            let _ = doc.text_view.jump_to(&doc.buffer, resolved.offset);
                         }
                         ViewMode::Hex => {
                             doc.hex_view.jump_to(resolved.offset);
