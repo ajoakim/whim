@@ -89,8 +89,14 @@ Plans:
   3. User can undo and redo edits, and undo history stays bounded so memory does not grow without limit
   4. User can type CJK and other composed text through the OS input method
   5. User can overwrite individual bytes in hex view, switch between text and hex at the same byte position, and undo/redo across both views from one shared history
-**Plans**: TBD
+**Plans**: 4 plans
 **UI hint**: yes
+
+Plans:
+- [ ] 03-01-PLAN.md — B-tree PieceTable (TextSource impl, snapshot, modified mask) + bounded coalescing UndoStack
+- [ ] 03-02-PLAN.md — LineIndex incremental edit deltas + Doc integration (PieceTable, UndoStack, File > New, dirty state)
+- [ ] 03-03-PLAN.md — TextView editing intents, static caret & inline IME + HexView nibble/ASCII overwrite & ACCENT highlight
+- [ ] 03-04-PLAN.md — App shell wiring (menus, shortcuts, Cut/Paste caps, File > New, dirty dot), size gate & Phase 3 verification
 
 ### Phase 4: Safe Save & Recovery
 **Goal**: User can save edits to huge files without ever risking the original, and can recover unsaved work after a crash
