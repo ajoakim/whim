@@ -61,7 +61,7 @@ Requirements for initial release. Each maps to roadmap phases.
 - [x] **HEX-01**: User can view any file (including huge ones) in a hex view with offset, hex and ASCII columns
 - [ ] **HEX-02**: User can overwrite individual bytes in the hex view and save
 - [x] **HEX-03**: User can jump to an offset in hex view
-- [ ] **HEX-04**: Switching between text and hex view keeps the same byte position, and both views share one undo history
+- [x] **HEX-04**: Switching between text and hex view keeps the same byte position, and both views share one undo history
 - [x] **HEX-05**: Binary files open as text, with a banner offering to switch to hex (never auto-switches)
 
 ### Markdown & Highlighting (VIEW)
@@ -170,7 +170,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | EDIT-03 | Phase 3 | Complete |
 | EDIT-04 | Phase 3 | Pending |
 | HEX-02 | Phase 3 | Pending |
-| HEX-04 | Phase 3 | Pending |
+| HEX-04 | Phase 3 | Complete |
 | SAVE-01 | Phase 4 | Pending |
 | SAVE-02 | Phase 4 | Pending |
 | SAVE-03 | Phase 4 | Pending |

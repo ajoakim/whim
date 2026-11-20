@@ -94,7 +94,7 @@ Plans:
 
 Plans:
 - [x] 03-01-PLAN.md — B-tree PieceTable (TextSource impl, snapshot, modified mask) + bounded coalescing UndoStack
-- [ ] 03-02-PLAN.md — LineIndex incremental edit deltas + Doc integration (PieceTable, UndoStack, File > New, dirty state)
+- [x] 03-02-PLAN.md — LineIndex incremental edit deltas + Doc integration (PieceTable, UndoStack, File > New, dirty state)
 - [ ] 03-03-PLAN.md — TextView editing intents, static caret & inline IME + HexView nibble/ASCII overwrite & ACCENT highlight
 - [ ] 03-04-PLAN.md — App shell wiring (menus, shortcuts, Cut/Paste caps, File > New, dirty dot), size gate & Phase 3 verification
 
@@ -171,7 +171,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 |-------|----------------|--------|-----------|
 | 1. Toolkit & Footprint Gate | 5/5 | Complete    | 2026-11-01 |
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
-| 3. Editing, Undo & Hex Overwrite | 1/4 | In Progress|  |
+| 3. Editing, Undo & Hex Overwrite | 2/4 | In Progress|  |
 | 4. Safe Save & Recovery | 0/TBD | Not started | - |
 | 5. Encoding, Tabs & File-Change Safety | 0/TBD | Not started | - |
 | 6. Search, Replace & Tail | 0/TBD | Not started | - |
