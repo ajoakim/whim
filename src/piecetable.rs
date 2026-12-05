@@ -644,7 +644,11 @@ impl PieceTable {
                         .last()
                         .is_some_and(|(off, buf)| off.saturating_add(buf.len() as u64) == pos);
                     if contiguous {
-                        patches.last_mut().expect("checked above").1.extend_from_slice(bytes);
+                        patches
+                            .last_mut()
+                            .expect("checked above")
+                            .1
+                            .extend_from_slice(bytes);
                     } else {
                         patches.push((pos, bytes.to_vec()));
                     }
@@ -888,10 +892,7 @@ mod tests {
         let mut pt = PieceTable::from_source(orig);
         pt.overwrite_byte(2, b'A').unwrap();
         pt.overwrite_byte(3, b'B').unwrap();
-        assert_eq!(
-            pt.same_length_patches(),
-            Some(vec![(2, b"AB".to_vec())])
-        );
+        assert_eq!(pt.same_length_patches(), Some(vec![(2, b"AB".to_vec())]));
     }
 
     #[test]
@@ -922,10 +923,7 @@ mod tests {
         let mut pt = PieceTable::from_source(orig);
         pt.delete(1..3);
         pt.insert(1, b"XY"); // "aXYdef"
-        assert_eq!(
-            pt.same_length_patches(),
-            Some(vec![(1, b"XY".to_vec())])
-        );
+        assert_eq!(pt.same_length_patches(), Some(vec![(1, b"XY".to_vec())]));
     }
 
     #[test]
