@@ -609,6 +609,75 @@ impl PieceTable {
             version: self.version,
         }
     }
+
+    /// Detects whether every edit is an in-place same-length overwrite of the original
+    /// source (SAVE-02, D-05), returning the contiguous changed runs as
+    /// `(file_offset, new_bytes)` pairs for fast in-place patching.
+    ///
+    /// Returns `None` (not eligible) when there is no original source (e.g. "Untitled"),
+    /// when the total length differs from the original, or when any original byte sits at
+    /// a buffer position different from its file offset (content shifted by an
+    /// insert/delete elsewhere). Returns `Some(vec![])` when nothing was edited.
+    pub fn same_length_patches(&self) -> Option<Vec<(u64, Vec<u8>)>> {
+        let orig = self.orig.as_ref()?;
+        let len = self.root.len();
+        if len != orig.len() {
+            return None;
+        }
+        let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut pos = 0u64;
+        let ok = self.root.visit_range(0, len, &mut |piece, rel, take| {
+            match piece.buf {
+                BufferId::Original => {
+                    // In-place patching requires every original byte to sit exactly at its
+                    // file offset; anything earlier that shifted content disqualifies.
+                    if piece.start != pos {
+                        return Err(SourceError::Changed);
+                    }
+                }
+                BufferId::Add => {
+                    let s = usize::try_from(piece.start + rel).map_err(|_| SourceError::Changed)?;
+                    let e = s.checked_add(take).ok_or(SourceError::Changed)?;
+                    let bytes = self.add.get(s..e).ok_or(SourceError::Changed)?;
+                    // Merge into the previous patch when it ends exactly where this run starts.
+                    let contiguous = patches
+                        .last()
+                        .is_some_and(|(off, buf)| off.saturating_add(buf.len() as u64) == pos);
+                    if contiguous {
+                        patches.last_mut().expect("checked above").1.extend_from_slice(bytes);
+                    } else {
+                        patches.push((pos, bytes.to_vec()));
+                    }
+                }
+            }
+            pos += take as u64;
+            Ok(())
+        });
+        ok.ok()?;
+        Some(patches)
+    }
+
+    /// Replaces the piece tree with a single [`BufferId::Original`] piece over `src` and
+    /// clears the add buffer, for use after a successful save (D-03).
+    ///
+    /// `version` is bumped exactly once so the post-save state is monotonic with respect
+    /// to [`UndoStack`] version tracking: callers mark the stack clean at the *new*
+    /// version, and stale pre-save undo entries can never falsely match it.
+    pub fn rebase_to_source(&mut self, src: Arc<dyn TextSource>) {
+        let len = src.len();
+        self.root = if len == 0 {
+            Node::empty()
+        } else {
+            Node::single(Piece {
+                buf: BufferId::Original,
+                start: 0,
+                len,
+            })
+        };
+        self.orig = Some(src);
+        self.add.clear();
+        self.version = self.version.wrapping_add(1);
+    }
 }
 
 impl TextSource for PieceTable {
@@ -778,5 +847,132 @@ mod tests {
             .unwrap();
         assert_eq!(&buf, b"INSERTED");
         assert_eq!(orig.reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn same_length_patches_none_without_original() {
+        let mut pt = PieceTable::new_empty();
+        assert_eq!(pt.same_length_patches(), None);
+        pt.insert(0, b"hello");
+        assert_eq!(pt.same_length_patches(), None);
+    }
+
+    #[test]
+    fn same_length_patches_detects_pure_overwrites() {
+        let orig = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+
+        // No edits: eligible with an empty patch list.
+        assert_eq!(pt.same_length_patches(), Some(Vec::new()));
+
+        // Single-byte hex overwrite -> one patch at the file offset.
+        pt.overwrite_byte(2, b'Z').unwrap();
+        assert_eq!(pt.same_length_patches(), Some(vec![(2, b"Z".to_vec())]));
+
+        // Same-length replace of the first 3 bytes -> merged patch at offset 0.
+        pt.replace(0..3, b"123");
+        assert_eq!(pt.same_length_patches(), Some(vec![(0, b"123".to_vec())]));
+
+        // Two disjoint overwrite runs -> two patches.
+        let orig = Arc::new(MemSource::new(b"0123456789".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.overwrite_byte(1, b'A').unwrap();
+        pt.overwrite_byte(5, b'B').unwrap();
+        assert_eq!(
+            pt.same_length_patches(),
+            Some(vec![(1, b"A".to_vec()), (5, b"B".to_vec())])
+        );
+
+        // Adjacent overwrite runs merge into one contiguous patch.
+        let orig = Arc::new(MemSource::new(b"0123456789".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.overwrite_byte(2, b'A').unwrap();
+        pt.overwrite_byte(3, b'B').unwrap();
+        assert_eq!(
+            pt.same_length_patches(),
+            Some(vec![(2, b"AB".to_vec())])
+        );
+    }
+
+    #[test]
+    fn same_length_patches_none_when_content_shifts() {
+        // Length change disqualifies.
+        let orig = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.insert(3, b"XY");
+        assert_eq!(pt.same_length_patches(), None);
+
+        let orig = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.delete(1..3);
+        assert_eq!(pt.same_length_patches(), None);
+
+        // Same total length but content shifted: delete 2 bytes, append 2 bytes at the end.
+        // Original bytes after the delete sit at buffer positions different from their file
+        // offsets, so in-place patching would corrupt the file.
+        let orig = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.delete(1..3); // "adef" (4 bytes)
+        pt.insert(4, b"XY"); // "adefXY" (6 bytes, same as original length)
+        assert_eq!(pt.len(), 6);
+        assert_eq!(pt.same_length_patches(), None);
+
+        // Delete + same-length insert at the same spot IS a pure overwrite and stays eligible.
+        let orig = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.delete(1..3);
+        pt.insert(1, b"XY"); // "aXYdef"
+        assert_eq!(
+            pt.same_length_patches(),
+            Some(vec![(1, b"XY".to_vec())])
+        );
+    }
+
+    #[test]
+    fn rebase_to_source_replaces_tree_and_bumps_version() {
+        let orig = Arc::new(MemSource::new(b"hello world".to_vec()));
+        let mut pt = PieceTable::from_source(orig);
+        pt.insert(5, b" there");
+        pt.overwrite_byte(0, b'H').unwrap();
+        let v_before = pt.version();
+        assert!(pt.add_buffer_bytes() > 0);
+        assert_eq!(
+            read_clamped(&pt, 0, 100).unwrap(),
+            b"Hello there world".to_vec()
+        );
+
+        // Simulate a successful save: rebase onto the saved content.
+        let saved = Arc::new(MemSource::new(read_clamped(&pt, 0, 100).unwrap()));
+        pt.rebase_to_source(Arc::clone(&saved) as Arc<dyn TextSource>);
+
+        assert_eq!(pt.version(), v_before.wrapping_add(1));
+        assert_eq!(pt.add_buffer_bytes(), 0);
+        assert_eq!(pt.len(), 17);
+        // Content is unchanged and now reads through the new original source.
+        assert_eq!(
+            read_clamped(&pt, 0, 100).unwrap(),
+            b"Hello there world".to_vec()
+        );
+        // Editing after rebase still works and stays monotonic.
+        pt.overwrite_byte(0, b'h').unwrap();
+        assert_eq!(pt.version(), v_before.wrapping_add(2));
+        assert_eq!(
+            read_clamped(&pt, 0, 100).unwrap(),
+            b"hello there world".to_vec()
+        );
+        // A freshly rebased table with no edits is eligible for empty in-place patching.
+        let mut pt2 = PieceTable::from_source(Arc::clone(&saved) as Arc<dyn TextSource>);
+        pt2.rebase_to_source(saved);
+        assert_eq!(pt2.same_length_patches(), Some(Vec::new()));
+    }
+
+    #[test]
+    fn rebase_to_empty_source() {
+        let mut pt = PieceTable::from_source(Arc::new(MemSource::new(b"x".to_vec())));
+        pt.insert(1, b"y");
+        pt.rebase_to_source(Arc::new(MemSource::new(Vec::new())));
+        assert_eq!(pt.len(), 0);
+        assert_eq!(pt.add_buffer_bytes(), 0);
+        assert_eq!(pt.same_length_patches(), Some(Vec::new()));
     }
 }
