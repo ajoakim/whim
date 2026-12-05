@@ -682,6 +682,16 @@ impl PieceTable {
         self.add.clear();
         self.version = self.version.wrapping_add(1);
     }
+
+    /// Swaps the original source while KEEPING every existing piece: the add-buffer
+    /// content and the piece layout are untouched (SAVE-06 "Keep editing"). Pieces
+    /// referencing original ranges beyond the new source's length will surface
+    /// [`SourceError::Changed`] on read — callers (`Doc::adopt_external`) reset the
+    /// line index afterwards. `version` is bumped once, like every other mutation.
+    pub fn swap_original(&mut self, new_orig: Arc<dyn TextSource>) {
+        self.orig = Some(new_orig);
+        self.version = self.version.wrapping_add(1);
+    }
 }
 
 impl TextSource for PieceTable {
@@ -972,5 +982,36 @@ mod tests {
         assert_eq!(pt.len(), 0);
         assert_eq!(pt.add_buffer_bytes(), 0);
         assert_eq!(pt.same_length_patches(), Some(Vec::new()));
+    }
+
+    // ---- 05-03: external-change original swap (SAVE-06) ----
+
+    #[test]
+    fn swap_original_keeps_add_pieces_and_bumps_version() {
+        let a = Arc::new(MemSource::new(b"abcdef".to_vec()));
+        let mut pt = PieceTable::from_source(a);
+        pt.insert(3, b"XYZ"); // buffer: "abc" + XYZ + "def"
+        let v_before = pt.version();
+        assert!(pt.add_buffer_bytes() > 0);
+
+        // Adopt an external change: the original source is replaced (here with a
+        // SHORTER one) while every piece — including the add piece — survives.
+        let b = Arc::new(MemSource::new(b"AB".to_vec()));
+        pt.swap_original(Arc::clone(&b) as Arc<dyn TextSource>);
+
+        assert_eq!(pt.version(), v_before.wrapping_add(1));
+        assert!(pt.add_buffer_bytes() > 0, "add-buffer content survives");
+        // len() reflects the unchanged piece mix (original pieces keep their lengths).
+        assert_eq!(pt.len(), 9);
+        // The add piece still reads from the add buffer at its recorded offset.
+        assert_eq!(read_clamped(&pt, 3, 3).unwrap(), b"XYZ");
+        // Original regions now read through the NEW source.
+        assert_eq!(read_clamped(&pt, 0, 2).unwrap(), b"AB");
+        // An original range beyond the new source's length surfaces Changed, not panic.
+        assert!(pt.read_range(0, &mut [0u8; 3]).unwrap_err().is_changed());
+        assert!(pt.read_range(5, &mut [0u8; 2]).unwrap_err().is_changed());
+        // Editing after the swap still works and stays monotonic.
+        pt.insert(3, b"!");
+        assert_eq!(pt.version(), v_before.wrapping_add(2));
     }
 }

@@ -31,6 +31,31 @@ impl FileIdentity {
     }
 }
 
+/// Why a change poll could not read a file's identity (SAVE-06/07).
+#[derive(Debug)]
+pub enum ProbeError {
+    /// The path no longer exists (deleted or renamed away).
+    Gone,
+    /// A transient I/O error (permissions, network hiccup, ...); never user-visible.
+    Io(std::io::Error),
+}
+
+/// Cheap change-poll primitive: a single `std::fs::metadata(path)` syscall — no
+/// handle is opened and no bytes are read, so probing a 20 GB file is O(1) (SAVE-06).
+pub fn probe_identity(path: &Path) -> Result<FileIdentity, ProbeError> {
+    let meta = std::fs::metadata(path).map_err(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            ProbeError::Gone
+        } else {
+            ProbeError::Io(e)
+        }
+    })?;
+    Ok(FileIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
 struct CacheEntry {
     idx: u64,
     data: Box<[u8]>,
@@ -139,6 +164,13 @@ impl FileSource {
             identity,
             cache: Mutex::new(ChunkCache::new()),
         })
+    }
+
+    /// Opens a FRESH handle carrying the file's CURRENT `(len, modified)` identity.
+    /// Deliberately does NOT compare against `self.identity` — adopting an external
+    /// change (SAVE-06) is the point. The chunk cache starts empty by construction.
+    pub fn reidentified(&self) -> Result<Self, SourceError> {
+        Self::open(&self.path)
     }
 
     pub fn path(&self) -> &Path {
@@ -412,5 +444,45 @@ mod tests {
         let src = FileSource::open(&path).unwrap();
         assert_eq!(src.len(), 0);
         src.read_range(0, &mut []).unwrap();
+    }
+
+    // ---- 05-03: external-change adoption primitives (SAVE-06) ----
+
+    #[test]
+    fn reidentified_adopts_current_identity() {
+        let dir = TempDir::new();
+        let path = dir.file("reid.bin", b"hello");
+        let src = FileSource::open(&path).unwrap();
+
+        // External append: the old source refuses the grown file ...
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b" world").unwrap();
+        drop(f);
+        let mut buf = [0u8; 4];
+        assert!(src.read_range(5, &mut buf).unwrap_err().is_changed());
+
+        // ... while a re-identified source reads the new content, with an empty cache.
+        let fresh = src.reidentified().unwrap();
+        assert_eq!(fresh.len(), 11);
+        assert_eq!(fresh.cached_blocks(), 0);
+        let mut buf = [0u8; 5];
+        fresh.read_range(6, &mut buf).unwrap();
+        assert_eq!(&buf, b"world");
+    }
+
+    #[test]
+    fn probe_identity_gone_and_ok() {
+        let dir = TempDir::new();
+        let missing = dir.path().join("nope.bin");
+        assert!(matches!(probe_identity(&missing), Err(ProbeError::Gone)));
+
+        let path = dir.file("p.bin", b"abc");
+        let id = probe_identity(&path).unwrap();
+        assert_eq!(id.len, 3);
+        // Polling twice is stable while nothing changes.
+        assert_eq!(probe_identity(&path).unwrap(), id);
     }
 }
