@@ -1,5 +1,6 @@
 //! Copy size tiers, hex text formatting, and cancellable copy worker (D-14, Q4, CORE-07).
 
+use crate::encoding::Encoding;
 use crate::source::TextSource;
 use std::ops::Range;
 use std::sync::Arc;
@@ -135,6 +136,7 @@ pub fn spawn_copy(
     range: Range<u64>,
     kind: CopyKind,
     notify: Box<dyn Fn() + Send>,
+    encoding: Encoding,
 ) -> CopyJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = Arc::clone(&cancel);
@@ -235,8 +237,16 @@ pub fn spawn_copy(
                         last_sent = Instant::now();
                     }
                 }
-                let text = String::from_utf8(raw)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+                let text = if encoding == Encoding::Utf8 {
+                    // UTF-8 keeps the historical lossy behavior bit-identically.
+                    String::from_utf8(raw)
+                        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+                } else {
+                    // Non-UTF-8 docs decode with their active codec (ENC-04/ENC-05) so a
+                    // Shift-JIS or UTF-16 selection copies as real text, not mojibake.
+                    let (cow, _used, _had_errors) = encoding.encoding_rs().decode(&raw);
+                    cow.into_owned()
+                };
                 if tx.send(CopyMsg::Done { generation, text }).is_ok() {
                     notify();
                 }
@@ -319,6 +329,7 @@ pub fn spawn_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoding::Encoding;
     use crate::source::{MemSource, SourceError};
 
     struct SlowZeroSource(u64);
@@ -408,6 +419,7 @@ mod tests {
             0..data.len() as u64,
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         loop {
             match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -431,9 +443,51 @@ mod tests {
             0..data.len() as u64,
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
             CopyMsg::Done { text, .. } => assert_eq!(text, expected),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worker_text_shiftjis_decodes_with_codec() {
+        // Copying with the ShiftJis codec must yield the real character, not mojibake.
+        // Compute the target bytes with the same encoder so the test is self-verifying.
+        let sample = "日";
+        let (encoded, _u, _e) = Encoding::ShiftJis.encoding_rs().encode(sample);
+        let data = encoded.into_owned();
+        let job = spawn_copy(
+            20,
+            Box::new(MemSource::new(data.clone())),
+            0..data.len() as u64,
+            CopyKind::Text,
+            Box::new(|| {}),
+            Encoding::ShiftJis,
+        );
+        match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            CopyMsg::Done { text, .. } => assert_eq!(text, sample),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn worker_text_utf16le_decodes_with_codec() {
+        // Literal UTF-16LE bytes for U+65E5 (日): code unit 0x65E5 stored
+        // little-endian is [0xE5, 0x65]. The copy worker must decode them with the
+        // UTF-16LE codec, not as UTF-8.
+        let data: Vec<u8> = vec![0xE5, 0x65];
+        let job = spawn_copy(
+            21,
+            Box::new(MemSource::new(data.clone())),
+            0..data.len() as u64,
+            CopyKind::Text,
+            Box::new(|| {}),
+            Encoding::Utf16Le,
+        );
+        match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            CopyMsg::Done { text, .. } => assert_eq!(text, "日"),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -449,6 +503,7 @@ mod tests {
             0..data.len() as u64,
             CopyKind::Hex,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         loop {
             match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -471,6 +526,7 @@ mod tests {
             0..len,
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         std::thread::sleep(Duration::from_millis(20));
         job.cancel();
@@ -499,6 +555,7 @@ mod tests {
             0..100,
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         assert!(matches!(
             job.rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -514,6 +571,7 @@ mod tests {
             0..10,
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         assert!(matches!(
             job.rx.recv_timeout(Duration::from_secs(5)).unwrap(),
@@ -529,6 +587,7 @@ mod tests {
             0..(COPY_HARD_CAP + 1),
             CopyKind::Text,
             Box::new(|| {}),
+            Encoding::Utf8,
         );
         assert!(matches!(
             job.rx.recv_timeout(Duration::from_secs(5)).unwrap(),

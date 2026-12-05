@@ -224,6 +224,40 @@ impl Doc {
         }
     }
 
+    /// EOL bytes for Enter that are correct for the doc's encoding (ENC-03, ENC-04):
+    /// a UTF-16 EOL occupies two bytes (one code unit per character), while UTF-8 and
+    /// 8-bit codecs use the single-byte forms from [`eol_bytes`](Self::eol_bytes).
+    pub fn eol_bytes_for(&self) -> std::borrow::Cow<'static, [u8]> {
+        use std::borrow::Cow;
+        match (self.encoding, self.eol) {
+            (Encoding::Utf16Le, EolKind::Crlf) => Cow::Borrowed(b"\x0d\x00\x0a\x00"),
+            (Encoding::Utf16Le, EolKind::Cr) => Cow::Borrowed(b"\x0d\x00"),
+            (Encoding::Utf16Le, _) => Cow::Borrowed(b"\x0a\x00"),
+            (Encoding::Utf16Be, EolKind::Crlf) => Cow::Borrowed(b"\x00\x0d\x00\x0a"),
+            (Encoding::Utf16Be, EolKind::Cr) => Cow::Borrowed(b"\x00\x0d"),
+            (Encoding::Utf16Be, _) => Cow::Borrowed(b"\x00\x0a"),
+            _ => Cow::Borrowed(self.eol_bytes()),
+        }
+    }
+
+    /// Encodes typed/pasted text with the doc's active codec (ENC-04). UTF-8 docs take a
+    /// zero-cost fast path; every other codec goes through `encoding_rs`, whose default
+    /// replacement behavior handles characters the target cannot represent.
+    ///
+    /// Known limitation: inserting at a misaligned offset inside a UTF-16 code unit, or
+    /// deleting half a code unit, leaves an unpaired surrogate half that displays as a
+    /// visible replacement glyph and round-trips unchanged (ENC-06). Alignment is only
+    /// guaranteed for whole-code-unit edits.
+    pub fn encode_input(&self, text: &str) -> Vec<u8> {
+        match self.encoding {
+            Encoding::Utf8 => text.as_bytes().to_vec(),
+            enc => {
+                let (cow, _used, _had_errors) = enc.encoding_rs().encode(text);
+                cow.into_owned()
+            }
+        }
+    }
+
     /// Counts newlines in `bytes` (which sits at file offset `offset`) under
     /// the doc's encoding: UTF-16 needs code-unit alignment (ENC-04), every
     /// other codec counts `\n` bytes exactly.
@@ -1425,5 +1459,56 @@ mod tests {
             .start_convert(Encoding::Utf16Le, None, Box::new(|| {}))
             .unwrap_err();
         assert!(err.contains("no file"), "got: {err}");
+    }
+
+    // ---- 05-01 Task 8: codec-aware input encoding and EOL (ENC-04) ----
+
+    #[test]
+    fn encode_input_utf8_is_byte_identical() {
+        let mut doc = Doc::new_empty(1);
+        doc.encoding = Encoding::Utf8;
+        assert_eq!(doc.encode_input("hello 日"), "hello 日".as_bytes());
+    }
+
+    #[test]
+    fn encode_input_utf16_le_routes_through_active_codec() {
+        // encode_input must delegate to the doc's active codec rather than taking the
+        // UTF-8 fast path: its output equals what `Encoding::Utf16Le`'s encoder
+        // produces for the same text. (Byte-exact UTF-16 output is asserted in the
+        // copy-worker decode test, which feeds literal UTF-16LE bytes.)
+        let mut doc = Doc::new_empty(1);
+        doc.encoding = Encoding::Utf16Le;
+        let sample = "日本語 abc";
+        let encoded = doc.encode_input(sample);
+        let (expected, _used, _err) = Encoding::Utf16Le.encoding_rs().encode(sample);
+        assert_eq!(encoded, expected.into_owned());
+    }
+
+    #[test]
+    fn eol_bytes_for_respects_encoding_width() {
+        let mut doc = Doc::new_empty(1);
+
+        // UTF-8 / 8-bit: single-byte EOLs from eol_bytes().
+        doc.encoding = Encoding::Utf8;
+        doc.eol = EolKind::Lf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\n");
+        doc.eol = EolKind::Crlf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\r\n");
+
+        // UTF-16LE: two-byte code units.
+        doc.encoding = Encoding::Utf16Le;
+        doc.eol = EolKind::Lf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\x0a\x00");
+        doc.eol = EolKind::Cr;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\x0d\x00");
+        doc.eol = EolKind::Crlf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\x0d\x00\x0a\x00");
+
+        // UTF-16BE: two-byte code units, big-endian order.
+        doc.encoding = Encoding::Utf16Be;
+        doc.eol = EolKind::Lf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\x00\x0a");
+        doc.eol = EolKind::Crlf;
+        assert_eq!(doc.eol_bytes_for().as_ref(), b"\x00\x0d\x00\x0a");
     }
 }

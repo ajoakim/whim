@@ -277,6 +277,7 @@ impl WhimApp {
         }
         let range = cut_range.clone().unwrap_or_else(|| doc.sel.range());
         let snap = doc.buffer.snapshot();
+        let encoding = doc.encoding;
         self.copy_gen = self.copy_gen.wrapping_add(1);
         let generation = self.copy_gen;
         let ctx_c = ctx.clone();
@@ -287,6 +288,7 @@ impl WhimApp {
             range,
             kind,
             Box::new(move || ctx_c.request_repaint()),
+            encoding,
         ));
     }
 
@@ -349,7 +351,8 @@ impl WhimApp {
         match copy::tier(CopyKind::Text, bytes) {
             CopyTier::Immediate => {
                 let range = doc.sel.range();
-                if let Err(e) = doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false) {
+                let encoded = doc.encode_input(&text);
+                if let Err(e) = doc.apply_edit(range, &encoded, EditOrigin::Text, false) {
                     doc.frozen = true;
                     self.status.show_error(e.to_string());
                 } else {
@@ -378,8 +381,9 @@ impl WhimApp {
                     if let Some(doc) = self.doc.as_mut() {
                         let range = doc.sel.range();
                         let coalescable = range.is_empty() && s.chars().count() == 1;
+                        let encoded = doc.encode_input(&s);
                         if let Err(e) =
-                            doc.apply_edit(range, s.as_bytes(), EditOrigin::Text, coalescable)
+                            doc.apply_edit(range, &encoded, EditOrigin::Text, coalescable)
                         {
                             doc.frozen = true;
                             self.status.show_error(e.to_string());
@@ -393,8 +397,8 @@ impl WhimApp {
                 TextEditIntent::ImeCommit(s) => {
                     if let Some(doc) = self.doc.as_mut() {
                         let range = doc.sel.range();
-                        if let Err(e) = doc.apply_edit(range, s.as_bytes(), EditOrigin::Text, false)
-                        {
+                        let encoded = doc.encode_input(&s);
+                        if let Err(e) = doc.apply_edit(range, &encoded, EditOrigin::Text, false) {
                             doc.frozen = true;
                             self.status.show_error(e.to_string());
                         } else {
@@ -407,8 +411,8 @@ impl WhimApp {
                 TextEditIntent::Enter => {
                     if let Some(doc) = self.doc.as_mut() {
                         let range = doc.sel.range();
-                        let eol = doc.eol_bytes();
-                        if let Err(e) = doc.apply_edit(range, eol, EditOrigin::Text, false) {
+                        let eol = doc.eol_bytes_for();
+                        if let Err(e) = doc.apply_edit(range, &eol, EditOrigin::Text, false) {
                             doc.frozen = true;
                             self.status.show_error(e.to_string());
                         } else {
