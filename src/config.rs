@@ -73,10 +73,7 @@ impl Config {
     /// Serializes to the on-disk JSON shape.
     pub fn to_json(&self) -> String {
         match self.default_encoding.as_deref() {
-            Some(label) => format!(
-                "{{\n  \"default_encoding\": {}\n}}\n",
-                json_escape(label)
-            ),
+            Some(label) => format!("{{\n  \"default_encoding\": {}\n}}\n", json_escape(label)),
             None => "{\n  \"default_encoding\": null\n}\n".to_owned(),
         }
     }
