@@ -6,9 +6,11 @@
 use crate::copy::{CopyJob, CopyMsg};
 use crate::filesource::FileSource;
 use crate::goto::{self, GotoTarget};
+use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
 use crate::lineindex::{IndexJob, IndexMsg, LineIndex, spawn_indexer};
-use crate::open::Opened;
+use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
+use crate::save::{SaveJob, SaveMsg, SavePlan, spawn_save};
 use crate::selection::Selection;
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
 use crate::undo::{EditOrigin, UndoEntry, UndoStack};
@@ -34,6 +36,20 @@ pub struct PendingJump {
     pub saved_scroll_epoch: u64,
 }
 
+/// Outcome of finishing a save, as reported to the UI by [`Doc::handle_save_msg`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Save finished: the doc is clean at the post-save version and the undo
+    /// history survived (D-03).
+    Saved,
+    /// The file was saved, but the doc could not re-open against the new content.
+    SavedWithWarning(String),
+    /// The user cancelled; the destination was left untouched (D-04).
+    Cancelled,
+    /// Save failed with a clear, actionable message (SAVE-08).
+    Failed(String),
+}
+
 pub struct Doc {
     pub path: Option<PathBuf>,
     pub name: String,
@@ -43,6 +59,7 @@ pub struct Doc {
     pub index: LineIndex,
     pub index_job: Option<IndexJob>,
     pub copy_job: Option<CopyJob>,
+    pub save_job: Option<SaveJob>,
     pub text_view: TextView,
     pub hex_view: HexView,
     pub mode: ViewMode,
@@ -56,6 +73,19 @@ pub struct Doc {
     pub frozen: bool,
     pub wrap_auto_disabled: bool,
     pub generation: u64,
+    /// Recovery journal for unsaved edits (D-09..D-12); created lazily on the first
+    /// edit, dropped on clean save / clean undo / reload / doc drop (clean exit).
+    journal: Option<RecoveryJournal>,
+    /// Test-only override for the journal directory; `None` uses `recovery_dir()`.
+    journal_dir: Option<PathBuf>,
+    /// Set when the app-data recovery dir is unavailable or journal creation failed;
+    /// journaling then stays off for this doc (best-effort, never user-visible).
+    journal_broken: bool,
+    /// One-shot pending "journal is full" notice for the UI (D-12).
+    journal_capped_pending: bool,
+    /// Latch so the cap notice is only ever queued once per doc.
+    journal_cap_latched: bool,
+    save_gen: u64,
 }
 
 impl Doc {
@@ -70,6 +100,7 @@ impl Doc {
             index: LineIndex::new(0, &[]),
             index_job: None,
             copy_job: None,
+            save_job: None,
             text_view: TextView::new(),
             hex_view: HexView::new(),
             mode: ViewMode::Text,
@@ -83,6 +114,12 @@ impl Doc {
             frozen: false,
             wrap_auto_disabled: false,
             generation,
+            journal: None,
+            journal_dir: None,
+            journal_broken: false,
+            journal_capped_pending: false,
+            journal_cap_latched: false,
+            save_gen: 0,
         }
     }
 
@@ -120,6 +157,7 @@ impl Doc {
             index,
             index_job,
             copy_job: None,
+            save_job: None,
             text_view,
             hex_view: HexView::new(),
             mode: ViewMode::Text,
@@ -133,6 +171,12 @@ impl Doc {
             frozen: false,
             wrap_auto_disabled,
             generation,
+            journal: None,
+            journal_dir: None,
+            journal_broken: false,
+            journal_capped_pending: false,
+            journal_cap_latched: false,
+            save_gen: 0,
         }
     }
 
@@ -198,6 +242,7 @@ impl Doc {
             coalescable,
             timestamp: Instant::now(),
         });
+        self.journal_edit(start, del_len, insert);
         Ok(())
     }
 
@@ -238,6 +283,7 @@ impl Doc {
             coalescable: false,
             timestamp: Instant::now(),
         });
+        self.journal_edit(offset, 1, &[new_byte]);
         Ok(())
     }
 
@@ -257,9 +303,13 @@ impl Doc {
         );
         self.index
             .apply_edit(entry.offset, new_len, new_nl, old_len, old_nl);
-        // Restore clean state if we undid back to clean_version.
+        // Restore clean state if we undid back to clean_version; otherwise rebuild the
+        // journal so it never contains edits the user already undid (D-10).
         if !self.undo.is_dirty(entry.version_before) {
             self.undo.mark_clean(self.buffer.version());
+            self.journal = None;
+        } else {
+            self.rebuild_journal();
         }
         self.sel = entry.sel_before;
         self.sel.clamp(self.buffer.len());
@@ -284,6 +334,9 @@ impl Doc {
             .apply_edit(entry.offset, old_len, old_nl, new_len, new_nl);
         if !self.undo.is_dirty(entry.version_after) {
             self.undo.mark_clean(self.buffer.version());
+        } else {
+            // The re-applied edit is unsaved again: journal it (D-10).
+            self.journal_edit(entry.offset, old_len, &entry.new_bytes);
         }
         self.sel = entry.sel_after;
         self.sel.clamp(self.buffer.len());
@@ -303,6 +356,181 @@ impl Doc {
         }
     }
 
+    // ---- Safe save (SAVE-01..SAVE-05, D-01..D-06) ----
+
+    /// True while a background save is running for this doc.
+    pub fn save_in_progress(&self) -> bool {
+        self.save_job.is_some()
+    }
+
+    /// Starts a cancellable background save of the current buffer to `dest` (D-01,
+    /// D-05, D-06). [`SavePlan::decide`] picks in-place patching for pure same-length
+    /// overwrites of the doc's own file and an atomic streaming rewrite for everything
+    /// else (including Save As). Errors only when a save is already in flight.
+    pub fn start_save(
+        &mut self,
+        dest: PathBuf,
+        notify: Box<dyn Fn() + Send>,
+    ) -> Result<(), String> {
+        if self.save_job.is_some() {
+            return Err("a save is already in progress".to_owned());
+        }
+        let patches = self.buffer.same_length_patches();
+        let orig_path = self.file_source.as_ref().map(|s| s.path());
+        let plan = SavePlan::decide(&dest, orig_path, self.buffer.len(), patches);
+        let snapshot = self.buffer.snapshot();
+        self.save_gen = self.save_gen.wrapping_add(1);
+        self.save_job = Some(spawn_save(self.save_gen, plan, snapshot, notify));
+        Ok(())
+    }
+
+    /// Requests cancellation of the running save (D-04); the worker deletes its temp
+    /// file and leaves the destination untouched.
+    pub fn cancel_save(&mut self) {
+        if let Some(job) = self.save_job.as_ref() {
+            job.cancel();
+        }
+    }
+
+    /// Processes a [`SaveMsg`] from the save worker, ignoring stale generations.
+    /// Returns `None` for progress/stale messages. Terminal messages finish the save:
+    /// the recovery journal is deleted (D-10), the stale file source is replaced by a
+    /// clean re-open of the saved file (D-01), the piece table re-bases onto it while
+    /// the undo stack survives (D-03), and the doc is marked clean at the new version.
+    pub fn handle_save_msg(&mut self, msg: SaveMsg) -> Option<SaveOutcome> {
+        let active_gen = self.save_job.as_ref().map(|j| j.generation)?;
+        if msg.generation() != active_gen {
+            return None;
+        }
+        match msg {
+            SaveMsg::Progress { .. } => None,
+            SaveMsg::Done { path, .. } => {
+                self.save_job = None;
+                // A clean save deletes the recovery journal (D-10).
+                self.journal = None;
+                // Save As: adopt the new path/name (D-06).
+                if self.path.as_deref() != Some(path.as_path()) {
+                    self.path = Some(path.clone());
+                    self.name = open::display_name(&path);
+                }
+                // D-01: the old handle is stale after the replace; re-open the saved
+                // file cleanly and re-base onto it.
+                match FileSource::open(&path) {
+                    Ok(fs) => {
+                        let arc = Arc::new(fs);
+                        self.file_source = Some(Arc::clone(&arc));
+                        self.buffer
+                            .rebase_to_source(Arc::clone(&arc) as Arc<dyn TextSource>);
+                        self.undo.mark_clean(self.buffer.version());
+                        Some(SaveOutcome::Saved)
+                    }
+                    Err(e) => Some(SaveOutcome::SavedWithWarning(format!(
+                        "saved, but the file could not be re-opened: {e}"
+                    ))),
+                }
+            }
+            SaveMsg::Failed { error, .. } => {
+                self.save_job = None;
+                Some(SaveOutcome::Failed(error))
+            }
+            SaveMsg::Cancelled { .. } => {
+                self.save_job = None;
+                Some(SaveOutcome::Cancelled)
+            }
+        }
+    }
+
+    // ---- Crash recovery journal (SAVE-09, D-09..D-12) ----
+
+    /// Opens the recovery journal lazily on the first edit that dirties the doc.
+    /// Journaling is best-effort: when the app-data dir is unavailable or the journal
+    /// cannot be created, it stays off for this doc — never a user-visible error and
+    /// never a blocked edit.
+    fn ensure_journal(&mut self) {
+        if self.journal.is_some() || self.journal_broken {
+            return;
+        }
+        let Some(dir) = self.journal_dir.clone().or_else(recovery_dir) else {
+            self.journal_broken = true;
+            return;
+        };
+        let (file_len, mtime) = match &self.file_source {
+            Some(fs) => {
+                let id = fs.identity();
+                (id.len, id.modified)
+            }
+            None => (0, None),
+        };
+        match RecoveryJournal::open(&dir, self.path.as_deref(), file_len, mtime) {
+            Ok(j) => self.journal = Some(j),
+            Err(_) => self.journal_broken = true,
+        }
+    }
+
+    /// Appends one edit record to the journal immediately (D-10). A capped journal
+    /// (D-12) is flagged once for the UI notice; journal I/O never fails an edit.
+    fn journal_edit(&mut self, offset: u64, old_len: u64, new_bytes: &[u8]) {
+        self.ensure_journal();
+        if let Some(j) = self.journal.as_mut()
+            && matches!(j.record(offset, old_len, new_bytes), Ok(false))
+        {
+            self.note_journal_cap();
+        }
+    }
+
+    fn note_journal_cap(&mut self) {
+        if !self.journal_cap_latched {
+            self.journal_cap_latched = true;
+            self.journal_capped_pending = true;
+        }
+    }
+
+    /// Consumes the one-shot "journal is full" notice (D-12); true once per doc.
+    pub fn take_journal_capped_notice(&mut self) -> bool {
+        std::mem::take(&mut self.journal_capped_pending)
+    }
+
+    /// Rebuilds the journal from the undo stack after an undo: the remaining entries
+    /// are exactly the edits still applied over the clean baseline, in order, so the
+    /// rebuilt journal never resurrects edits the user undid. A clean doc gets no
+    /// journal at all (D-10).
+    fn rebuild_journal(&mut self) {
+        self.journal = None;
+        if !self.is_dirty() {
+            return;
+        }
+        self.ensure_journal();
+        if let Some(j) = self.journal.as_mut() {
+            for e in self.undo.entries() {
+                if matches!(
+                    j.record(e.offset, e.old_bytes.len() as u64, &e.new_bytes),
+                    Ok(false)
+                ) {
+                    self.note_journal_cap();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Replays recorded journal edits into this doc in order (D-11 recovery), returning
+    /// how many applied. Offsets clamp like normal edits; records that cannot apply are
+    /// skipped. Each applied edit is undoable and re-journalled — recovered edits stay
+    /// crash-protected until the user saves.
+    pub fn replay_journal(&mut self, records: &[JournalRecord]) -> usize {
+        let mut applied = 0;
+        for r in records {
+            let end = r.offset.saturating_add(r.old_len);
+            if self
+                .apply_edit(r.offset..end, &r.new_bytes, EditOrigin::Text, false)
+                .is_ok()
+            {
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     /// Resets the document in place after a reload, cancelling any running workers and clamping
     /// the anchor/selection to the new length.
     pub fn reset_for_reload(
@@ -313,6 +541,12 @@ impl Doc {
     ) {
         self.cancel_index();
         self.cancel_copy();
+        // A reload discards in-flight edits: cancel any save and drop the journal
+        // (the reloaded content is the new baseline, so there is nothing to recover).
+        if let Some(job) = self.save_job.take() {
+            job.cancel();
+        }
+        self.journal = None;
         let prev_top = self.current_top();
         let file_arc = Arc::new(opened.source);
         self.path = Some(opened.path);
@@ -518,6 +752,8 @@ mod tests {
     #[test]
     fn shared_undo_across_text_and_hex_and_dirty_flag() {
         let mut doc = Doc::new_empty(1);
+        // Keep this test out of the real app-data recovery dir.
+        doc.journal_broken = true;
         assert_eq!(doc.name, "Untitled");
         assert!(!doc.is_dirty());
 
@@ -543,5 +779,292 @@ mod tests {
         assert!(doc.redo());
         assert_eq!(read_clamped(&doc.buffer, 0, 10).unwrap(), b"hello");
         assert!(doc.is_dirty());
+    }
+
+    // ---- 04-03: save wiring + recovery journal integration ----
+
+    use crate::journal::{JournalRecord, RecoveryJournal, scan_journals};
+    use crate::save::SaveMsg;
+    use std::path::Path;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    /// Attaches a journal rooted at a temp dir so tests never touch the real
+    /// app-data recovery dir (production `ensure_journal` uses `recovery_dir()`).
+    fn attach_test_journal(doc: &mut Doc, dir: &Path) {
+        doc.journal_dir = Some(dir.to_path_buf());
+        let (file_len, mtime) = doc
+            .file_source
+            .as_ref()
+            .map(|s| {
+                let id = s.identity();
+                (id.len, id.modified)
+            })
+            .unwrap_or((0, None));
+        doc.journal =
+            Some(RecoveryJournal::open(dir, doc.path.as_deref(), file_len, mtime).unwrap());
+    }
+
+    /// Drains the running save until a terminal outcome arrives.
+    fn finish_save(doc: &mut Doc) -> SaveOutcome {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let job = doc.save_job.as_ref().expect("save job running");
+            let msg = job
+                .rx
+                .recv_timeout(Duration::from_millis(200))
+                .unwrap_or_else(|e| match e {
+                    RecvTimeoutError::Disconnected => panic!("save worker disconnected"),
+                    RecvTimeoutError::Timeout => panic!("save worker timed out"),
+                });
+            if let Some(outcome) = doc.handle_save_msg(msg) {
+                return outcome;
+            }
+            assert!(Instant::now() < deadline, "save timed out");
+        }
+    }
+
+    #[test]
+    fn save_rewrites_file_rebases_and_marks_clean() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("s.txt", b"hello\r\nworld\r\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.apply_edit(5..5, b" big", EditOrigin::Text, false)
+            .unwrap();
+        assert!(doc.is_dirty());
+
+        doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+
+        // Post-save state: clean, undo preserved (D-03), file and source updated (D-01).
+        assert!(!doc.is_dirty());
+        assert!(doc.undo.can_undo(), "undo history must survive a save");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"hello big\r\nworld\r\n",
+            "unedited bytes (CRLF) preserved bit-for-bit (SAVE-04)"
+        );
+        assert_eq!(doc.file_source.as_ref().unwrap().path(), path);
+        let mut buf = [0u8; 5];
+        doc.buffer.read_range(6, &mut buf).unwrap();
+        assert_eq!(&buf, b"big\r\n", "re-based source reads the new content");
+
+        // Clean save deleted the journal (D-10).
+        assert!(doc.journal.is_none());
+        assert!(scan_journals(jdir.path()).is_empty());
+
+        // Undo still works after the save; undoing makes the doc dirty again, so a
+        // fresh journal is created for the undone-into state.
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, 14).unwrap(),
+            b"hello\r\nworld\r\n"
+        );
+    }
+
+    #[test]
+    fn save_as_updates_path_and_name_leaves_original() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("a.txt", b"content\n");
+        let dest = dir.path().join("b.txt");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.apply_edit(0..0, b"X", EditOrigin::Text, false).unwrap();
+        doc.start_save(dest.clone(), Box::new(|| {})).unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+
+        assert_eq!(doc.path.as_deref(), Some(dest.as_path()));
+        assert_eq!(doc.name, "b.txt");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"Xcontent\n");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"content\n",
+            "Save As must not touch the original"
+        );
+    }
+
+    #[test]
+    fn hex_overwrite_saves_in_place_and_stays_clean() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("h.bin", b"abcdef");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.overwrite_byte(2, b'Z').unwrap();
+        doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+
+        // SAVE-02: same-length overwrite patched the file; doc is clean; undo kept.
+        assert_eq!(std::fs::read(&path).unwrap(), b"abZdef");
+        assert!(!doc.is_dirty());
+        assert!(doc.undo.can_undo());
+        assert!(scan_journals(jdir.path()).is_empty());
+    }
+
+    #[test]
+    fn edits_append_to_journal_and_clean_save_removes_it() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("j.txt", b"orig");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+        let jpath = doc.journal.as_ref().unwrap().path().to_path_buf();
+
+        doc.apply_edit(0..0, b"X", EditOrigin::Text, false).unwrap();
+        doc.apply_edit(4..4, b"Y", EditOrigin::Text, false).unwrap();
+        doc.overwrite_byte(0, b'x').unwrap();
+
+        let sessions = scan_journals(jdir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].records,
+            vec![
+                JournalRecord {
+                    offset: 0,
+                    old_len: 0,
+                    new_bytes: b"X".to_vec()
+                },
+                JournalRecord {
+                    offset: 4,
+                    old_len: 0,
+                    new_bytes: b"Y".to_vec()
+                },
+                JournalRecord {
+                    offset: 0,
+                    old_len: 1,
+                    new_bytes: b"x".to_vec()
+                },
+            ],
+            "every edit is journaled immediately (D-10)"
+        );
+
+        doc.start_save(path, Box::new(|| {})).unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+        assert!(doc.journal.is_none());
+        assert!(!jpath.exists(), "clean save deletes the journal (D-10)");
+    }
+
+    #[test]
+    fn undo_rebuilds_journal_without_undone_edits() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("u.txt", b"base");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.apply_edit(0..0, b"A", EditOrigin::Text, false).unwrap();
+        doc.apply_edit(1..1, b"B", EditOrigin::Text, false).unwrap();
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 2);
+
+        // Undo the second edit: the journal must be rebuilt with only the first.
+        assert!(doc.undo());
+        let sessions = scan_journals(jdir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].records,
+            vec![JournalRecord {
+                offset: 0,
+                old_len: 0,
+                new_bytes: b"A".to_vec()
+            }],
+            "undone edits must not be resurrected by recovery"
+        );
+
+        // Redo re-journals the edit.
+        assert!(doc.redo());
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 2);
+
+        // Undo both edits: the first keeps a one-record journal, the second reaches
+        // clean and removes the journal entirely.
+        assert!(doc.undo());
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 1);
+        assert!(doc.undo());
+        assert!(!doc.is_dirty());
+        assert!(doc.journal.is_none());
+        assert!(scan_journals(jdir.path()).is_empty());
+    }
+
+    #[test]
+    fn recovery_replays_journal_into_fresh_doc() {
+        // Simulate a crash: a kept journal with two edits over a base file.
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let base = dir.file("r.txt", b"line one\nline two\n");
+        let meta = std::fs::metadata(&base).unwrap();
+        {
+            let mut j =
+                RecoveryJournal::open(jdir.path(), Some(&base), meta.len(), meta.modified().ok())
+                    .unwrap();
+            assert!(j.record(0, 0, b"# ").unwrap());
+            assert!(j.record(2, 8, b"ONE").unwrap());
+            j.keep(); // crash: Drop never runs
+        }
+
+        // Startup discovery + replay into a freshly opened doc (D-11).
+        let sessions = scan_journals(jdir.path());
+        assert_eq!(sessions.len(), 1);
+        let s = sessions.into_iter().next().unwrap();
+        assert!(s.has_edits());
+        // The app deletes the journal when recovery starts; do the same here.
+        std::fs::remove_file(&s.journal_path).unwrap();
+
+        let opened = open_blocking(&base).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+        let applied = doc.replay_journal(&s.records);
+        assert_eq!(applied, 2);
+        assert!(doc.is_dirty(), "recovered edits stay unsaved");
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"# ONE\nline two\n"
+        );
+        // The recovered (still unsaved) edits are re-journalled, so a second crash
+        // recovers them too.
+        let re = scan_journals(jdir.path());
+        assert_eq!(re.len(), 1);
+        assert_eq!(re[0].records.len(), 2);
+    }
+
+    #[test]
+    fn save_msgs_from_stale_generations_are_ignored() {
+        let dir = TempDir::new();
+        let path = dir.file("g.txt", b"data");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        let jdir = TempDir::new();
+        attach_test_journal(&mut doc, jdir.path());
+        doc.apply_edit(0..0, b"x", EditOrigin::Text, false).unwrap();
+        doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+        let job_gen = doc.save_job.as_ref().unwrap().generation;
+
+        assert!(
+            doc.handle_save_msg(SaveMsg::Progress {
+                generation: job_gen + 99,
+                done: 1,
+                total: 2
+            })
+            .is_none()
+        );
+        assert!(
+            doc.handle_save_msg(SaveMsg::Done {
+                generation: job_gen + 99,
+                path: path.clone()
+            })
+            .is_none()
+        );
+        assert!(doc.save_in_progress());
+        finish_save(&mut doc);
+        assert!(!doc.save_in_progress());
     }
 }
