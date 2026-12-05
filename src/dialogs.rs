@@ -108,6 +108,58 @@ pub fn save_dialog_worker(
     rx
 }
 
+/// Spawns `rfd::MessageDialog` (Save / Don't Save / Cancel) on a background thread so
+/// the UI keeps repainting while the native prompt is up (05-02, OPEN-01).
+///
+/// Note: rfd 0.17.2 has no `MessageButtons::SAVE_DONT_SAVE_CANCEL` variant, so we request
+/// `YesNoCancelCustom("Save", "Don't Save", "Cancel")`. On Windows without the
+/// common-controls-v6 feature that degrades to a plain Yes/No/Cancel MessageBox; both
+/// shapes map through [`map_close_result`].
+pub fn close_dialog_worker(ctx: egui::Context, doc_name: String) -> Receiver<CloseChoice> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = rfd::MessageDialog::new()
+            .set_title("Unsaved Changes")
+            .set_description(format!("Save changes to {doc_name}?"))
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                "Save".to_owned(),
+                "Don't Save".to_owned(),
+                "Cancel".to_owned(),
+            ))
+            .show();
+        let choice = map_close_result(&result);
+        if tx.send(choice).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// The user's answer to the unsaved-changes close prompt (05-02, OPEN-01).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseChoice {
+    /// Save first; the tab closes once the save reaches a terminal Saved outcome.
+    Save,
+    /// Discard the edits and close.
+    DontSave,
+    /// Keep the tab open (also the safe fallback on dialog close / Esc).
+    Cancel,
+}
+
+/// Pure mapping from a native dialog result to a [`CloseChoice`]. Handles both the
+/// custom-button shapes (`Custom("Save")` / `Custom("Don't Save")` on GTK/macOS) and
+/// the degraded Yes/No/Cancel shapes (Windows MessageBox fallback). Anything not
+/// recognised maps to Cancel so a close can never lose work by accident.
+fn map_close_result(result: &rfd::MessageDialogResult) -> CloseChoice {
+    match result {
+        rfd::MessageDialogResult::Yes => CloseChoice::Save,
+        rfd::MessageDialogResult::No => CloseChoice::DontSave,
+        rfd::MessageDialogResult::Custom(text) if text == "Save" => CloseChoice::Save,
+        rfd::MessageDialogResult::Custom(text) if text == "Don't Save" => CloseChoice::DontSave,
+        _ => CloseChoice::Cancel,
+    }
+}
+
 /// Renders the modal copy-size confirmation / over-cap dialog. Returns `Some(CopyResult)`
 /// when the user makes a choice or presses Esc.
 pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<CopyResult> {
@@ -194,5 +246,43 @@ mod tests {
     fn eol_detected_with_binary_header() {
         let sample = b"\x00\x01hdr\r\nline2\r\n";
         assert_eq!(eol_of_sample(sample), EolKind::Crlf);
+    }
+
+    // ---- 05-02: close-prompt button mapping ----
+
+    #[test]
+    fn map_close_result_covers_all_choices() {
+        use rfd::MessageDialogResult;
+        // Degraded Yes/No/Cancel shapes (Windows MessageBox fallback).
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Yes),
+            CloseChoice::Save
+        );
+        assert_eq!(
+            map_close_result(&MessageDialogResult::No),
+            CloseChoice::DontSave
+        );
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Cancel),
+            CloseChoice::Cancel
+        );
+        // Custom-button shapes (GTK/macOS TaskDialog labels).
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Custom("Save".to_owned())),
+            CloseChoice::Save
+        );
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Custom("Don't Save".to_owned())),
+            CloseChoice::DontSave
+        );
+        // Fallbacks: unknown custom text, Ok, and dialog-close all mean Cancel.
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Custom("Whatever".to_owned())),
+            CloseChoice::Cancel
+        );
+        assert_eq!(
+            map_close_result(&MessageDialogResult::Ok),
+            CloseChoice::Cancel
+        );
     }
 }
