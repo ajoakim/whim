@@ -2,11 +2,13 @@
 
 use crate::backend::BACKEND;
 use crate::bench::StartupClock;
+use crate::config::Config;
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
     CopyDialog, CopyResult, confirm_copy_ui, open_dialog_worker, save_dialog_worker,
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
+use crate::encoding::Encoding;
 use crate::goto;
 use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
@@ -64,6 +66,14 @@ pub struct WhimApp {
     clock: StartupClock,
     bench: bool,
     show_about: bool,
+    /// Encoding dropdown open (status-bar encoding label clicked, ENC-02).
+    encoding_menu_open: bool,
+    /// Line-ending dropdown open (status-bar EOL label clicked, ENC-03).
+    eol_menu_open: bool,
+    /// Pending "Convert & Save as …" offer shown as a status-bar accent button (ENC-02/03).
+    convert_offer: Option<String>,
+    /// The conversion the pending offer would run: `(target encoding, optional EOL)`.
+    convert_target: Option<(Encoding, Option<EolKind>)>,
 }
 
 impl WhimApp {
@@ -101,6 +111,10 @@ impl WhimApp {
             clock,
             bench,
             show_about: false,
+            encoding_menu_open: false,
+            eol_menu_open: false,
+            convert_offer: None,
+            convert_target: None,
         };
         // Crash recovery (D-11): leftover journals from a previous crash drive the
         // startup recovery banner. Journals are removed on clean exit, so an empty
@@ -147,6 +161,8 @@ impl WhimApp {
         // WR-5: replacing the doc drops any in-flight save job without its
         // terminal message ever being drained; the "Saving …" label must not stick.
         self.saving_label = None;
+        self.convert_offer = None;
+        self.convert_target = None;
         self.open_gen = self.open_gen.wrapping_add(1);
         self.doc = Some(Doc::new_empty(self.open_gen));
     }
@@ -546,6 +562,8 @@ impl WhimApp {
                         // without its Cancelled message ever being drained, so the
                         // "Saving …" label must be cleared here.
                         self.saving_label = None;
+                        self.convert_offer = None;
+                        self.convert_target = None;
                         self.doc = Some(doc);
                     }
                     Err(e) => {
@@ -1295,6 +1313,7 @@ impl eframe::App for WhimApp {
                     transient: self.status.transient.as_ref(),
                     bench: self.bench,
                     startup_ms: self.clock.startup_ms(),
+                    convert_offer: self.convert_offer.as_deref(),
                 };
                 status::render_status_bar(ui, &scx)
             })
@@ -1310,6 +1329,116 @@ impl eframe::App for WhimApp {
             }
             if status_action.cancel_saving {
                 doc.cancel_save();
+            }
+        }
+
+        // ---- 05-01 Task 7: encoding / EOL controls (ENC-02, ENC-03) ----
+        if status_action.open_encoding_menu {
+            self.encoding_menu_open = true;
+            self.eol_menu_open = false;
+        }
+        if status_action.open_eol_menu {
+            self.eol_menu_open = true;
+            self.encoding_menu_open = false;
+        }
+        if status_action.convert_and_save
+            && let Some((to, eol)) = self.convert_target
+        {
+            let result = self.doc.as_mut().map(|doc| {
+                let ctx_c = ctx.clone();
+                doc.start_convert(to, eol, Box::new(move || ctx_c.request_repaint()))
+            });
+            match result {
+                Some(Ok(())) => {
+                    self.convert_offer = None;
+                    self.convert_target = None;
+                    self.saving_label = Some("Converting\u{2026}".to_owned());
+                }
+                Some(Err(e)) => self.status.show_error(e),
+                None => {}
+            }
+        }
+
+        let (cur_enc, cur_eol) = match &self.doc {
+            Some(d) => (d.encoding, d.eol),
+            None => (Encoding::Utf8, EolKind::Unknown),
+        };
+
+        if self.encoding_menu_open {
+            let mut sel: Option<Encoding> = None;
+            let mut def: Option<Encoding> = None;
+            egui::Window::new("encoding_menu")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -32.0))
+                .open(&mut self.encoding_menu_open)
+                .show(&ctx, |ui| {
+                    for enc in Encoding::ALL {
+                        if ui.selectable_label(enc == cur_enc, enc.label()).clicked() {
+                            sel = Some(enc);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Set as default").clicked() {
+                        def = Some(cur_enc);
+                    }
+                });
+            if let Some(enc) = sel {
+                self.encoding_menu_open = false;
+                if enc != cur_enc {
+                    // Selecting offers a streaming rewrite from the file's current
+                    // encoding to `enc`; the view updates when the conversion lands.
+                    self.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
+                    self.convert_target = Some((enc, None));
+                    self.status.show(
+                        format!(
+                            "Selected {} — click Convert & Save to rewrite.",
+                            enc.label()
+                        ),
+                        None,
+                    );
+                }
+            }
+            if let Some(enc) = def {
+                self.encoding_menu_open = false;
+                Config {
+                    default_encoding: Some(enc.label().to_owned()),
+                }
+                .save();
+                self.status
+                    .show(format!("Default encoding set to {}", enc.label()), None);
+            }
+        }
+
+        if self.eol_menu_open {
+            let mut sel: Option<EolKind> = None;
+            egui::Window::new("eol_menu")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -32.0))
+                .open(&mut self.eol_menu_open)
+                .show(&ctx, |ui| {
+                    for (kind, label) in [
+                        (EolKind::Lf, "LF"),
+                        (EolKind::Crlf, "CRLF"),
+                        (EolKind::Cr, "CR"),
+                    ] {
+                        if ui.selectable_label(kind == cur_eol, label).clicked() {
+                            sel = Some(kind);
+                        }
+                    }
+                });
+            if let Some(kind) = sel {
+                self.eol_menu_open = false;
+                if kind != cur_eol {
+                    self.convert_offer = Some(format!(
+                        "Convert & Save with {} line endings",
+                        status::eol_label(kind)
+                    ));
+                    self.convert_target = Some((cur_enc, Some(kind)));
+                    self.status
+                        .show("Click Convert & Save to rewrite line endings.", None);
+                }
             }
         }
 

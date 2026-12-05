@@ -158,3 +158,53 @@ impl Config {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn roundtrip_through_dir() {
+        let dir = TempDir::new();
+        let cfg = Config {
+            default_encoding: Some("UTF-16 LE".to_owned()),
+        };
+        cfg.save_to(dir.path());
+        let loaded = Config::load_from(dir.path());
+        assert_eq!(loaded, cfg);
+        assert_eq!(loaded.default_encoding(), Some(Encoding::Utf16Le));
+    }
+
+    #[test]
+    fn missing_file_yields_default() {
+        let dir = TempDir::new();
+        let loaded = Config::load_from(dir.path());
+        assert_eq!(loaded, Config::default());
+        assert_eq!(loaded.default_encoding(), None);
+    }
+
+    #[test]
+    fn json_roundtrip_and_unknown_label() {
+        let cfg = Config {
+            default_encoding: Some("Shift-JIS".to_owned()),
+        };
+        let text = cfg.to_json();
+        let parsed = Config::parse(&text).unwrap();
+        assert_eq!(parsed, cfg);
+        assert_eq!(parsed.default_encoding(), Some(Encoding::ShiftJis));
+
+        // An unrecognized label parses but maps to no Encoding.
+        let weird = Config {
+            default_encoding: Some("Klingon".to_owned()),
+        };
+        let parsed = Config::parse(&weird.to_json()).unwrap();
+        assert_eq!(parsed.default_encoding(), None);
+    }
+
+    #[test]
+    fn garbage_is_ignored() {
+        assert!(Config::parse("not json").is_none());
+        assert!(Config::parse("").is_none());
+    }
+}

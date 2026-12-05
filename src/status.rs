@@ -151,12 +151,21 @@ pub struct StatusCtx<'a> {
     pub transient: Option<&'a TransientMsg>,
     pub bench: bool,
     pub startup_ms: Option<u64>,
+    /// When set, a right-side ACCENT button offers this conversion (ENC-02), e.g.
+    /// "Convert & Save as UTF-16 LE". Clicking sets [`StatusAction::convert_and_save`].
+    pub convert_offer: Option<&'a str>,
 }
 
 pub struct StatusAction {
     pub cancel_indexing: bool,
     pub cancel_copy: bool,
     pub cancel_saving: bool,
+    /// The encoding label was clicked — open the encoding dropdown (ENC-02).
+    pub open_encoding_menu: bool,
+    /// The EOL label was clicked — open the line-ending dropdown (ENC-03).
+    pub open_eol_menu: bool,
+    /// The convert-offer button was clicked — run the streaming conversion (ENC-02/03).
+    pub convert_and_save: bool,
 }
 
 fn small(text: impl Into<String>, color: egui::Color32) -> RichText {
@@ -173,6 +182,9 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
         cancel_indexing: false,
         cancel_copy: false,
         cancel_saving: false,
+        open_encoding_menu: false,
+        open_eol_menu: false,
+        convert_and_save: false,
     };
 
     ui.horizontal_centered(|ui| {
@@ -235,11 +247,45 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 if i > 0 {
                     divider(ui);
                 }
-                ui.label(small(&seg.text, theme::MUTED));
+                // Encoding and EOL labels are clickable controls (ENC-02/ENC-03);
+                // everything else stays a plain label.
+                match seg.kind {
+                    SegmentKind::Encoding => {
+                        if ui
+                            .add(egui::Button::new(small(&seg.text, theme::MUTED)).frame(false))
+                            .on_hover_text("Change encoding")
+                            .clicked()
+                        {
+                            action.open_encoding_menu = true;
+                        }
+                    }
+                    SegmentKind::Eol => {
+                        if ui
+                            .add(egui::Button::new(small(&seg.text, theme::MUTED)).frame(false))
+                            .on_hover_text("Change line endings")
+                            .clicked()
+                        {
+                            action.open_eol_menu = true;
+                        }
+                    }
+                    _ => {
+                        ui.label(small(&seg.text, theme::MUTED));
+                    }
+                }
             }
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(offer) = cx.convert_offer {
+                if ui
+                    .add(egui::Button::new(small(offer, theme::ACCENT)).frame(false))
+                    .on_hover_text("Rewrite the file in this encoding / line-ending style")
+                    .clicked()
+                {
+                    action.convert_and_save = true;
+                }
+                divider(ui);
+            }
             if cx.bench {
                 ui.label(small(BACKEND, theme::MUTED));
                 divider(ui);
