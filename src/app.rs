@@ -1240,7 +1240,7 @@ impl eframe::App for WhimApp {
                 } else {
                     None
                 };
-                let enc = if doc.utf16_bom { "UTF-16" } else { "UTF-8" };
+                let enc = doc.encoding.label();
                 (
                     true,
                     ln0.saturating_add(1),

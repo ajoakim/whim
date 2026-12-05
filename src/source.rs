@@ -69,11 +69,13 @@ pub fn read_clamped(src: &dyn TextSource, start: u64, max: usize) -> Result<Vec<
     Ok(buf)
 }
 
-/// Line-ending style detected in a sample (display-only until Phase 5).
+/// Line-ending style detected in a sample (ENC-03).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EolKind {
     Lf,
     Crlf,
+    /// Classic-Mac single carriage returns.
+    Cr,
     Mixed,
     Unknown,
 }
@@ -83,6 +85,7 @@ impl EolKind {
         match self {
             Self::Lf => "LF",
             Self::Crlf => "CRLF",
+            Self::Cr => "CR",
             Self::Mixed => "Mixed",
             Self::Unknown => "LF",
         }
@@ -202,6 +205,7 @@ mod tests {
     fn eol_labels() {
         assert_eq!(EolKind::Lf.label(), "LF");
         assert_eq!(EolKind::Crlf.label(), "CRLF");
+        assert_eq!(EolKind::Cr.label(), "CR");
         assert_eq!(EolKind::Mixed.label(), "Mixed");
         assert_eq!(EolKind::Unknown.label(), "LF");
     }

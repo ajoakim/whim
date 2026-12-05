@@ -329,7 +329,12 @@ impl LineIndex {
             return None;
         }
         if self.total_newlines == 0 {
-            Some(EolKind::Unknown)
+            // No `\n` at all: any `\r` is a lone CR terminator (classic Mac).
+            Some(if self.cr_total > 0 {
+                EolKind::Cr
+            } else {
+                EolKind::Unknown
+            })
         } else if self.cr_total == 0 {
             Some(EolKind::Lf)
         } else if self.cr_total == self.total_newlines {
@@ -672,6 +677,8 @@ mod tests {
             (b"a\r\nb\r\n".to_vec(), EolKind::Crlf),
             (b"a\r\nb\n".to_vec(), EolKind::Mixed),
             (b"no newlines".to_vec(), EolKind::Unknown),
+            // Lone CRs only (ENC-03): no `\n` counted, so every `\r` is one.
+            (b"a\rb\rc".to_vec(), EolKind::Cr),
         ] {
             let mut idx = LineIndex::new(bytes.len() as u64, &bytes);
             assert_eq!(idx.eol(), None);

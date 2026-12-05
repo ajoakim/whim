@@ -1,6 +1,7 @@
 //! Open pipeline: non-blocking classification, worker-thread open, bounded first-block
 //! sample, and binary / UTF-16 / EOL heuristics (D-10, D-19, HEX-05, CORE-01).
 
+use crate::encoding::{self, Encoding, EncodingSource};
 use crate::filesource::FileSource;
 use crate::source::{EolKind, read_clamped};
 use std::path::{Path, PathBuf};
@@ -54,7 +55,12 @@ pub struct Opened {
     pub len: u64,
     pub head: Vec<u8>,
     pub binary: bool,
-    pub utf16_bom: bool,
+    /// Detected codec of the file's bytes (ENC-01).
+    pub encoding: Encoding,
+    /// How confident the detection is.
+    pub encoding_source: EncodingSource,
+    /// The file starts with a byte-order mark.
+    pub has_bom: bool,
     pub eol: EolKind,
 }
 
@@ -87,8 +93,14 @@ pub fn open_blocking(path: &Path) -> Result<Opened, OpenError> {
         reason: e.to_string(),
     })?;
     let binary = looks_binary(&head);
-    let utf16_bom = has_utf16_bom(&head);
-    let eol = eol_of_sample(&head);
+    let (encoding, encoding_source, has_bom) = encoding::detect(&head);
+    // EOL detection is byte-level and encoding-independent for 8-bit codecs;
+    // UTF-16 needs code-unit alignment (ENC-03, ENC-04).
+    let eol = if encoding.is_utf16() {
+        eol_of_utf16(&head, encoding == Encoding::Utf16Le)
+    } else {
+        eol_of_sample(&head)
+    };
     Ok(Opened {
         source,
         path: path.to_path_buf(),
@@ -96,7 +108,9 @@ pub fn open_blocking(path: &Path) -> Result<Opened, OpenError> {
         len,
         head,
         binary,
-        utf16_bom,
+        encoding,
+        encoding_source,
+        has_bom,
         eol,
     })
 }
@@ -122,12 +136,8 @@ pub fn looks_binary(sample: &[u8]) -> bool {
     ctrl * 100 > 30 * n
 }
 
-/// True if `sample` starts with a UTF-16 LE (`FF FE`) or BE (`FE FF`) BOM.
-pub fn has_utf16_bom(sample: &[u8]) -> bool {
-    matches!(sample, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..])
-}
-
-/// Counts `\n` and `\r\n` pairs in `sample` to classify its line endings.
+/// Classifies the line endings in `sample` at byte level (ENC-03), counting
+/// `\n` (LF or CRLF) and lone `\r` (classic Mac CR) terminators.
 pub fn eol_of_sample(sample: &[u8]) -> EolKind {
     let mut lf = 0usize;
     let mut crlf = 0usize;
@@ -137,11 +147,76 @@ pub fn eol_of_sample(sample: &[u8]) -> EolKind {
             crlf += 1;
         }
     }
-    if lf == 0 {
+    let mut lone_cr = 0usize;
+    for pos in memchr::memchr_iter(b'\r', sample) {
+        if sample.get(pos + 1) != Some(&b'\n') {
+            lone_cr += 1;
+        }
+    }
+    classify_eol(lf, crlf, lone_cr)
+}
+
+/// Code-unit-aligned EOL classification for UTF-16 `head` (ENC-04): scans
+/// 2-byte code units (skipping a leading BOM); unit `0x000A` is LF and
+/// `0x000D` is CR. Bytes that merely look like `0x0A`/`0x0D` inside another
+/// code unit (e.g. U+4E0A in LE is `0A 4E`) are never counted.
+pub fn eol_of_utf16(head: &[u8], le: bool) -> EolKind {
+    let start = if matches!(head, [0xFF, 0xFE, ..] | [0xFE, 0xFF, ..]) {
+        2
+    } else {
+        0
+    };
+    let mut lf = 0usize;
+    let mut crlf = 0usize;
+    let mut lone_cr = 0usize;
+    let mut pending_cr = false;
+    let mut i = start;
+    while i + 1 < head.len() {
+        let unit = if le {
+            u16::from_le_bytes([head[i], head[i + 1]])
+        } else {
+            u16::from_be_bytes([head[i], head[i + 1]])
+        };
+        match unit {
+            0x000A => {
+                lf += 1;
+                if pending_cr {
+                    crlf += 1;
+                }
+                pending_cr = false;
+            }
+            0x000D => {
+                if pending_cr {
+                    // CR CR: two lone CR terminators.
+                    lone_cr += 1;
+                }
+                pending_cr = true;
+            }
+            _ => {
+                if pending_cr {
+                    lone_cr += 1;
+                }
+                pending_cr = false;
+            }
+        }
+        i += 2;
+    }
+    if pending_cr {
+        lone_cr += 1;
+    }
+    classify_eol(lf, crlf, lone_cr)
+}
+
+/// Shared classification: no terminators -> Unknown; all LF -> Lf; all CRLF
+/// -> Crlf; all lone CR -> Cr; anything else -> Mixed.
+fn classify_eol(lf: usize, crlf: usize, lone_cr: usize) -> EolKind {
+    if lf == 0 && lone_cr == 0 {
         EolKind::Unknown
-    } else if crlf == lf {
+    } else if lf == 0 {
+        EolKind::Cr
+    } else if crlf == lf && lone_cr == 0 {
         EolKind::Crlf
-    } else if crlf == 0 {
+    } else if crlf == 0 && lone_cr == 0 {
         EolKind::Lf
     } else {
         EolKind::Mixed
@@ -202,19 +277,72 @@ mod tests {
     }
 
     #[test]
-    fn utf16_bom() {
-        assert!(has_utf16_bom(&[0xFF, 0xFE, b'a', 0]));
-        assert!(has_utf16_bom(&[0xFE, 0xFF, 0, b'a']));
-        assert!(!has_utf16_bom(&[0xEF, 0xBB, 0xBF, b'a']));
-        assert!(!has_utf16_bom(&[0xFF]));
-    }
-
-    #[test]
     fn eol_sample() {
         assert_eq!(eol_of_sample(b"a\nb\n"), EolKind::Lf);
         assert_eq!(eol_of_sample(b"a\r\nb\r\n"), EolKind::Crlf);
         assert_eq!(eol_of_sample(b"a\r\nb\n"), EolKind::Mixed);
         assert_eq!(eol_of_sample(b"abc"), EolKind::Unknown);
+        // Lone CR terminators (ENC-03).
+        assert_eq!(eol_of_sample(b"a\rb\rc"), EolKind::Cr);
+        assert_eq!(eol_of_sample(b"a\r\nb\rc"), EolKind::Mixed);
+        assert_eq!(eol_of_sample(b"a\r\nb\n"), EolKind::Mixed);
+        // A trailing CR with nothing after it is still a terminator.
+        assert_eq!(eol_of_sample(b"abc\r"), EolKind::Cr);
+        // CR CR is two lone terminators.
+        assert_eq!(eol_of_sample(b"a\r\rb"), EolKind::Cr);
+    }
+
+    #[test]
+    fn eol_utf16_aligned() {
+        let le = |s: &str| -> Vec<u8> {
+            let mut v = Vec::new();
+            for u in s.encode_utf16() {
+                v.extend_from_slice(&u.to_le_bytes());
+            }
+            v
+        };
+        let be = |s: &str| -> Vec<u8> {
+            let mut v = Vec::new();
+            for u in s.encode_utf16() {
+                v.extend_from_slice(&u.to_be_bytes());
+            }
+            v
+        };
+        assert_eq!(eol_of_utf16(&le("a\nb\n"), true), EolKind::Lf);
+        assert_eq!(eol_of_utf16(&le("a\r\nb\r\n"), true), EolKind::Crlf);
+        assert_eq!(eol_of_utf16(&le("a\rb\r"), true), EolKind::Cr);
+        assert_eq!(eol_of_utf16(&le("a\r\nb\nc"), true), EolKind::Mixed);
+        assert_eq!(eol_of_utf16(&be("a\nb\n"), false), EolKind::Lf);
+        assert_eq!(eol_of_utf16(&be("a\r\nb\r\n"), false), EolKind::Crlf);
+        assert_eq!(eol_of_utf16(&be("a\rb\rc"), false), EolKind::Cr);
+        assert_eq!(eol_of_utf16(&be("abc"), false), EolKind::Unknown);
+        // A leading BOM is skipped, not treated as text.
+        let mut bom_le = vec![0xFF, 0xFE];
+        bom_le.extend_from_slice(&le("a\nb"));
+        assert_eq!(eol_of_utf16(&bom_le, true), EolKind::Lf);
+        let mut bom_be = vec![0xFE, 0xFF];
+        bom_be.extend_from_slice(&be("a\nb"));
+        assert_eq!(eol_of_utf16(&bom_be, false), EolKind::Lf);
+    }
+
+    #[test]
+    fn eol_utf16_false_newline_not_counted() {
+        let le_bytes =
+            |s: &str| -> Vec<u8> { s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect() };
+        // U+4E0A in UTF-16LE is the bytes `0A 4E`: a byte-level scan would
+        // see a newline, but at code-unit alignment it is just a CJK char.
+        let data = le_bytes("a\u{4E0A}b\n");
+        assert_eq!(&data[2..6], &[0x0A, 0x4E, 0x62, 0x00]);
+        // Exactly one real newline (the trailing \n), not two.
+        assert_eq!(eol_of_utf16(&data, true), EolKind::Lf);
+        assert_eq!(memchr::memchr_iter(b'\n', &data).count(), 2);
+
+        // Same in BE: U+4E0A is `4E 0A`.
+        let be: Vec<u8> = "a\u{4E0A}b\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_be_bytes())
+            .collect();
+        assert_eq!(eol_of_utf16(&be, false), EolKind::Lf);
     }
 
     #[test]

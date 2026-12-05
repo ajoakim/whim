@@ -4,6 +4,7 @@
 //! [`TextView`], and [`HexView`].
 
 use crate::copy::{CopyJob, CopyMsg};
+use crate::encoding::{Encoding, EncodingSource};
 use crate::filesource::FileSource;
 use crate::goto::{self, GotoTarget};
 use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
@@ -65,7 +66,13 @@ pub struct Doc {
     pub mode: ViewMode,
     pub sel: Selection,
     pub binary: bool,
-    pub utf16_bom: bool,
+    /// Detected codec of the file's bytes (ENC-01); drives view decoding,
+    /// indexing alignment and conversion.
+    pub encoding: Encoding,
+    /// How confident the encoding detection is.
+    pub encoding_source: EncodingSource,
+    /// The file starts with a byte-order mark.
+    pub has_bom: bool,
     pub binary_banner_dismissed: bool,
     pub pending_jump: Option<PendingJump>,
     pub eol: EolKind,
@@ -106,7 +113,9 @@ impl Doc {
             mode: ViewMode::Text,
             sel: Selection::caret(0),
             binary: false,
-            utf16_bom: false,
+            encoding: Encoding::Utf8,
+            encoding_source: EncodingSource::Default,
+            has_bom: false,
             binary_banner_dismissed: false,
             pending_jump: None,
             eol: EolKind::Lf,
@@ -163,7 +172,9 @@ impl Doc {
             mode: ViewMode::Text,
             sel: Selection::caret(0),
             binary: opened.binary,
-            utf16_bom: opened.utf16_bom,
+            encoding: opened.encoding,
+            encoding_source: opened.encoding_source,
+            has_bom: opened.has_bom,
             binary_banner_dismissed: false,
             pending_jump: None,
             eol: opened.eol,
@@ -184,10 +195,11 @@ impl Doc {
         self.undo.is_dirty(self.buffer.version())
     }
 
-    /// Line-ending bytes inserted by Enter key (D-04).
+    /// Line-ending bytes inserted by Enter key (D-04, ENC-03).
     pub fn eol_bytes(&self) -> &'static [u8] {
         match self.eol {
             EolKind::Crlf => b"\r\n",
+            EolKind::Cr => b"\r",
             EolKind::Lf | EolKind::Mixed | EolKind::Unknown => b"\n",
         }
     }
@@ -578,7 +590,9 @@ impl Doc {
         self.hex_view.jump_to(clamped);
         self.sel.clamp(opened.len);
         self.binary = opened.binary;
-        self.utf16_bom = opened.utf16_bom;
+        self.encoding = opened.encoding;
+        self.encoding_source = opened.encoding_source;
+        self.has_bom = opened.has_bom;
         self.binary_banner_dismissed = false;
         self.pending_jump = None;
         self.eol = opened.eol;
@@ -603,7 +617,12 @@ impl Doc {
         self.index.apply(&msg);
         if finished {
             self.index_job = None;
-            if let Some(eol) = self.index.eol() {
+            // The indexer counts raw `\n`/`\r` bytes; for UTF-16 documents that
+            // classification is meaningless (ENC-04), so keep the head-based
+            // detection from `Opened::eol`.
+            if !self.encoding.is_utf16()
+                && let Some(eol) = self.index.eol()
+            {
                 self.eol = eol;
             }
             if self.index.is_complete()

@@ -75,6 +75,7 @@ pub fn eol_label(k: EolKind) -> &'static str {
     match k {
         EolKind::Lf => "LF",
         EolKind::Crlf => "CRLF",
+        EolKind::Cr => "CR",
         EolKind::Mixed => "Mixed",
         EolKind::Unknown => "Unknown",
     }
@@ -359,6 +360,7 @@ mod tests {
         assert_eq!(eol_label(EolKind::Unknown), "Unknown");
         assert_eq!(eol_label(EolKind::Lf), "LF");
         assert_eq!(eol_label(EolKind::Crlf), "CRLF");
+        assert_eq!(eol_label(EolKind::Cr), "CR");
         assert_eq!(eol_label(EolKind::Mixed), "Mixed");
     }
 
