@@ -385,7 +385,10 @@ impl Doc {
         }
         let patches = self.buffer.same_length_patches();
         let orig_path = self.file_source.as_ref().map(|s| s.path());
-        let plan = SavePlan::decide(&dest, orig_path, self.buffer.len(), patches);
+        // WR-4: carry the doc's `(len, modified)` identity so in-place patching
+        // refuses an external same-length modification of the destination.
+        let identity = self.file_source.as_ref().map(|s| s.identity());
+        let plan = SavePlan::decide(&dest, orig_path, self.buffer.len(), patches, identity);
         let snapshot = self.buffer.snapshot();
         self.save_gen = self.save_gen.wrapping_add(1);
         self.save_job = Some(spawn_save(self.save_gen, plan, snapshot, notify));

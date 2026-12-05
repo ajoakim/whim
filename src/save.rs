@@ -8,6 +8,7 @@
 //! ([`free_space_bytes`]) before any rewrite, and every failure surfaces as a clear,
 //! actionable message (never a panic, never a silent failure).
 
+use crate::filesource::FileIdentity;
 use crate::piecetable::PieceSnapshot;
 use crate::source::{SourceError, TextSource};
 use std::fs::{self, OpenOptions};
@@ -89,11 +90,12 @@ fn human_bytes(n: u64) -> String {
 pub enum SavePlan {
     /// Same-length in-place patching of the file at `path` (D-05): write each
     /// `(offset, bytes)` run at its file offset, then `sync_all()`. Zero extra space.
-    /// `expected_len` is the on-disk length the patches were computed against; a
-    /// mismatch means the file changed underneath and the save is refused.
+    /// `expected` is the `(len, modified)` identity the patches were computed
+    /// against; a mismatch — including an external *same-length* modification
+    /// (WR-4) — means the file changed underneath and the save is refused.
     InPlace {
         path: PathBuf,
-        expected_len: u64,
+        expected: FileIdentity,
         patches: Vec<(u64, Vec<u8>)>,
     },
     /// Atomic streaming rewrite (D-01): stream the snapshot into a sibling temp file,
@@ -108,17 +110,24 @@ impl SavePlan {
     /// `patches` is [`PieceTable::same_length_patches`](crate::piecetable::PieceTable::same_length_patches):
     /// in-place patching is only chosen when the edits are pure same-length overwrites
     /// AND the destination is the buffer's own original file (`orig_path == Some(path)`).
-    /// Everything else — including Save As to a different path — is an atomic rewrite.
+    /// `identity` is the doc's `(len, modified)` file identity used to refuse in-place
+    /// patching over an externally modified file (WR-4); `None` falls back to a
+    /// length-only check. Everything else — including Save As to a different path — is
+    /// an atomic rewrite.
     pub fn decide(
         path: &Path,
         orig_path: Option<&Path>,
         snapshot_len: u64,
         patches: Option<Vec<(u64, Vec<u8>)>>,
+        identity: Option<FileIdentity>,
     ) -> Self {
         match patches {
             Some(patches) if orig_path == Some(path) => Self::InPlace {
                 path: path.to_path_buf(),
-                expected_len: snapshot_len,
+                expected: identity.unwrap_or(FileIdentity {
+                    len: snapshot_len,
+                    modified: None,
+                }),
                 patches,
             },
             _ => Self::Rewrite {
@@ -213,14 +222,14 @@ pub fn spawn_save(
         match plan {
             SavePlan::InPlace {
                 path,
-                expected_len,
+                expected,
                 patches,
             } => {
                 if cancel_w.load(Ordering::Relaxed) {
                     send(SaveMsg::Cancelled { generation });
                     return;
                 }
-                match patch_in_place(&path, expected_len, &patches) {
+                match patch_in_place(&path, expected, &patches) {
                     Ok(()) => {
                         send(SaveMsg::Done { generation, path });
                     }
@@ -412,23 +421,31 @@ pub fn atomic_replace(temp: &Path, dest: &Path) -> io::Result<()> {
 
 /// Patches same-length in-place overwrites into the file at `path` (SAVE-02, D-05).
 ///
-/// Verifies the file length still matches `expected_len` (the length the patches were
-/// computed against), seeks to each patch offset, writes the bytes, then `sync_all()`s.
-/// A read-only file, a missing file, or a length mismatch yields a clear error
-/// (SAVE-08); the destination is never left partially patched on an open/length error.
+/// Opens the destination, then verifies its `(len, modified)` identity still
+/// matches `expected` — the identity the patches were computed against — through
+/// the open handle, so an external modification *of the same length* (WR-4) is
+/// refused instead of silently patched over. Then seeks to each patch offset,
+/// writes the bytes, and `sync_all()`s. A read-only file, a missing file, or an
+/// identity mismatch yields a clear error (SAVE-08); the destination is never
+/// left partially patched on an open/identity error.
 pub fn patch_in_place(
     path: &Path,
-    expected_len: u64,
+    expected: FileIdentity,
     patches: &[(u64, Vec<u8>)],
 ) -> io::Result<()> {
-    let meta = fs::metadata(path)?;
-    if meta.len() != expected_len {
+    let mut file = OpenOptions::new().write(true).open(path)?;
+    // Check identity through the open handle to narrow the TOCTOU window.
+    let meta = file.metadata()?;
+    let changed = meta.len() != expected.len
+        || expected
+            .modified
+            .is_some_and(|m| meta.modified().ok() != Some(m));
+    if changed {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "file changed on disk since it was opened",
         ));
     }
-    let mut file = OpenOptions::new().write(true).open(path)?;
     for (offset, bytes) in patches {
         if bytes.is_empty() {
             continue;
@@ -546,33 +563,50 @@ mod tests {
         let path = Path::new("data/file.bin");
         let other = Path::new("other/file.bin");
         let patches = Some(vec![(1, b"A".to_vec())]);
+        let id = FileIdentity {
+            len: 7,
+            modified: None,
+        };
 
-        match SavePlan::decide(path, Some(path), 10, patches.clone()) {
+        match SavePlan::decide(path, Some(path), 10, patches.clone(), Some(id)) {
             SavePlan::InPlace {
-                expected_len,
+                expected,
                 patches: p,
                 ..
             } => {
-                assert_eq!(expected_len, 10);
+                assert_eq!(expected, id);
                 assert_eq!(p, vec![(1, b"A".to_vec())]);
             }
             _ => panic!("expected InPlace for same-path same-length overwrites"),
         }
+        // Without an identity, InPlace falls back to a length-only check.
+        match SavePlan::decide(path, Some(path), 10, patches.clone(), None) {
+            SavePlan::InPlace { expected, .. } => {
+                assert_eq!(
+                    expected,
+                    FileIdentity {
+                        len: 10,
+                        modified: None
+                    }
+                );
+            }
+            _ => panic!(),
+        }
         // Save As to a different path is always a rewrite.
         assert!(matches!(
-            SavePlan::decide(path, Some(other), 10, patches.clone()),
+            SavePlan::decide(path, Some(other), 10, patches.clone(), Some(id)),
             SavePlan::Rewrite { .. }
         ));
         // No original source ("Untitled") or no patches: rewrite.
         assert!(matches!(
-            SavePlan::decide(path, None, 10, patches.clone()),
+            SavePlan::decide(path, None, 10, patches.clone(), Some(id)),
             SavePlan::Rewrite { .. }
         ));
         assert!(matches!(
-            SavePlan::decide(path, Some(path), 10, None),
+            SavePlan::decide(path, Some(path), 10, None, Some(id)),
             SavePlan::Rewrite { .. }
         ));
-        match SavePlan::decide(path, None, 42, None) {
+        match SavePlan::decide(path, None, 42, None, None) {
             SavePlan::Rewrite { needed_bytes, .. } => assert_eq!(needed_bytes, 42),
             _ => panic!(),
         }
@@ -596,21 +630,73 @@ mod tests {
     }
 
     #[test]
-    fn patch_in_place_writes_runs_and_validates_length() {
+    fn patch_in_place_writes_runs_and_validates_identity() {
         let dir = TempDir::new();
         let path = dir.file("p.bin", b"abcdef");
+        let six = FileIdentity {
+            len: 6,
+            modified: None,
+        };
 
-        patch_in_place(&path, 6, &[(1, b"XY".to_vec()), (4, b"Z".to_vec())]).unwrap();
+        patch_in_place(&path, six, &[(1, b"XY".to_vec()), (4, b"Z".to_vec())]).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"aXYdZf");
 
         // Length mismatch refuses the write and leaves the file untouched.
-        let err = patch_in_place(&path, 5, &[(0, b"Q".to_vec())]).unwrap_err();
+        let err = patch_in_place(
+            &path,
+            FileIdentity {
+                len: 5,
+                modified: None,
+            },
+            &[(0, b"Q".to_vec())],
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
         assert_eq!(fs::read(&path).unwrap(), b"aXYdZf");
 
         // Missing file -> NotFound.
-        let err = patch_in_place(&dir.path().join("nope.bin"), 0, &[]).unwrap_err();
+        let err = patch_in_place(&dir.path().join("nope.bin"), six, &[]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn patch_in_place_refuses_external_same_length_modification() {
+        // WR-4: an external tool rewrites the file with different bytes of the
+        // same length; the (len, mtime) identity captured before that must
+        // refuse the in-place patch instead of mixing stale and new content.
+        let dir = TempDir::new();
+        let path = dir.file("ext.bin", b"abcdef");
+        let before = fs::metadata(&path).unwrap();
+        let identity = FileIdentity {
+            len: before.len(),
+            modified: before.modified().ok(),
+        };
+        assert!(identity.modified.is_some(), "test FS must report mtime");
+
+        // Sleep past the timestamp granularity, then modify with same length.
+        std::thread::sleep(Duration::from_millis(30));
+        fs::write(&path, b"123456").unwrap();
+
+        let err = patch_in_place(&path, identity, &[(0, b"Z".to_vec())]).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"123456",
+            "external content must not be patched over"
+        );
+
+        // The current identity patches fine.
+        let now = fs::metadata(&path).unwrap();
+        patch_in_place(
+            &path,
+            FileIdentity {
+                len: now.len(),
+                modified: now.modified().ok(),
+            },
+            &[(0, b"Z".to_vec())],
+        )
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"Z23456");
     }
 
     #[cfg(windows)]
@@ -620,7 +706,15 @@ mod tests {
         let path = dir.file("ro.bin", b"abcdef");
         set_readonly(&path, true);
 
-        let err = patch_in_place(&path, 6, &[(0, b"Z".to_vec())]).unwrap_err();
+        let err = patch_in_place(
+            &path,
+            FileIdentity {
+                len: 6,
+                modified: None,
+            },
+            &[(0, b"Z".to_vec())],
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(
             describe_io("save file", &err),
@@ -656,7 +750,15 @@ mod tests {
         let path = dir.file("ro.bin", b"abcdef");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
 
-        let err = patch_in_place(&path, 6, &[(0, b"Z".to_vec())]).unwrap_err();
+        let err = patch_in_place(
+            &path,
+            FileIdentity {
+                len: 6,
+                modified: None,
+            },
+            &[(0, b"Z".to_vec())],
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -680,7 +782,7 @@ mod tests {
 
         let snap = pt.snapshot();
         // Force a rewrite even though this could be eligible, to exercise the stream path.
-        let plan = SavePlan::decide(&path, Some(&path), snap.len(), None);
+        let plan = SavePlan::decide(&path, Some(&path), snap.len(), None, None);
         assert!(matches!(plan, SavePlan::Rewrite { .. }));
 
         let job = spawn_save(9, plan, snap, Box::new(|| {}));
@@ -710,7 +812,13 @@ mod tests {
         let patches = pt.same_length_patches().unwrap();
         assert_eq!(patches, vec![(2, b"Z".to_vec())]);
 
-        let plan = SavePlan::decide(&path, Some(&path), pt.len(), Some(patches));
+        let plan = SavePlan::decide(
+            &path,
+            Some(&path),
+            pt.len(),
+            Some(patches),
+            Some(src.identity()),
+        );
         assert!(matches!(plan, SavePlan::InPlace { .. }));
 
         let job = spawn_save(10, plan, pt.snapshot(), Box::new(|| {}));
@@ -809,7 +917,10 @@ mod tests {
 
         let plan = SavePlan::InPlace {
             path: path.clone(),
-            expected_len: 6,
+            expected: FileIdentity {
+                len: 6,
+                modified: None,
+            },
             patches: vec![(0, b"Z".to_vec())],
         };
         let job = spawn_save(
