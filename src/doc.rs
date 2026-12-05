@@ -5,7 +5,7 @@
 
 use crate::copy::{CopyJob, CopyMsg};
 use crate::encoding::{ConvertTransform, Encoding, EncodingSource};
-use crate::filesource::FileSource;
+use crate::filesource::{self, FileIdentity, FileSource, ProbeError};
 use crate::goto::{self, GotoTarget};
 use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
 use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
@@ -20,10 +20,24 @@ use crate::view::textview::TextView;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Files larger than 64 MiB open with word wrap disabled by default (D-05).
 pub const LARGE_WRAP_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Outcome of a [`Doc::poll_change`] probe (SAVE-06/07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollResult {
+    /// Not polled: no path / no file source, a save is in flight, or the 2 s
+    /// throttle has not elapsed yet.
+    NA,
+    /// The file's identity still matches the accepted one.
+    Unchanged,
+    /// The file changed on disk; [`Doc::external_change`] now carries the new identity.
+    Changed,
+    /// The path no longer exists (deleted / renamed away); [`Doc::path_gone`] is set.
+    Gone,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewMode {
@@ -117,6 +131,24 @@ pub struct Doc {
     /// Selection range of a pending cut, applied when the copy worker delivers
     /// the cut text; per-doc so a background tab's cut lands on the right buffer.
     pub active_cut_range: Option<Range<u64>>,
+    /// The `(len, modified)` identity the buffer was opened against (or last
+    /// saved / adopted to). External changes are detected by comparing change
+    /// polls against this (SAVE-06). `None` for untitled docs.
+    pub accepted_identity: Option<FileIdentity>,
+    /// A detected but not-yet-handled external change; `Some` drives the
+    /// "File changed on disk." banner on the active tab (SAVE-06).
+    pub external_change: Option<FileIdentity>,
+    /// The identity the user dismissed via **Ignore**; recorded so that change
+    /// does not re-banner, while a FURTHER change still re-triggers detection
+    /// (SAVE-06). No rebase happens — stale uncached reads surface through the
+    /// existing frozen/error path.
+    pub acknowledged_change: Option<FileIdentity>,
+    /// The file at `path` was deleted / renamed away (SAVE-07). In-place Save is
+    /// disabled; the open handle is kept (Windows/Unix keep reads valid on
+    /// unlinked/open files) so Save As can still evacuate the buffer.
+    pub path_gone: bool,
+    /// Throttle state for [`Doc::poll_change`] (see [`Doc::CHANGE_POLL`]).
+    last_poll: Instant,
 }
 
 impl Doc {
@@ -159,6 +191,11 @@ impl Doc {
             convert_offer: None,
             convert_target: None,
             active_cut_range: None,
+            accepted_identity: None,
+            external_change: None,
+            acknowledged_change: None,
+            path_gone: false,
+            last_poll: Instant::now(),
         }
     }
 
@@ -193,6 +230,9 @@ impl Doc {
         let file_arc = Arc::new(opened.source);
         let buffer = PieceTable::from_source(Arc::clone(&file_arc) as Arc<dyn TextSource>);
         let undo = UndoStack::new(buffer.version());
+        // The buffer is opened against the file's identity AT OPEN time; change
+        // polls compare against this (SAVE-06).
+        let accepted_identity = Some(file_arc.identity());
 
         Self {
             path: Some(opened.path),
@@ -231,6 +271,11 @@ impl Doc {
             convert_offer: None,
             convert_target: None,
             active_cut_range: None,
+            accepted_identity,
+            external_change: None,
+            acknowledged_change: None,
+            path_gone: false,
+            last_poll: Instant::now(),
         }
     }
 
@@ -460,6 +505,122 @@ impl Doc {
         }
     }
 
+    // ---- External change safety (SAVE-06, SAVE-07) ----
+
+    /// Minimum interval between two metadata probes (SAVE-06). The poll itself is
+    /// a single `std::fs::metadata` syscall, so this throttles syscalls, not work.
+    pub const CHANGE_POLL: Duration = Duration::from_secs(2);
+
+    /// Probes the file's `(len, modified)` identity and compares it against the
+    /// accepted one (SAVE-06/07). Throttled to one probe per [`CHANGE_POLL`](Self::CHANGE_POLL);
+    /// a no-op for untitled docs and while a save is in flight. Transient I/O errors
+    /// are never user-visible.
+    ///
+    /// - `Gone`: the path vanished — [`path_gone`](Self::path_gone) is set and the
+    ///   open handle is kept so Save As can still evacuate the buffer (SAVE-07).
+    /// - `Changed`: the identity differs from both the accepted and the
+    ///   acknowledged one — [`external_change`](Self::external_change) carries the
+    ///   new identity and drives the banner.
+    /// - `Unchanged`: identity matches (a `path_gone` doc whose path is valid again
+    ///   clears the flag here).
+    pub fn poll_change(&mut self, now: Instant) -> PollResult {
+        if self.path.is_none() || self.file_source.is_none() || self.save_job.is_some() {
+            return PollResult::NA;
+        }
+        if now.duration_since(self.last_poll) < Self::CHANGE_POLL {
+            return PollResult::NA;
+        }
+        self.last_poll = now;
+        let Some(path) = self.path.as_ref() else {
+            return PollResult::NA;
+        };
+        match filesource::probe_identity(path) {
+            Err(ProbeError::Gone) => {
+                self.path_gone = true;
+                self.external_change = None;
+                PollResult::Gone
+            }
+            // Transient (permissions, network hiccup, ...): never user-visible.
+            Err(ProbeError::Io(_)) => PollResult::NA,
+            Ok(id) => {
+                if self.accepted_identity != Some(id) && self.acknowledged_change != Some(id) {
+                    self.external_change = Some(id);
+                    self.path_gone = false;
+                    PollResult::Changed
+                } else {
+                    self.path_gone = false;
+                    PollResult::Unchanged
+                }
+            }
+        }
+    }
+
+    /// Forces the next [`poll_change`](Self::poll_change) to probe immediately —
+    /// called on the window-focus edge so alt-tabbing back surfaces changes at once.
+    pub fn touch_poll(&mut self) {
+        self.last_poll = Instant::now()
+            .checked_sub(Self::CHANGE_POLL)
+            .unwrap_or_else(Instant::now);
+    }
+
+    /// Adopts a detected external change while KEEPING the user's edits (SAVE-06
+    /// "Keep editing"): re-identifies the file source, swaps the piece table's
+    /// original source (add-buffer pieces stay at their recorded offsets), rebuilds
+    /// the line index over the merged head and restarts the background indexer.
+    /// The undo stack and the recovery journal are untouched; a doc that was clean
+    /// stays clean at the new version.
+    pub fn adopt_external(&mut self, notify: Box<dyn Fn() + Send>) -> Result<(), String> {
+        if self.external_change.is_none() {
+            return Err("no external change to adopt".to_owned());
+        }
+        let Some(fs) = self.file_source.as_ref() else {
+            return Err("this document has no file".to_owned());
+        };
+        let new_fs = fs
+            .reidentified()
+            .map_err(|e| format!("could not re-open the file: {e}"))?;
+        let arc = Arc::new(new_fs);
+        let was_clean = !self.is_dirty();
+        self.buffer
+            .swap_original(Arc::clone(&arc) as Arc<dyn TextSource>);
+        if was_clean {
+            // The buffer now IS the file on disk: stay clean at the new version.
+            self.undo.mark_clean(self.buffer.version());
+        }
+        self.file_source = Some(Arc::clone(&arc));
+        // The byte offsets shifted: rebuild the index over the merged head and
+        // restart the background indexer with the doc's scan mode.
+        self.cancel_index();
+        let len = self.buffer.len();
+        let scan = NewlineScan::for_encoding(self.encoding);
+        let head = read_clamped(&self.buffer, 0, open::HEAD_BYTES).unwrap_or_default();
+        self.index = LineIndex::new(len, &head, scan);
+        self.index_job = if len > 0 {
+            arc.reopen_for_scan()
+                .ok()
+                .map(|scan_src| spawn_indexer(self.generation, Box::new(scan_src), notify, scan))
+        } else {
+            None
+        };
+        self.accepted_identity = Some(arc.identity());
+        self.external_change = None;
+        self.acknowledged_change = None;
+        self.path_gone = false;
+        self.frozen = false;
+        self.sel.clamp(len);
+        Ok(())
+    }
+
+    /// Dismisses the banner WITHOUT rebasing (SAVE-06 "Ignore"): records the
+    /// detected identity as acknowledged so this change does not re-banner; a
+    /// further change still re-triggers detection. Stale uncached reads surface
+    /// through the existing frozen/error path.
+    pub fn ignore_external(&mut self) {
+        if let Some(id) = self.external_change.take() {
+            self.acknowledged_change = Some(id);
+        }
+    }
+
     // ---- Safe save (SAVE-01..SAVE-05, D-01..D-06) ----
 
     /// True while a background save is running for this doc.
@@ -595,6 +756,14 @@ impl Doc {
                         self.buffer
                             .rebase_to_source(Arc::clone(&arc) as Arc<dyn TextSource>);
                         self.undo.mark_clean(self.buffer.version());
+                        // The saved file is the new baseline: change polls compare
+                        // against its identity and any pending external-change state
+                        // is obsolete (SAVE-06).
+                        self.accepted_identity = Some(arc.identity());
+                        self.external_change = None;
+                        self.acknowledged_change = None;
+                        self.path_gone = false;
+                        self.last_poll = Instant::now();
                         if let Some(pc) = self.pending_convert.take() {
                             self.apply_converted(pc, notify);
                         }
@@ -749,6 +918,13 @@ impl Doc {
         self.journal = None;
         let prev_top = self.current_top();
         let file_arc = Arc::new(opened.source);
+        // A reload re-baselines everything: the fresh open's identity becomes the
+        // accepted one and all external-change state is obsolete (SAVE-06).
+        self.accepted_identity = Some(file_arc.identity());
+        self.external_change = None;
+        self.acknowledged_change = None;
+        self.path_gone = false;
+        self.last_poll = Instant::now();
         self.path = Some(opened.path);
         self.name = opened.name;
         self.index = LineIndex::new(
@@ -1533,5 +1709,162 @@ mod tests {
         assert_eq!(doc.eol_bytes_for().as_ref(), b"\x00\x0a");
         doc.eol = EolKind::Crlf;
         assert_eq!(doc.eol_bytes_for().as_ref(), b"\x00\x0d\x00\x0a");
+    }
+
+    // ---- 05-03: external change tracking (SAVE-06, SAVE-07) ----
+
+    /// Appends `bytes` to `path` as an external writer would.
+    fn append_external(path: &std::path::Path, bytes: &[u8]) {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn poll_change_tracks_change_adopt_and_unchanged() {
+        let dir = TempDir::new();
+        let path = dir.file("fc.txt", b"hello\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let t = Instant::now() + Duration::from_secs(10);
+
+        // First poll: the identity matches -> Unchanged.
+        assert_eq!(doc.poll_change(t), PollResult::Unchanged);
+        // Throttled: an immediate second poll is a no-op.
+        assert_eq!(doc.poll_change(t + Duration::from_secs(1)), PollResult::NA);
+
+        // An external rewrite (new content, new length) is detected.
+        std::fs::write(&path, b"HELLO world\n").unwrap();
+        let t2 = t + Duration::from_secs(10);
+        assert_eq!(doc.poll_change(t2), PollResult::Changed);
+        let detected = doc.external_change.expect("external change detected");
+        assert_eq!(detected.len, 12);
+
+        // A dirty edit survives the adopt at its recorded offset ...
+        doc.apply_edit(0..0, b"X", EditOrigin::Text, false).unwrap();
+        assert!(doc.is_dirty());
+        doc.adopt_external(Box::new(|| {})).unwrap();
+        assert!(doc.is_dirty(), "unsaved edits survive Keep editing");
+        // The piece layout is untouched: the add edit stays at offset 0 and the
+        // unedited original region now reads the NEW file's bytes at the same
+        // offsets ("HELLO " = the first 6 bytes of the new content).
+        assert_eq!(read_clamped(&doc.buffer, 0, 8).unwrap(), b"XHELLO ");
+        assert_eq!(doc.len(), 7);
+        // ... and the doc is quiet again.
+        assert_eq!(
+            doc.poll_change(t2 + Duration::from_secs(10)),
+            PollResult::Unchanged
+        );
+        assert!(doc.external_change.is_none());
+        assert_eq!(
+            doc.accepted_identity,
+            Some(doc.file_source.as_ref().unwrap().identity()),
+            "the adopted identity becomes the accepted one"
+        );
+    }
+
+    #[test]
+    fn adopt_external_keeps_a_clean_doc_clean() {
+        let dir = TempDir::new();
+        let path = dir.file("clean.txt", b"hello\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let t = Instant::now() + Duration::from_secs(10);
+
+        // Same-length in-place modification.
+        std::fs::write(&path, b"HELLO\n").unwrap();
+        assert_eq!(doc.poll_change(t), PollResult::Changed);
+        doc.adopt_external(Box::new(|| {})).unwrap();
+        assert!(!doc.is_dirty(), "a clean doc that adopted stays clean");
+        assert_eq!(read_clamped(&doc.buffer, 0, 6).unwrap(), b"HELLO\n");
+    }
+
+    #[test]
+    fn poll_change_gone_then_recreated() {
+        let dir = TempDir::new();
+        let path = dir.file("gone.txt", b"hello\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let t = Instant::now() + Duration::from_secs(10);
+
+        // Deletion: path_gone latches, no panic, and the open handle keeps reads
+        // valid (Windows/Unix keep unlinked-but-open files readable) (SAVE-07).
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(doc.poll_change(t), PollResult::Gone);
+        assert!(doc.path_gone);
+        assert!(doc.external_change.is_none());
+        assert_eq!(read_clamped(&doc.buffer, 0, 5).unwrap(), b"hello");
+
+        // Recreation: path_gone clears and the (different) content re-arms detection.
+        std::fs::write(&path, b"fresh\n").unwrap();
+        let res = doc.poll_change(t + Duration::from_secs(10));
+        assert!(!doc.path_gone);
+        assert_eq!(res, PollResult::Changed);
+        assert_eq!(doc.external_change.expect("change detected").len, 6);
+    }
+
+    #[test]
+    fn poll_change_noops_for_untitled_and_during_save() {
+        let mut untitled = Doc::new_empty(1);
+        untitled.journal_broken = true;
+        let t = Instant::now() + Duration::from_secs(10);
+        assert_eq!(
+            untitled.poll_change(t),
+            PollResult::NA,
+            "untitled docs are never polled"
+        );
+
+        let dir = TempDir::new();
+        let path = dir.file("sv.txt", b"data");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        doc.apply_edit(0..0, b"x", EditOrigin::Text, false).unwrap();
+        doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+        assert_eq!(
+            doc.poll_change(t),
+            PollResult::NA,
+            "no probe while a save is in flight"
+        );
+        doc.cancel_save();
+    }
+
+    #[test]
+    fn ignore_external_suppresses_same_change_but_not_new_ones() {
+        let dir = TempDir::new();
+        let path = dir.file("ig.txt", b"one\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let t = Instant::now() + Duration::from_secs(10);
+
+        append_external(&path, b"two\n");
+        assert_eq!(doc.poll_change(t), PollResult::Changed);
+        doc.ignore_external();
+        assert!(doc.external_change.is_none());
+        // The SAME identity polled again stays suppressed (no re-banner) ...
+        assert_eq!(
+            doc.poll_change(t + Duration::from_secs(10)),
+            PollResult::Unchanged
+        );
+        // ... but a FURTHER change re-triggers the banner.
+        append_external(&path, b"three\n");
+        assert_eq!(
+            doc.poll_change(t + Duration::from_secs(20)),
+            PollResult::Changed
+        );
+    }
+
+    #[test]
+    fn adopt_external_errors_without_a_change() {
+        let dir = TempDir::new();
+        let path = dir.file("na.txt", b"x");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        assert!(doc.adopt_external(Box::new(|| {})).is_err());
     }
 }
