@@ -177,7 +177,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
-| 5. Encoding, Tabs & File-Change Safety | 0/TBD | Not started | - |
+| 5. Encoding, Tabs & File-Change Safety | 3/4 | In Progress | - |
 | 6. Search, Replace & Tail | 0/TBD | Not started | - |
 | 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
 | 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |
