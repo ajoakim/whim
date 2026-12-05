@@ -4,6 +4,7 @@
 //! Inside the indexed prefix `line_of`/`offset_of` are exact; beyond it they estimate
 //! from the average line length seen so far.
 
+use crate::encoding::Encoding;
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +15,33 @@ use std::time::{Duration, Instant};
 pub const BLOCK: u64 = 65_536;
 pub const INDEX_READ: usize = 4 * 1024 * 1024;
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How the background indexer counts newlines (ENC-04, ENC-05).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NewlineScan {
+    /// Byte-level `\n`/`\r` scans: exact for UTF-8 and every 8-bit legacy
+    /// codec, whose trail bytes can never be `0x0A`/`0x0D` (Shift-JIS trail
+    /// 0x40-0xFC, GBK/Big5 trail >= 0x40, EUC trail >= 0xA1).
+    Bytes,
+    /// UTF-16: count only code units equal to U+000A / U+000D. `phase` is the
+    /// parity of the global byte offset of the `0x0A`/`0x0D` byte: 0 for
+    /// little-endian (BOM or not — the 2-byte BOM keeps parity), 1 for
+    /// big-endian. The partner byte of the pair must be `0x00`, so a CJK code
+    /// unit like U+4E0A (LE bytes `0A 4E`) is never mistaken for a newline.
+    Aligned2 { phase: usize },
+}
+
+impl NewlineScan {
+    /// The scan mode a document with `encoding` needs.
+    pub fn for_encoding(encoding: Encoding) -> Self {
+        match encoding {
+            Encoding::Utf16Le => Self::Aligned2 { phase: 0 },
+            Encoding::Utf16Be => Self::Aligned2 { phase: 1 },
+            // UTF-8 and all 8-bit legacy codecs: byte scans are exact.
+            _ => Self::Bytes,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exactness {
@@ -53,6 +81,63 @@ impl IndexMsg {
     }
 }
 
+/// Counts LF newlines in `buf` under `scan`; `base` is the global byte offset
+/// of `buf[0]`. For aligned scans a partner byte past the buffer end cannot be
+/// verified, so a terminator at the very last byte is not counted.
+pub fn count_newlines(buf: &[u8], base: u64, scan: NewlineScan) -> u64 {
+    match scan {
+        NewlineScan::Bytes => memchr::memchr_iter(b'\n', buf).count() as u64,
+        NewlineScan::Aligned2 { phase } => {
+            let mut n = 0u64;
+            for i in memchr::memchr_iter(b'\n', buf) {
+                if (base + i as u64) % 2 == phase as u64 && partner_zero(buf, i, phase, buf, 0) {
+                    n += 1;
+                }
+            }
+            n
+        }
+    }
+}
+
+/// Returns the offset (relative to `buf`) just past the `need`-th (0-based)
+/// newline within the logical window `buf[..limit]`. For aligned scans the
+/// result skips the whole 2-byte LF code unit (LE: `pos + 2`; BE: the `0x0A`
+/// byte is the unit's second byte, so `pos + 1`), keeping line starts
+/// code-unit aligned. `buf` may carry one byte of slack past `limit` for the
+/// partner-byte lookahead.
+fn nth_newline_end(
+    buf: &[u8],
+    limit: usize,
+    base: u64,
+    need: u64,
+    scan: NewlineScan,
+) -> Option<u64> {
+    match scan {
+        NewlineScan::Bytes => {
+            let pos = memchr::memchr_iter(b'\n', &buf[..limit]).nth(need as usize)?;
+            Some(pos as u64 + 1)
+        }
+        NewlineScan::Aligned2 { phase } => {
+            let mut seen = 0u64;
+            let mut i = 0usize;
+            while i < limit {
+                if buf[i] == b'\n'
+                    && (base + i as u64) % 2 == phase as u64
+                    && partner_zero(buf, i, phase, buf, 0)
+                {
+                    if seen == need {
+                        let width = if phase == 0 { 2 } else { 1 };
+                        return Some(i as u64 + width);
+                    }
+                    seen += 1;
+                }
+                i += 1;
+            }
+            None
+        }
+    }
+}
+
 pub struct LineIndex {
     len: u64,
     cum: Vec<u64>,
@@ -65,11 +150,13 @@ pub struct LineIndex {
     total_newlines: u64,
     cr_total: u64,
     head_avg: Option<f64>,
+    /// Newline counting mode (byte vs code-unit aligned), matching the indexer.
+    scan: NewlineScan,
 }
 
 impl LineIndex {
-    pub fn new(len: u64, head: &[u8]) -> Self {
-        let head_nl = memchr::memchr_iter(b'\n', head).count();
+    pub fn new(len: u64, head: &[u8], scan: NewlineScan) -> Self {
+        let head_nl = count_newlines(head, 0, scan);
         let head_avg = if head_nl > 0 {
             Some(head.len() as f64 / head_nl as f64)
         } else {
@@ -86,6 +173,7 @@ impl LineIndex {
             total_newlines: 0,
             cr_total: 0,
             head_avg,
+            scan,
         }
     }
 
@@ -219,7 +307,7 @@ impl LineIndex {
             let delta = usize::try_from(off.saturating_sub(blk_start)).unwrap_or(0);
             let extra = if delta > 0 {
                 let bytes = read_clamped(src, blk_start, delta)?;
-                memchr::memchr_iter(b'\n', &bytes).count() as u64
+                count_newlines(&bytes, blk_start, self.scan)
             } else {
                 0
             };
@@ -265,10 +353,14 @@ impl LineIndex {
                     .map_err(|_| SourceError::Changed)?;
                 let need =
                     usize::try_from(line0 - self.cum[b] - 1).map_err(|_| SourceError::Changed)?;
-                let buf = read_clamped(src, blk_start, scan_len)?;
-                if let Some(pos) = memchr::memchr_iter(b'\n', &buf).nth(need) {
+                // One slack byte so an aligned terminator at the window end can
+                // verify its code-unit partner.
+                let buf = read_clamped(src, blk_start, scan_len + 1)?;
+                if let Some(end) =
+                    nth_newline_end(&buf, scan_len, blk_start, need as u64, self.scan)
+                {
                     return Ok((
-                        blk_start.saturating_add(pos as u64 + 1).min(self.len),
+                        blk_start.saturating_add(end).min(self.len),
                         Exactness::Exact,
                     ));
                 }
@@ -281,10 +373,12 @@ impl LineIndex {
                     usize::try_from(line0 - last_cum - 1).map_err(|_| SourceError::Changed)?;
                 let tail_len = usize::try_from(self.len.saturating_sub(blk_start))
                     .map_err(|_| SourceError::Changed)?;
-                let buf = read_clamped(src, blk_start, tail_len)?;
-                if let Some(pos) = memchr::memchr_iter(b'\n', &buf).nth(need) {
+                let buf = read_clamped(src, blk_start, tail_len + 1)?;
+                if let Some(end) =
+                    nth_newline_end(&buf, tail_len, blk_start, need as u64, self.scan)
+                {
                     return Ok((
-                        blk_start.saturating_add(pos as u64 + 1).min(self.len),
+                        blk_start.saturating_add(end).min(self.len),
                         Exactness::Exact,
                     ));
                 }
@@ -378,6 +472,7 @@ pub fn spawn_indexer(
     generation: u64,
     src: Box<dyn TextSource>,
     notify: Box<dyn Fn() + Send>,
+    scan: NewlineScan,
 ) -> IndexJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = Arc::clone(&cancel);
@@ -434,10 +529,17 @@ pub fn spawn_indexer(
                 let rem = step - off;
                 let blk_len = rem.min(BLOCK as usize);
                 let slice = &buf[off..off + blk_len];
-                total_nl =
-                    total_nl.saturating_add(memchr::memchr_iter(b'\n', slice).count() as u64);
-                cr_total =
-                    cr_total.saturating_add(memchr::memchr_iter(b'\r', slice).count() as u64);
+                let (nl, cr) = match scan {
+                    NewlineScan::Bytes => (
+                        memchr::memchr_iter(b'\n', slice).count() as u64,
+                        memchr::memchr_iter(b'\r', slice).count() as u64,
+                    ),
+                    NewlineScan::Aligned2 { phase } => {
+                        count_aligned(slice, pos.saturating_add(off as u64), phase, &buf, off)
+                    }
+                };
+                total_nl = total_nl.saturating_add(nl);
+                cr_total = cr_total.saturating_add(cr);
                 if blk_len == BLOCK as usize {
                     covered = covered.saturating_add(BLOCK);
                     pending.push(total_nl);
@@ -493,6 +595,47 @@ pub fn spawn_indexer(
         cancel,
         rx,
         handle: Some(handle),
+    }
+}
+
+/// Counts UTF-16-aligned LF/CR code units in `slice` (ENC-04).
+///
+/// `base` is the global byte offset of `slice` and `phase` the parity that the
+/// `0x0A`/`0x0D` byte must have. A candidate only counts when the other byte
+/// of its code unit is `0x00`, so CJK units like U+4E0A (LE `0A 4E`) are not
+/// newlines. A partner byte sitting just past the block boundary is looked up
+/// in `buf` (the whole read chunk), which keeps block-sized slices exact.
+fn count_aligned(slice: &[u8], base: u64, phase: usize, buf: &[u8], buf_off: usize) -> (u64, u64) {
+    let mut nl = 0u64;
+    let mut cr = 0u64;
+    for i in memchr::memchr_iter(b'\n', slice) {
+        if (base + i as u64) % 2 == phase as u64 && partner_zero(slice, i, phase, buf, buf_off) {
+            nl += 1;
+        }
+    }
+    for i in memchr::memchr_iter(b'\r', slice) {
+        if (base + i as u64) % 2 == phase as u64 && partner_zero(slice, i, phase, buf, buf_off) {
+            cr += 1;
+        }
+    }
+    (nl, cr)
+}
+
+/// True when the code-unit partner of the terminator byte at `slice[i]` is `0x00`.
+fn partner_zero(slice: &[u8], i: usize, phase: usize, buf: &[u8], buf_off: usize) -> bool {
+    if phase == 0 {
+        // LE: the `0x0A`/`0x0D` low byte sits at an even offset; the `0x00`
+        // high byte follows (possibly in the next block of the same chunk).
+        if i + 1 < slice.len() {
+            slice[i + 1] == 0
+        } else {
+            buf.get(buf_off + i + 1) == Some(&0)
+        }
+    } else {
+        // BE: the `0x0A`/`0x0D` low byte sits at an odd offset; the `0x00`
+        // high byte precedes it. `i == 0` would need the previous chunk; block
+        // and chunk offsets are always even, so parity excludes that case.
+        i >= 1 && slice[i - 1] == 0
     }
 }
 
@@ -575,8 +718,13 @@ mod tests {
             let rate = rates[case % rates.len()];
             let data = fixtures::random_text(&mut rng, len, rate);
             let head = &data[..data.len().min(65_536)];
-            let mut idx = LineIndex::new(data.len() as u64, head);
-            let job = spawn_indexer(1, Box::new(MemSource::new(data.clone())), Box::new(|| {}));
+            let mut idx = LineIndex::new(data.len() as u64, head, NewlineScan::Bytes);
+            let job = spawn_indexer(
+                1,
+                Box::new(MemSource::new(data.clone())),
+                Box::new(|| {}),
+                NewlineScan::Bytes,
+            );
             drain(&mut idx, &job);
             assert!(idx.is_complete());
 
@@ -608,7 +756,7 @@ mod tests {
             data.extend_from_slice(format!("line {i:05}\n").as_bytes());
         }
         let src = MemSource::new(data.clone());
-        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536]);
+        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536], NewlineScan::Bytes);
 
         let c1 = memchr::memchr_iter(b'\n', &data[..65_536]).count() as u64;
         let c2 = c1 + memchr::memchr_iter(b'\n', &data[65_536..131_072]).count() as u64;
@@ -641,7 +789,7 @@ mod tests {
             data.extend_from_slice(format!("line {i:05}\n").as_bytes());
         }
         let src = MemSource::new(data.clone());
-        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536]);
+        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536], NewlineScan::Bytes);
         let c1 = memchr::memchr_iter(b'\n', &data[..65_536]).count() as u64;
         idx.apply(&IndexMsg::Batch {
             generation: 1,
@@ -662,8 +810,13 @@ mod tests {
     #[test]
     fn no_newlines() {
         let data = fixtures::long_line(200_000);
-        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536]);
-        let job = spawn_indexer(1, Box::new(MemSource::new(data.clone())), Box::new(|| {}));
+        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536], NewlineScan::Bytes);
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(data.clone())),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
         drain(&mut idx, &job);
         assert_eq!(idx.total_lines(), (1, Exactness::Exact));
         let src = MemSource::new(data);
@@ -680,9 +833,14 @@ mod tests {
             // Lone CRs only (ENC-03): no `\n` counted, so every `\r` is one.
             (b"a\rb\rc".to_vec(), EolKind::Cr),
         ] {
-            let mut idx = LineIndex::new(bytes.len() as u64, &bytes);
+            let mut idx = LineIndex::new(bytes.len() as u64, &bytes, NewlineScan::Bytes);
             assert_eq!(idx.eol(), None);
-            let job = spawn_indexer(1, Box::new(MemSource::new(bytes)), Box::new(|| {}));
+            let job = spawn_indexer(
+                1,
+                Box::new(MemSource::new(bytes)),
+                Box::new(|| {}),
+                NewlineScan::Bytes,
+            );
             drain(&mut idx, &job);
             assert_eq!(idx.eol(), Some(expected));
         }
@@ -691,7 +849,12 @@ mod tests {
     #[test]
     fn worker_cancel() {
         let sixty_four_gib = 64u64 * 1024 * 1024 * 1024;
-        let job = spawn_indexer(1, Box::new(ZeroSource(sixty_four_gib)), Box::new(|| {}));
+        let job = spawn_indexer(
+            1,
+            Box::new(ZeroSource(sixty_four_gib)),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
         std::thread::sleep(Duration::from_millis(50));
         job.cancel();
         let t0 = Instant::now();
@@ -722,6 +885,7 @@ mod tests {
             Box::new(move || {
                 n2.fetch_add(1, Ordering::Relaxed);
             }),
+            NewlineScan::Bytes,
         );
         let mut batches = 0usize;
         let mut dones = 0usize;
@@ -760,7 +924,7 @@ mod tests {
             len: 8 * 1024 * 1024,
             fail_at: 4 * 1024 * 1024,
         };
-        let job = spawn_indexer(1, Box::new(src), Box::new(|| {}));
+        let job = spawn_indexer(1, Box::new(src), Box::new(|| {}), NewlineScan::Bytes);
         let mut failed = false;
         while let Ok(msg) = job.rx.recv_timeout(Duration::from_secs(5)) {
             if matches!(msg, IndexMsg::Failed { .. }) {
@@ -774,8 +938,13 @@ mod tests {
     #[test]
     fn memory_per_block() {
         let len = 10u64 * 1024 * 1024;
-        let mut idx = LineIndex::new(len, &[]);
-        let job = spawn_indexer(1, Box::new(ZeroSource(len)), Box::new(|| {}));
+        let mut idx = LineIndex::new(len, &[], NewlineScan::Bytes);
+        let job = spawn_indexer(
+            1,
+            Box::new(ZeroSource(len)),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
         drain(&mut idx, &job);
         assert_eq!(idx.checkpoints(), (len / BLOCK) as usize + 1);
     }
@@ -788,8 +957,13 @@ mod tests {
             data.extend_from_slice(format!("row-{i:05}\n").as_bytes());
         }
         let mut pt = PieceTable::from_source(Arc::new(MemSource::new(data.clone())));
-        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536]);
-        let job = spawn_indexer(1, Box::new(MemSource::new(data.clone())), Box::new(|| {}));
+        let mut idx = LineIndex::new(data.len() as u64, &data[..65_536], NewlineScan::Bytes);
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(data.clone())),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
         drain(&mut idx, &job);
         assert!(idx.is_complete());
 
@@ -821,6 +995,203 @@ mod tests {
             let (got, ex) = idx.line_of(&pt, probe).unwrap();
             assert_eq!(ex, Exactness::Exact);
             assert_eq!(got, expected, "probe={probe}");
+        }
+    }
+
+    /// Encodes `lines` as UTF-16LE with `\n` separators (no trailing newline),
+    /// interleaving a U+4E0A char (LE bytes `0A 4E`) into each line so a naive
+    /// byte scan would over-count newlines.
+    fn utf16le_fixture(lines: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(&[0x0A, 0x00]); // LF code unit
+            }
+            for u in line.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            // Sprinkle U+4E0A (a false-newline byte pair) mid-line.
+            for u in "\u{4E0A}\u{4E0A}".encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn aligned_utf16_counts_true_newlines() {
+        // 3000 lines of UTF-16LE, each carrying two U+4E0A chars whose LE
+        // bytes are `0A 4E`. A byte-level scan sees 2 extra `0x0A` per line;
+        // the aligned scan must count exactly the 2999 real LF separators.
+        let lines: Vec<String> = (0..3000).map(|i| format!("row-{i}")).collect();
+        let refs: Vec<&str> = lines.iter().map(|s| s.as_str()).collect();
+        let data = utf16le_fixture(&refs);
+        let true_newlines = 2999u64;
+
+        let mut idx = LineIndex::new(
+            data.len() as u64,
+            &data[..data.len().min(65_536)],
+            NewlineScan::for_encoding(crate::encoding::Encoding::Utf16Le),
+        );
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(data.clone())),
+            Box::new(|| {}),
+            NewlineScan::for_encoding(crate::encoding::Encoding::Utf16Le),
+        );
+        drain(&mut idx, &job);
+        assert!(idx.is_complete());
+        assert_eq!(
+            idx.total_newlines, true_newlines,
+            "aligned scan must ignore U+4E0A false newlines"
+        );
+
+        // line_of is exact and agrees with a code-unit-aligned reference count.
+        let src = MemSource::new(data.clone());
+        let probe = 40_000u64.min(data.len() as u64 - 2) & !1u64; // even byte offset
+        let (got, ex) = idx.line_of(&src, probe).unwrap();
+        assert_eq!(ex, Exactness::Exact);
+        // Reference: count LF code units before `probe`.
+        let mut expected = 0u64;
+        let mut b = 0usize;
+        while b + 1 < probe as usize {
+            if data[b] == 0x0A && data[b + 1] == 0x00 {
+                expected += 1;
+            }
+            b += 2;
+        }
+        assert_eq!(got, expected, "probe={probe}");
+    }
+
+    #[test]
+    fn aligned_utf16_be_counts_true_newlines() {
+        // Big-endian: LF is `00 0A`, so the `0x0A` byte sits at odd offsets.
+        let mut data = Vec::new();
+        for i in 0..500u32 {
+            if i > 0 {
+                data.extend_from_slice(&[0x00, 0x0A]);
+            }
+            for u in format!("row-{i}").encode_utf16() {
+                data.extend_from_slice(&u.to_be_bytes());
+            }
+            for u in "\u{4E0A}".encode_utf16() {
+                data.extend_from_slice(&u.to_be_bytes()); // BE bytes `4E 0A`
+            }
+        }
+        let mut idx = LineIndex::new(
+            data.len() as u64,
+            &data,
+            NewlineScan::for_encoding(crate::encoding::Encoding::Utf16Be),
+        );
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(data)),
+            Box::new(|| {}),
+            NewlineScan::for_encoding(crate::encoding::Encoding::Utf16Be),
+        );
+        drain(&mut idx, &job);
+        assert_eq!(
+            idx.total_newlines, 499,
+            "BE aligned scan counts real LFs only"
+        );
+    }
+
+    #[test]
+    fn newline_scan_for_encoding() {
+        use crate::encoding::Encoding;
+        assert_eq!(
+            NewlineScan::for_encoding(Encoding::Utf16Le),
+            NewlineScan::Aligned2 { phase: 0 }
+        );
+        assert_eq!(
+            NewlineScan::for_encoding(Encoding::Utf16Be),
+            NewlineScan::Aligned2 { phase: 1 }
+        );
+        // UTF-8 and every 8-bit legacy codec use exact byte scans.
+        for enc in [
+            Encoding::Utf8,
+            Encoding::Latin1,
+            Encoding::ShiftJis,
+            Encoding::Gbk,
+            Encoding::Big5,
+            Encoding::EucJp,
+            Encoding::EucKr,
+            Encoding::EucTw,
+        ] {
+            assert_eq!(NewlineScan::for_encoding(enc), NewlineScan::Bytes);
+        }
+    }
+
+    #[test]
+    fn legacy_jump_is_estimated_then_exact() {
+        // ENC-05: jumps into a legacy-encoded file are approximate until the
+        // background index covers the region, then exact.
+        use crate::encoding::Encoding;
+        let text: String = (0..2000).map(|i| format!("日本語の行 {i}\n")).collect();
+        let bytes = Encoding::ShiftJis
+            .encoding_rs()
+            .encode(&text)
+            .0
+            .into_owned();
+        let src = MemSource::new(bytes.clone());
+
+        let mut idx = LineIndex::new(
+            bytes.len() as u64,
+            &bytes[..bytes.len().min(65_536)],
+            NewlineScan::Bytes,
+        );
+        // Before any batch arrives, everything past offset 0 is estimated.
+        let probe = (bytes.len() as u64 / 2) & !1u64;
+        let (_, ex) = idx.line_of(&src, probe).unwrap();
+        assert_eq!(ex, Exactness::Estimated);
+
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(bytes.clone())),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
+        drain(&mut idx, &job);
+        assert!(idx.is_complete());
+        let (got, ex) = idx.line_of(&src, probe).unwrap();
+        assert_eq!(ex, Exactness::Exact);
+        let expected = memchr::memchr_iter(b'\n', &bytes[..probe as usize]).count() as u64;
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn byte_scan_exact_for_legacy_codecs() {
+        // ENC-05: for every 8-bit legacy codec, a multi-line string encodes so
+        // that `0x0A` appears only at real line boundaries (trail bytes are
+        // never `0x0A`), making byte-level newline counting exact.
+        use crate::encoding::Encoding;
+        let text = "café 日本語 中文 한국어\nsecond 中文 line\nthird日本語\n";
+        for enc in [
+            Encoding::Latin1,
+            Encoding::ShiftJis,
+            Encoding::Gbk,
+            Encoding::Big5,
+            Encoding::EucJp,
+            Encoding::EucKr,
+            Encoding::EucTw,
+        ] {
+            let bytes = enc.encoding_rs().encode(text).0.into_owned();
+            let nl_positions: Vec<usize> = memchr::memchr_iter(b'\n', &bytes).collect();
+            // The encoded text must contain exactly the 3 real newlines, and
+            // each must be a genuine separator (the codec never emits 0x0A as
+            // a trail byte), so the count equals the source newline count.
+            assert_eq!(
+                nl_positions.len(),
+                3,
+                "codec {enc:?} produced {} newlines",
+                nl_positions.len()
+            );
+            // No 0x0D trail bytes either (CR count stays at zero for LF text).
+            assert_eq!(
+                memchr::memchr_iter(b'\r', &bytes).count(),
+                0,
+                "codec {enc:?} emitted a stray CR"
+            );
         }
     }
 }

@@ -199,8 +199,17 @@ mod tests {
     use std::time::Duration;
 
     fn complete_index(bytes: &[u8]) -> (MemSource, LineIndex) {
-        let mut idx = LineIndex::new(bytes.len() as u64, bytes);
-        let job = spawn_indexer(1, Box::new(MemSource::new(bytes.to_vec())), Box::new(|| {}));
+        let mut idx = LineIndex::new(
+            bytes.len() as u64,
+            bytes,
+            crate::lineindex::NewlineScan::Bytes,
+        );
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(bytes.to_vec())),
+            Box::new(|| {}),
+            crate::lineindex::NewlineScan::Bytes,
+        );
         while let Ok(m) = job.rx.recv_timeout(Duration::from_secs(5)) {
             let done = matches!(m, IndexMsg::Done { .. });
             idx.apply(&m);

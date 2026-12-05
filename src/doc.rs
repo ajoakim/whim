@@ -8,7 +8,7 @@ use crate::encoding::{Encoding, EncodingSource};
 use crate::filesource::FileSource;
 use crate::goto::{self, GotoTarget};
 use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
-use crate::lineindex::{IndexJob, IndexMsg, LineIndex, spawn_indexer};
+use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
 use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
 use crate::save::{SaveJob, SaveMsg, SavePlan, spawn_save};
@@ -104,7 +104,7 @@ impl Doc {
             file_source: None,
             buffer: PieceTable::new_empty(),
             undo: UndoStack::new(0),
-            index: LineIndex::new(0, &[]),
+            index: LineIndex::new(0, &[], NewlineScan::Bytes),
             index_job: None,
             copy_job: None,
             save_job: None,
@@ -136,13 +136,20 @@ impl Doc {
     /// using `notify` to wake the UI on batched progress.
     pub fn new(opened: Opened, generation: u64, notify: Box<dyn Fn() + Send>) -> Self {
         let len = opened.len;
-        let index = LineIndex::new(len, &opened.head);
+        let index = LineIndex::new(
+            len,
+            &opened.head,
+            NewlineScan::for_encoding(opened.encoding),
+        );
         let index_job = if len > 0 {
-            opened
-                .source
-                .reopen_for_scan()
-                .ok()
-                .map(|scan_src| spawn_indexer(generation, Box::new(scan_src), notify))
+            opened.source.reopen_for_scan().ok().map(|scan_src| {
+                spawn_indexer(
+                    generation,
+                    Box::new(scan_src),
+                    notify,
+                    NewlineScan::for_encoding(opened.encoding),
+                )
+            })
         } else {
             None
         };
@@ -204,6 +211,13 @@ impl Doc {
         }
     }
 
+    /// Counts newlines in `bytes` (which sits at file offset `offset`) under
+    /// the doc's encoding: UTF-16 needs code-unit alignment (ENC-04), every
+    /// other codec counts `\n` bytes exactly.
+    fn nl_count(&self, bytes: &[u8], offset: u64) -> u64 {
+        count_newlines(bytes, offset, NewlineScan::for_encoding(self.encoding))
+    }
+
     /// Applies an undoable edit replacing `range` with `insert` (D-01, D-02, D-08, D-10).
     pub fn apply_edit(
         &mut self,
@@ -228,8 +242,8 @@ impl Doc {
         } else {
             Vec::new()
         };
-        let old_nl = memchr::memchr_iter(b'\n', &old_bytes).count() as u64;
-        let new_nl = memchr::memchr_iter(b'\n', insert).count() as u64;
+        let old_nl = self.nl_count(&old_bytes, start);
+        let new_nl = self.nl_count(insert, start);
 
         let sel_before = self.sel;
         let version_before = self.buffer.version();
@@ -306,8 +320,8 @@ impl Doc {
         };
         let new_len = entry.new_bytes.len() as u64;
         let old_len = entry.old_bytes.len() as u64;
-        let new_nl = memchr::memchr_iter(b'\n', &entry.new_bytes).count() as u64;
-        let old_nl = memchr::memchr_iter(b'\n', &entry.old_bytes).count() as u64;
+        let new_nl = self.nl_count(&entry.new_bytes, entry.offset);
+        let old_nl = self.nl_count(&entry.old_bytes, entry.offset);
 
         self.buffer.replace(
             entry.offset..entry.offset.saturating_add(new_len),
@@ -339,8 +353,8 @@ impl Doc {
         };
         let old_len = entry.old_bytes.len() as u64;
         let new_len = entry.new_bytes.len() as u64;
-        let old_nl = memchr::memchr_iter(b'\n', &entry.old_bytes).count() as u64;
-        let new_nl = memchr::memchr_iter(b'\n', &entry.new_bytes).count() as u64;
+        let old_nl = self.nl_count(&entry.old_bytes, entry.offset);
+        let new_nl = self.nl_count(&entry.new_bytes, entry.offset);
 
         self.buffer.replace(
             entry.offset..entry.offset.saturating_add(old_len),
@@ -563,12 +577,20 @@ impl Doc {
         let file_arc = Arc::new(opened.source);
         self.path = Some(opened.path);
         self.name = opened.name;
-        self.index = LineIndex::new(opened.len, &opened.head);
+        self.index = LineIndex::new(
+            opened.len,
+            &opened.head,
+            NewlineScan::for_encoding(opened.encoding),
+        );
         self.index_job = if opened.len > 0 {
-            file_arc
-                .reopen_for_scan()
-                .ok()
-                .map(|scan_src| spawn_indexer(generation, Box::new(scan_src), notify))
+            file_arc.reopen_for_scan().ok().map(|scan_src| {
+                spawn_indexer(
+                    generation,
+                    Box::new(scan_src),
+                    notify,
+                    NewlineScan::for_encoding(opened.encoding),
+                )
+            })
         } else {
             None
         };

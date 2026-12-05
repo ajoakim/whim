@@ -181,6 +181,11 @@ fn map_chardetng(guessed: &'static encoding_rs::Encoding) -> Option<Encoding> {
     use encoding_rs as er;
     let enc = if guessed == er::UTF_8 {
         Encoding::Utf8
+    } else if guessed == er::UTF_16LE {
+        // BOM-less UTF-16: rare, but NUL-heavy text is almost certainly it.
+        Encoding::Utf16Le
+    } else if guessed == er::UTF_16BE {
+        Encoding::Utf16Be
     } else if guessed == er::SHIFT_JIS {
         Encoding::ShiftJis
     } else if guessed == er::GB18030 || guessed == er::GBK {

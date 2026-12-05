@@ -1527,8 +1527,17 @@ mod tests {
     use std::time::Duration;
 
     fn complete_index(bytes: &[u8]) -> LineIndex {
-        let mut idx = LineIndex::new(bytes.len() as u64, bytes);
-        let job = spawn_indexer(1, Box::new(MemSource::new(bytes.to_vec())), Box::new(|| {}));
+        let mut idx = LineIndex::new(
+            bytes.len() as u64,
+            bytes,
+            crate::lineindex::NewlineScan::Bytes,
+        );
+        let job = spawn_indexer(
+            1,
+            Box::new(MemSource::new(bytes.to_vec())),
+            Box::new(|| {}),
+            crate::lineindex::NewlineScan::Bytes,
+        );
         while let Ok(m) = job.rx.recv_timeout(Duration::from_secs(5)) {
             let done = matches!(m, IndexMsg::Done { .. });
             idx.apply(&m);
@@ -1685,7 +1694,11 @@ mod tests {
 
         // (b) 3 MB single line with wrap off: reads < 1 MB in a frame
         let long = fixtures::long_line(3_000_000);
-        let idx_l = LineIndex::new(long.len() as u64, &long[..65_536]);
+        let idx_l = LineIndex::new(
+            long.len() as u64,
+            &long[..65_536],
+            crate::lineindex::NewlineScan::Bytes,
+        );
         let src_l = MemSource::new(long);
         let mut view_l = TextView::new();
         view_l.wrap = false;
@@ -1716,7 +1729,7 @@ mod tests {
 
         // (c) Empty source
         let empty = MemSource::new(Vec::new());
-        let idx_e = LineIndex::new(0, &[]);
+        let idx_e = LineIndex::new(0, &[], crate::lineindex::NewlineScan::Bytes);
         let mut view_e = TextView::new();
         for _ in 0..2 {
             let mut full = ctx.run_ui(input.clone(), |ui| {
