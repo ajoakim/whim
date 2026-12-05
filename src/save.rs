@@ -8,6 +8,7 @@
 //! ([`free_space_bytes`]) before any rewrite, and every failure surfaces as a clear,
 //! actionable message (never a panic, never a silent failure).
 
+use crate::encoding::{ConvertStream, ConvertTransform};
 use crate::filesource::FileIdentity;
 use crate::piecetable::PieceSnapshot;
 use crate::source::{SourceError, TextSource};
@@ -100,8 +101,14 @@ pub enum SavePlan {
     },
     /// Atomic streaming rewrite (D-01): stream the snapshot into a sibling temp file,
     /// `sync_all()`, then atomically replace `path`. `needed_bytes` drives the free
-    /// space pre-check (D-02).
-    Rewrite { path: PathBuf, needed_bytes: u64 },
+    /// space pre-check (D-02). When `transform` is `Some`, each snapshot chunk is
+    /// piped through the codec/EOL conversion stream before it is written (ENC-02,
+    /// ENC-03) — the conversion never loads the whole file.
+    Rewrite {
+        path: PathBuf,
+        needed_bytes: u64,
+        transform: Option<ConvertTransform>,
+    },
 }
 
 impl SavePlan {
@@ -133,6 +140,7 @@ impl SavePlan {
             _ => Self::Rewrite {
                 path: path.to_path_buf(),
                 needed_bytes: snapshot_len,
+                transform: None,
             },
         }
     }
@@ -241,8 +249,20 @@ pub fn spawn_save(
                     }
                 }
             }
-            SavePlan::Rewrite { path, needed_bytes } => {
-                rewrite_save(generation, path, needed_bytes, snapshot, &cancel_w, &send);
+            SavePlan::Rewrite {
+                path,
+                needed_bytes,
+                transform,
+            } => {
+                rewrite_save(
+                    generation,
+                    path,
+                    needed_bytes,
+                    transform,
+                    snapshot,
+                    &cancel_w,
+                    &send,
+                );
             }
         }
     });
@@ -266,6 +286,7 @@ fn rewrite_save(
     generation: u64,
     path: PathBuf,
     needed_bytes: u64,
+    transform: Option<ConvertTransform>,
     snapshot: PieceSnapshot,
     cancel: &AtomicBool,
     send: &dyn Fn(SaveMsg) -> bool,
@@ -302,13 +323,19 @@ fn rewrite_save(
         }
     };
 
-    // Stream the snapshot in SAVE_CHUNK chunks; unedited bytes pass through verbatim
-    // (SAVE-04: line endings, BOM, encoding and invalid UTF-8 are preserved).
+    // Stream the snapshot in SAVE_CHUNK chunks; unedited bytes pass through
+    // verbatim (SAVE-04: line endings, BOM, encoding and invalid UTF-8 are
+    // preserved). With a conversion transform, each chunk is decoded,
+    // EOL-normalized and re-encoded by a state-carrying `ConvertStream`
+    // before it is written — only one chunk plus its output is ever in memory
+    // (ENC-02, ENC-03).
     let total = snapshot.len();
+    let mut stream = transform.map(|t| ConvertStream::new(&t));
     let mut outcome: Result<(), SaveFail> = Ok(());
-    if total > 0 {
+    if total > 0 || stream.is_some() {
         let chunk_len = usize::try_from(total.min(SAVE_CHUNK as u64)).unwrap_or(SAVE_CHUNK);
         let mut buf = vec![0u8; chunk_len];
+        let mut out_buf: Vec<u8> = Vec::new();
         let mut done = 0u64;
         let mut last_sent = Instant::now();
         while done < total {
@@ -324,7 +351,12 @@ fn rewrite_save(
                 )));
                 break;
             }
-            if let Err(e) = file.write_all(&buf[..step]) {
+            out_buf.clear();
+            match stream.as_mut() {
+                Some(s) => s.push(&buf[..step], &mut out_buf),
+                None => out_buf.extend_from_slice(&buf[..step]),
+            }
+            if let Err(e) = file.write_all(&out_buf) {
                 outcome = Err(SaveFail::Failed(describe_io(
                     "write the temporary save file",
                     &e,
@@ -343,6 +375,20 @@ fn rewrite_save(
                     break;
                 }
                 last_sent = Instant::now();
+            }
+        }
+        // Flush the conversion stream (pending codec state + target BOM), then
+        // the file itself.
+        if outcome.is_ok()
+            && let Some(s) = stream.as_mut()
+        {
+            out_buf.clear();
+            s.finish(&mut out_buf);
+            if let Err(e) = file.write_all(&out_buf) {
+                outcome = Err(SaveFail::Failed(describe_io(
+                    "write the temporary save file",
+                    &e,
+                )));
             }
         }
         if outcome.is_ok()
@@ -607,7 +653,14 @@ mod tests {
             SavePlan::Rewrite { .. }
         ));
         match SavePlan::decide(path, None, 42, None, None) {
-            SavePlan::Rewrite { needed_bytes, .. } => assert_eq!(needed_bytes, 42),
+            SavePlan::Rewrite {
+                needed_bytes,
+                transform,
+                ..
+            } => {
+                assert_eq!(needed_bytes, 42);
+                assert_eq!(transform, None, "decide() never converts");
+            }
             _ => panic!(),
         }
     }
@@ -837,6 +890,7 @@ mod tests {
         let plan = SavePlan::Rewrite {
             path: path.clone(),
             needed_bytes: pt.len(),
+            transform: None,
         };
         let job = spawn_save(11, plan, pt.snapshot(), Box::new(|| {}));
 
@@ -870,6 +924,7 @@ mod tests {
         let plan = SavePlan::Rewrite {
             path: path.clone(),
             needed_bytes: pt.len(),
+            transform: None,
         };
         let job = spawn_save(12, plan, pt.snapshot(), Box::new(|| {}));
         std::thread::sleep(Duration::from_millis(10));
@@ -892,6 +947,7 @@ mod tests {
         let plan = SavePlan::Rewrite {
             path: missing.clone(),
             needed_bytes: pt.len(),
+            transform: None,
         };
         let job = spawn_save(13, plan, pt.snapshot(), Box::new(|| {}));
         match wait_for(&job) {
@@ -964,5 +1020,167 @@ mod tests {
         assert_eq!(human_bytes(512 * 1024), "0.5 MiB");
         assert_eq!(human_bytes(1024 * 1024), "1.0 MiB");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    // ---- 05-01: streaming Convert & Save (ENC-02, ENC-03) ----
+
+    use crate::encoding::Encoding;
+    use crate::source::EolKind;
+
+    /// Builds a `SavePlan::Rewrite` with the given conversion transform.
+    fn rewrite_plan(path: &Path, needed: u64, transform: Option<ConvertTransform>) -> SavePlan {
+        SavePlan::Rewrite {
+            path: path.to_path_buf(),
+            needed_bytes: needed,
+            transform,
+        }
+    }
+
+    #[test]
+    fn convert_utf8_to_utf16_le_writes_bom_and_round_trips() {
+        let dir = TempDir::new();
+        let path = dir.file("conv.txt", b"hello\nworld\n");
+        let src = Arc::new(FileSource::open(&path).unwrap());
+        let pt = PieceTable::from_source(Arc::clone(&src) as Arc<dyn TextSource>);
+
+        let transform = Some(ConvertTransform {
+            from: Encoding::Utf8,
+            to: Encoding::Utf16Le,
+            eol: None,
+            from_has_bom: false,
+            to_has_bom: true,
+        });
+        let job = spawn_save(
+            20,
+            rewrite_plan(&path, pt.len(), transform),
+            pt.snapshot(),
+            Box::new(|| {}),
+        );
+        assert!(matches!(wait_for(&job), SaveMsg::Done { .. }));
+
+        let out = fs::read(&path).unwrap();
+        assert_eq!(&out[..2], &[0xFF, 0xFE], "UTF-16LE BOM written first");
+        // Re-openable as UTF-16LE: decode the body back to the original text.
+        let body = &out[2..];
+        let (decoded, _enc, had_err) = Encoding::Utf16Le.encoding_rs().decode(body);
+        assert!(!had_err);
+        assert_eq!(decoded, "hello\nworld\n");
+        assert!(tmp_files_left(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn convert_eol_lf_to_crlf_grows_by_line_count() {
+        let dir = TempDir::new();
+        // 3 LF terminators -> CRLF adds exactly 3 bytes.
+        let path = dir.file("eol.txt", b"a\nb\nc\n");
+        let src = Arc::new(FileSource::open(&path).unwrap());
+        let pt = PieceTable::from_source(Arc::clone(&src) as Arc<dyn TextSource>);
+
+        let transform = Some(ConvertTransform {
+            from: Encoding::Utf8,
+            to: Encoding::Utf8,
+            eol: Some(EolKind::Crlf),
+            from_has_bom: false,
+            to_has_bom: false,
+        });
+        let job = spawn_save(
+            21,
+            rewrite_plan(&path, pt.len(), transform),
+            pt.snapshot(),
+            Box::new(|| {}),
+        );
+        assert!(matches!(wait_for(&job), SaveMsg::Done { .. }));
+        assert_eq!(fs::read(&path).unwrap(), b"a\r\nb\r\nc\r\n");
+    }
+
+    #[test]
+    fn convert_carries_decoder_state_across_chunk_boundary() {
+        // A 3-byte UTF-8 char (日 = E6 97 A5) straddling the SAVE_CHUNK
+        // boundary: chunk 1 ends mid-char, so the decoder must carry state
+        // into chunk 2. UTF-8 -> UTF-16LE must still round-trip exactly.
+        let boundary = SAVE_CHUNK; // first chunk is [0, SAVE_CHUNK)
+        let mut data = vec![b'x'; boundary - 1];
+        data.extend_from_slice("日".as_bytes()); // E6 97 A5 at [boundary-1 .. boundary+2]
+        data.extend_from_slice(vec![b'y'; 1024].as_slice());
+        assert_eq!(data[boundary - 1], 0xE6);
+        assert_eq!(data[boundary], 0x97);
+        assert_eq!(data[boundary + 1], 0xA5);
+
+        let dir = TempDir::new();
+        let path = dir.file("big.txt", &data);
+        let src = Arc::new(FileSource::open(&path).unwrap());
+        let pt = PieceTable::from_source(Arc::clone(&src) as Arc<dyn TextSource>);
+
+        let transform = Some(ConvertTransform {
+            from: Encoding::Utf8,
+            to: Encoding::Utf16Le,
+            eol: None,
+            from_has_bom: false,
+            to_has_bom: false,
+        });
+        let job = spawn_save(
+            22,
+            rewrite_plan(&path, pt.len(), transform),
+            pt.snapshot(),
+            Box::new(|| {}),
+        );
+        assert!(matches!(wait_for(&job), SaveMsg::Done { .. }));
+
+        let out = fs::read(&path).unwrap();
+        // No BOM: every source char maps to exactly one UTF-16 code unit (2 bytes).
+        let expected_units = data.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+        assert_eq!(out.len(), expected_units * 2);
+        let (decoded, _enc, had_err) = Encoding::Utf16Le.encoding_rs().decode(&out);
+        assert!(!had_err, "decoder state must survive the chunk boundary");
+        // The straddling char decoded to exactly one 日, not a replacement run.
+        assert!(decoded.contains('日'));
+        assert!(!decoded.contains('\u{FFFD}'));
+        assert_eq!(decoded.chars().count(), expected_units);
+    }
+
+    #[test]
+    fn convert_cancel_leaves_destination_untouched() {
+        let dir = TempDir::new();
+        let path = dir.file("orig.txt", b"original content\n");
+        let before = fs::read(&path).unwrap();
+        // 16 MiB slow source so the cancel lands mid-stream.
+        let pt =
+            PieceTable::from_source(Arc::new(SlowSource(16 * 1024 * 1024)) as Arc<dyn TextSource>);
+        let transform = Some(ConvertTransform {
+            from: Encoding::Utf8,
+            to: Encoding::Utf16Le,
+            eol: None,
+            from_has_bom: false,
+            to_has_bom: true,
+        });
+        let job = spawn_save(
+            23,
+            rewrite_plan(&path, pt.len(), transform),
+            pt.snapshot(),
+            Box::new(|| {}),
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        job.cancel();
+
+        assert!(matches!(wait_for(&job), SaveMsg::Cancelled { .. }));
+        assert_eq!(fs::read(&path).unwrap(), before, "destination untouched");
+        assert!(
+            tmp_files_left(dir.path()).is_empty(),
+            "cancel must delete the temp file"
+        );
+    }
+
+    #[test]
+    fn convert_identity_transform_is_rejected_by_caller_convention() {
+        // ConvertTransform::is_identity is the guard Doc::start_convert uses;
+        // a same-codec, same-EOL, same-BOM transform changes nothing.
+        let id = ConvertTransform {
+            from: Encoding::Utf8,
+            to: Encoding::Utf8,
+            eol: None,
+            from_has_bom: false,
+            to_has_bom: false,
+        };
+        assert!(id.is_identity());
     }
 }

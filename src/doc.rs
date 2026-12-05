@@ -4,7 +4,7 @@
 //! [`TextView`], and [`HexView`].
 
 use crate::copy::{CopyJob, CopyMsg};
-use crate::encoding::{Encoding, EncodingSource};
+use crate::encoding::{ConvertTransform, Encoding, EncodingSource};
 use crate::filesource::FileSource;
 use crate::goto::{self, GotoTarget};
 use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
@@ -51,6 +51,15 @@ pub enum SaveOutcome {
     Failed(String),
 }
 
+/// A conversion requested through [`Doc::start_convert`]; applied when the
+/// streaming save finishes (ENC-02, ENC-03).
+#[derive(Clone, Copy, Debug)]
+struct PendingConvert {
+    to: Encoding,
+    eol: Option<EolKind>,
+    to_has_bom: bool,
+}
+
 pub struct Doc {
     pub path: Option<PathBuf>,
     pub name: String,
@@ -92,6 +101,8 @@ pub struct Doc {
     journal_capped_pending: bool,
     /// Latch so the cap notice is only ever queued once per doc.
     journal_cap_latched: bool,
+    /// Conversion applied when the in-flight save finishes (see [`Doc::start_convert`]).
+    pending_convert: Option<PendingConvert>,
     save_gen: u64,
 }
 
@@ -128,6 +139,7 @@ impl Doc {
             journal_broken: false,
             journal_capped_pending: false,
             journal_cap_latched: false,
+            pending_convert: None,
             save_gen: 0,
         }
     }
@@ -194,6 +206,7 @@ impl Doc {
             journal_broken: false,
             journal_capped_pending: false,
             journal_cap_latched: false,
+            pending_convert: None,
             save_gen: 0,
         }
     }
@@ -429,12 +442,78 @@ impl Doc {
         }
     }
 
+    /// Starts a cancellable background **conversion** of the current buffer to
+    /// `to`/`eol`, streaming it through the save worker (ENC-02, ENC-03): the
+    /// snapshot is decoded, EOL-normalized and re-encoded chunk by chunk, so a
+    /// multi-gigabyte file is never loaded. On success the existing save
+    /// re-open/rebase/mark_clean path applies and the doc's codec state
+    /// (encoding, BOM, EOL) plus the line index are updated to the new bytes.
+    ///
+    /// Errors when the doc has no file yet, a save is already in flight, or the
+    /// transform would change nothing.
+    pub fn start_convert(
+        &mut self,
+        to: Encoding,
+        eol: Option<EolKind>,
+        notify: Box<dyn Fn() + Send>,
+    ) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("this document has no file to convert".to_owned());
+        };
+        if self.save_job.is_some() {
+            return Err("a save is already in progress".to_owned());
+        }
+        let transform = ConvertTransform {
+            from: self.encoding,
+            to,
+            eol,
+            from_has_bom: self.has_bom,
+            to_has_bom: matches!(to, Encoding::Utf16Le | Encoding::Utf16Be),
+        };
+        if transform.is_identity() {
+            return Err("nothing to convert".to_owned());
+        }
+        // UTF-16 doubles the byte count; the extra margin covers CRLF expansion
+        // and the target BOM. The caller's estimate only drives the free-space
+        // pre-check, so over-estimating is safe.
+        let needed_bytes = self
+            .buffer
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1024 * 1024);
+        let snapshot = self.buffer.snapshot();
+        self.save_gen = self.save_gen.wrapping_add(1);
+        self.pending_convert = Some(PendingConvert {
+            to,
+            eol,
+            to_has_bom: transform.to_has_bom,
+        });
+        self.save_job = Some(spawn_save(
+            self.save_gen,
+            SavePlan::Rewrite {
+                path,
+                needed_bytes,
+                transform: Some(transform),
+            },
+            snapshot,
+            notify,
+        ));
+        Ok(())
+    }
+
     /// Processes a [`SaveMsg`] from the save worker, ignoring stale generations.
     /// Returns `None` for progress/stale messages. Terminal messages finish the save:
     /// the recovery journal is deleted (D-10), the stale file source is replaced by a
     /// clean re-open of the saved file (D-01), the piece table re-bases onto it while
     /// the undo stack survives (D-03), and the doc is marked clean at the new version.
-    pub fn handle_save_msg(&mut self, msg: SaveMsg) -> Option<SaveOutcome> {
+    /// When the save was a conversion ([`Doc::start_convert`]), the doc's codec state
+    /// and line index are updated to the converted bytes. `notify` wakes the UI when
+    /// the post-convert indexer is (re)started.
+    pub fn handle_save_msg(
+        &mut self,
+        msg: SaveMsg,
+        notify: Box<dyn Fn() + Send>,
+    ) -> Option<SaveOutcome> {
         let active_gen = self.save_job.as_ref().map(|j| j.generation)?;
         if msg.generation() != active_gen {
             return None;
@@ -459,22 +538,60 @@ impl Doc {
                         self.buffer
                             .rebase_to_source(Arc::clone(&arc) as Arc<dyn TextSource>);
                         self.undo.mark_clean(self.buffer.version());
+                        if let Some(pc) = self.pending_convert.take() {
+                            self.apply_converted(pc, notify);
+                        }
                         Some(SaveOutcome::Saved)
                     }
-                    Err(e) => Some(SaveOutcome::SavedWithWarning(format!(
-                        "saved, but the file could not be re-opened: {e}"
-                    ))),
+                    Err(e) => {
+                        self.pending_convert = None;
+                        Some(SaveOutcome::SavedWithWarning(format!(
+                            "saved, but the file could not be re-opened: {e}"
+                        )))
+                    }
                 }
             }
             SaveMsg::Failed { error, .. } => {
                 self.save_job = None;
+                self.pending_convert = None;
                 Some(SaveOutcome::Failed(error))
             }
             SaveMsg::Cancelled { .. } => {
                 self.save_job = None;
+                self.pending_convert = None;
                 Some(SaveOutcome::Cancelled)
             }
         }
+    }
+
+    /// Updates codec state and rebuilds the line index after a successful
+    /// conversion save (the bytes on disk are now in the new codec/EOL).
+    fn apply_converted(&mut self, pc: PendingConvert, notify: Box<dyn Fn() + Send>) {
+        self.encoding = pc.to;
+        self.has_bom = pc.to_has_bom;
+        self.encoding_source = if pc.to_has_bom {
+            EncodingSource::Bom
+        } else {
+            EncodingSource::Default
+        };
+        if let Some(kind) = pc.eol {
+            self.eol = kind;
+        }
+        // The byte offsets all shifted: rebuild the index over the converted
+        // head and restart the background indexer with the matching scan.
+        let len = self.buffer.len();
+        let head = read_clamped(&self.buffer, 0, open::HEAD_BYTES).unwrap_or_default();
+        let scan = NewlineScan::for_encoding(pc.to);
+        self.index = LineIndex::new(len, &head, scan);
+        self.index_job = if len > 0 {
+            self.file_source
+                .as_ref()
+                .and_then(|fs| fs.reopen_for_scan().ok())
+                .map(|scan_src| spawn_indexer(self.generation, Box::new(scan_src), notify, scan))
+        } else {
+            None
+        };
+        self.text_view.invalidate_layout();
     }
 
     // ---- Crash recovery journal (SAVE-09, D-09..D-12) ----
@@ -858,7 +975,7 @@ mod tests {
                     RecvTimeoutError::Disconnected => panic!("save worker disconnected"),
                     RecvTimeoutError::Timeout => panic!("save worker timed out"),
                 });
-            if let Some(outcome) = doc.handle_save_msg(msg) {
+            if let Some(outcome) = doc.handle_save_msg(msg, Box::new(|| {})) {
                 return outcome;
             }
             assert!(Instant::now() < deadline, "save timed out");
@@ -1210,22 +1327,103 @@ mod tests {
         let job_gen = doc.save_job.as_ref().unwrap().generation;
 
         assert!(
-            doc.handle_save_msg(SaveMsg::Progress {
-                generation: job_gen + 99,
-                done: 1,
-                total: 2
-            })
+            doc.handle_save_msg(
+                SaveMsg::Progress {
+                    generation: job_gen + 99,
+                    done: 1,
+                    total: 2
+                },
+                Box::new(|| {})
+            )
             .is_none()
         );
         assert!(
-            doc.handle_save_msg(SaveMsg::Done {
-                generation: job_gen + 99,
-                path: path.clone()
-            })
+            doc.handle_save_msg(
+                SaveMsg::Done {
+                    generation: job_gen + 99,
+                    path: path.clone()
+                },
+                Box::new(|| {})
+            )
             .is_none()
         );
         assert!(doc.save_in_progress());
         finish_save(&mut doc);
         assert!(!doc.save_in_progress());
+    }
+
+    // ---- 05-01: streaming Convert & Save integration (ENC-02, ENC-03) ----
+
+    #[test]
+    fn start_convert_rewrites_encoding_and_updates_state() {
+        let dir = TempDir::new();
+        let path = dir.file("c.txt", b"hello\nworld\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        let jdir = TempDir::new();
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.start_convert(Encoding::Utf16Le, None, Box::new(|| {}))
+            .unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+
+        // The file on disk is now UTF-16LE with a BOM.
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[..2], &[0xFF, 0xFE]);
+        let (text, _e, err) = Encoding::Utf16Le.encoding_rs().decode(&bytes);
+        assert!(!err);
+        assert_eq!(text, "hello\nworld\n");
+
+        // Doc state follows the new bytes.
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert!(doc.has_bom);
+        assert!(!doc.is_dirty());
+        assert!(doc.journal.is_none());
+
+        // The buffer reads the converted bytes through the re-based source.
+        let mut buf = [0u8; 4];
+        doc.buffer.read_range(2, &mut buf).unwrap();
+        assert_eq!(buf, [b'h', 0, b'e', 0]);
+    }
+
+    #[test]
+    fn start_convert_eol_lf_to_crlf() {
+        let dir = TempDir::new();
+        let path = dir.file("e.txt", b"a\nb\nc\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        let jdir = TempDir::new();
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.start_convert(Encoding::Utf8, Some(EolKind::Crlf), Box::new(|| {}))
+            .unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"a\r\nb\r\nc\r\n");
+        assert_eq!(doc.eol, EolKind::Crlf);
+        assert_eq!(doc.encoding, Encoding::Utf8);
+    }
+
+    #[test]
+    fn start_convert_rejects_identity_and_pathless() {
+        let dir = TempDir::new();
+        let path = dir.file("i.txt", b"data\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+
+        // Same codec, no EOL change, same BOM state -> nothing to convert.
+        let err = doc
+            .start_convert(Encoding::Utf8, None, Box::new(|| {}))
+            .unwrap_err();
+        assert_eq!(err, "nothing to convert");
+        assert!(doc.save_job.is_none());
+
+        // A pathless "Untitled" doc has no file to convert.
+        let mut empty = Doc::new_empty(1);
+        empty.journal_broken = true;
+        let err = empty
+            .start_convert(Encoding::Utf16Le, None, Box::new(|| {}))
+            .unwrap_err();
+        assert!(err.contains("no file"), "got: {err}");
     }
 }

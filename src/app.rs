@@ -625,7 +625,9 @@ impl WhimApp {
                     self.saving_label = Some(status::saving_pct_text(*done, *total));
                     continue;
                 }
-                if let Some(outcome) = doc.handle_save_msg(m) {
+                let ctx_save = ctx.clone();
+                let notify: Box<dyn Fn() + Send> = Box::new(move || ctx_save.request_repaint());
+                if let Some(outcome) = doc.handle_save_msg(m, notify) {
                     self.saving_label = None;
                     match outcome {
                         SaveOutcome::Saved => {
