@@ -590,11 +590,13 @@ impl PieceTable {
         }
         let take = (len - start).min(count as u64) as usize;
         let mut mask = Vec::with_capacity(take);
-        let _ = self.root.visit_range(start, take as u64, &mut |piece, _rel, n| {
-            let is_mod = piece.buf == BufferId::Add;
-            mask.resize(mask.len() + n, is_mod);
-            Ok(())
-        });
+        let _ = self
+            .root
+            .visit_range(start, take as u64, &mut |piece, _rel, n| {
+                let is_mod = piece.buf == BufferId::Add;
+                mask.resize(mask.len() + n, is_mod);
+                Ok(())
+            });
         mask
     }
 

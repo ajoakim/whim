@@ -715,8 +715,14 @@ fn paint_hex_rows(
             // Static caret box on the active byte.
             let col = (sel.head - row_start) as usize;
             let hx = cols.hex_byte_x(col);
-            let hrect = Rect::from_min_size(pos2(hx, y), vec2(2.0 * cols.cell_w, theme::ROW_HEIGHT));
-            painter.rect_stroke(hrect, 0.0, Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+            let hrect =
+                Rect::from_min_size(pos2(hx, y), vec2(2.0 * cols.cell_w, theme::ROW_HEIGHT));
+            painter.rect_stroke(
+                hrect,
+                0.0,
+                Stroke::new(1.0, theme::ACCENT),
+                egui::StrokeKind::Inside,
+            );
         }
 
         let (off_s, g0, g1, ascii) = format_hex_row(row_start, chunk);
@@ -768,7 +774,13 @@ fn paint_hex_rows(
                     }
                 };
                 let hx = snap::snap(cols.hex_byte_x(col), ppp);
-                painter.text(pos2(hx, cy), Align2::LEFT_CENTER, label, font.clone(), color);
+                painter.text(
+                    pos2(hx, cy),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    color,
+                );
                 if matches!(pending_nibble, Some((po, _)) if po == abs_off) {
                     let uy = y + theme::ROW_HEIGHT - 2.0;
                     painter.line_segment(

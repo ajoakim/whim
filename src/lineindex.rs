@@ -800,7 +800,16 @@ mod tests {
         idx.apply_edit(del_start, del_len, old_nl, 0, 0);
 
         let full = read_clamped(&pt, 0, pt.len() as usize).unwrap();
-        for probe in [0u64, 5, 25, 1_000, 65_000, 66_000, 80_000, full.len() as u64 - 1] {
+        for probe in [
+            0u64,
+            5,
+            25,
+            1_000,
+            65_000,
+            66_000,
+            80_000,
+            full.len() as u64 - 1,
+        ] {
             let expected = memchr::memchr_iter(b'\n', &full[..probe as usize]).count() as u64;
             let (got, ex) = idx.line_of(&pt, probe).unwrap();
             assert_eq!(ex, Exactness::Exact);

@@ -258,17 +258,52 @@ mod tests {
         let mut st = UndoStack::new(0);
         let t0 = Instant::now();
         st.push(mk_insert(0, b"a", 0, 1, t0, true));
-        st.push(mk_insert(1, b"b", 1, 2, t0 + Duration::from_millis(50), true));
-        st.push(mk_insert(2, b"c", 2, 3, t0 + Duration::from_millis(100), true));
+        st.push(mk_insert(
+            1,
+            b"b",
+            1,
+            2,
+            t0 + Duration::from_millis(50),
+            true,
+        ));
+        st.push(mk_insert(
+            2,
+            b"c",
+            2,
+            3,
+            t0 + Duration::from_millis(100),
+            true,
+        ));
         assert_eq!(st.undo_len(), 1);
 
         // Space breaks coalescing.
-        st.push(mk_insert(3, b" ", 3, 4, t0 + Duration::from_millis(150), true));
+        st.push(mk_insert(
+            3,
+            b" ",
+            3,
+            4,
+            t0 + Duration::from_millis(150),
+            true,
+        ));
         assert_eq!(st.undo_len(), 2);
 
         // Timeout > 500ms breaks coalescing.
-        st.push(mk_insert(4, b"x", 4, 5, t0 + Duration::from_millis(200), true));
-        st.push(mk_insert(5, b"y", 5, 6, t0 + Duration::from_millis(900), true));
+        st.push(mk_insert(
+            4,
+            b"x",
+            4,
+            5,
+            t0 + Duration::from_millis(200),
+            true,
+        ));
+        st.push(mk_insert(
+            5,
+            b"y",
+            5,
+            6,
+            t0 + Duration::from_millis(900),
+            true,
+        ));
         assert_eq!(st.undo_len(), 4);
     }
 

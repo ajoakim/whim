@@ -433,7 +433,9 @@ impl TextView {
         }
         for (vis_idx, row) in self.last_good.iter().enumerate() {
             let in_seg = (off >= row.seg.start && off < row.seg.end)
-                || (off == row.seg.end && !row.seg.newline_end && vis_idx + 1 == self.last_good.len());
+                || (off == row.seg.end
+                    && !row.seg.newline_end
+                    && vis_idx + 1 == self.last_good.len());
             if !in_seg {
                 continue;
             }
@@ -450,7 +452,9 @@ impl TextView {
             let row_len: usize = placed.row.char_count_excluding_newline().into();
             let row_end_c = row_first_c + row_len;
             let is_last_row_in_seg = row.row_in_seg + 1 == row.galley.rows.len();
-            if char_idx >= row_first_c && (char_idx < row_end_c || (is_last_row_in_seg && char_idx == row_end_c)) {
+            if char_idx >= row_first_c
+                && (char_idx < row_end_c || (is_last_row_in_seg && char_idx == row_end_c))
+            {
                 let col_in_row = char_idx - row_first_c;
                 let x = snap::snap(
                     text_rect.left() - self.hscroll_px + placed.row.x_offset(col_in_row.into()),
@@ -1061,7 +1065,8 @@ impl TextView {
                     theme::TEXT,
                 );
                 let w = pre.size().x;
-                let bg = Rect::from_min_size(pos2(caret_x, oy), vec2(w.max(2.0), theme::ROW_HEIGHT));
+                let bg =
+                    Rect::from_min_size(pos2(caret_x, oy), vec2(w.max(2.0), theme::ROW_HEIGHT));
                 painter.rect_filled(bg, 0.0, theme::SECONDARY);
                 painter.galley(pos2(caret_x, oy), pre, theme::TEXT);
                 let underline_y = oy + theme::ROW_HEIGHT - 3.0;
@@ -1071,8 +1076,7 @@ impl TextView {
                 );
                 caret_x = snap::snap(caret_x + w, ppp);
             }
-            let caret_rect =
-                Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
+            let caret_rect = Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
             if text_rect.contains(caret_rect.center()) {
                 painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
             }
@@ -1246,11 +1250,7 @@ impl RowLayouter for EguiLayouter<'_> {
     }
 }
 
-fn collect_edit_events(
-    ui: &egui::Ui,
-    ime: &mut ImeProbe,
-    edits: &mut Vec<TextEditIntent>,
-) {
+fn collect_edit_events(ui: &egui::Ui, ime: &mut ImeProbe, edits: &mut Vec<TextEditIntent>) {
     ui.input(|i| {
         for ev in &i.events {
             match ev {
@@ -1263,7 +1263,9 @@ fn collect_edit_events(
                     }
                 }
                 egui::Event::Text(text) => {
-                    if !ime.is_composing() && !text.is_empty() && !text.chars().all(char::is_control)
+                    if !ime.is_composing()
+                        && !text.is_empty()
+                        && !text.chars().all(char::is_control)
                     {
                         edits.push(TextEditIntent::InsertText(text.clone()));
                     }

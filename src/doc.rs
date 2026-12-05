@@ -251,8 +251,10 @@ impl Doc {
         let new_nl = memchr::memchr_iter(b'\n', &entry.new_bytes).count() as u64;
         let old_nl = memchr::memchr_iter(b'\n', &entry.old_bytes).count() as u64;
 
-        self.buffer
-            .replace(entry.offset..entry.offset.saturating_add(new_len), &entry.old_bytes);
+        self.buffer.replace(
+            entry.offset..entry.offset.saturating_add(new_len),
+            &entry.old_bytes,
+        );
         self.index
             .apply_edit(entry.offset, new_len, new_nl, old_len, old_nl);
         // Restore clean state if we undid back to clean_version.
@@ -274,8 +276,10 @@ impl Doc {
         let old_nl = memchr::memchr_iter(b'\n', &entry.old_bytes).count() as u64;
         let new_nl = memchr::memchr_iter(b'\n', &entry.new_bytes).count() as u64;
 
-        self.buffer
-            .replace(entry.offset..entry.offset.saturating_add(old_len), &entry.new_bytes);
+        self.buffer.replace(
+            entry.offset..entry.offset.saturating_add(old_len),
+            &entry.new_bytes,
+        );
         self.index
             .apply_edit(entry.offset, old_len, old_nl, new_len, new_nl);
         if !self.undo.is_dirty(entry.version_after) {
