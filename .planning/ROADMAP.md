@@ -122,7 +122,7 @@ Plans:
   3. Invalid byte sequences show visibly and round-trip unchanged on save
   4. User can have multiple files open in tabs with dirty indicators and a close-without-saving prompt
   5. User is warned and offered a reload when an open file changes on disk, and the app does not crash when another program truncates or deletes it
-**Plans**: TBD
+**Plans**: 4 plans
 **UI hint**: yes
 
 ### Phase 6: Search, Replace & Tail
