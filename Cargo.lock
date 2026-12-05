@@ -3621,6 +3621,7 @@ dependencies = [
  "eframe",
  "egui_system_font_provider",
  "lexopt",
+ "libc",
  "memchr",
  "rfd",
  "windows-sys 0.61.2",

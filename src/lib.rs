@@ -17,6 +17,7 @@ pub mod ime;
 pub mod lineindex;
 pub mod open;
 pub mod piecetable;
+pub mod save;
 pub mod scroll;
 pub mod selection;
 pub mod source;
