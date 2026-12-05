@@ -24,31 +24,66 @@
 //! the file past the cap, [`RecoveryJournal::record`] stops appending and reports it so
 //! the UI can show a one-time notice. Dropping a journal deletes the file — a clean app
 //! exit therefore never leaves a recovery prompt behind (D-10), while a crash (which
-//! never runs `Drop`) leaves the journal for startup discovery to parse.
+//! never runs `Drop`) leaves the journal for [`scan_journals`] to discover at startup.
 //!
 //! Records are appended with plain `write` calls; a process crash keeps kernel buffers
 //! intact, so the tail survives process death. A power loss or a truncated file is
-//! handled at parse time, which silently ignores the corrupt tail (never panicking).
+//! handled by [`scan_journals`], which parses records until the first incomplete one and
+//! silently ignores the corrupt tail (never panicking).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Journal size cap in bytes (D-12): once an append would exceed this, appends stop.
 pub const JOURNAL_CAP: u64 = 64 * 1024 * 1024;
-/// File extension of journal files; startup discovery only considers these.
+/// File extension of journal files; [`scan_journals`] only considers these.
 pub const JOURNAL_EXT: &str = "whimjrnl";
 
 const MAGIC: &[u8; 8] = b"WHIMJRNL";
 const VERSION: u32 = 1;
 const NO_PATH: u64 = u64::MAX;
 
+/// One recorded edit: "replace `old_len` bytes at `offset` with `new_bytes`".
+///
+/// `old_len == 0` is a pure insert; an empty `new_bytes` is a pure delete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalRecord {
+    pub offset: u64,
+    pub old_len: u64,
+    pub new_bytes: Vec<u8>,
+}
+
+/// A leftover journal parsed at startup (D-11): the file identity of the base document
+/// plus every fully-written edit record found before any truncation or corruption.
+#[derive(Clone, Debug)]
+pub struct RecoveredSession {
+    /// Path of the journal file this session was parsed from.
+    pub journal_path: PathBuf,
+    /// Base file the edits apply to; `None` for an "Untitled" document.
+    pub base_path: Option<PathBuf>,
+    /// Base file length when editing started (identity check at recovery time).
+    pub file_len: u64,
+    /// Base file mtime when editing started (identity check at recovery time).
+    pub mtime: Option<SystemTime>,
+    /// Edit records, in journal order. A truncated/corrupt tail is dropped, so these
+    /// are always exactly the records that were fully written.
+    pub records: Vec<JournalRecord>,
+}
+
+impl RecoveredSession {
+    /// True when at least one edit was recorded (worth offering in the recovery banner).
+    pub fn has_edits(&self) -> bool {
+        !self.records.is_empty()
+    }
+}
+
 /// An open append-only recovery journal for one document (D-09, D-10).
 ///
 /// Created with [`RecoveryJournal::open`], fed via [`RecoveryJournal::record`] on every
 /// edit. Dropping the journal deletes its file (clean exit => no recovery prompt);
-/// a crash never runs `Drop`, so the journal survives for startup discovery. Call
+/// a crash never runs `Drop`, so the journal survives for [`scan_journals`]. Call
 /// [`RecoveryJournal::keep`] to opt out of the automatic removal (used by tests and
 /// any caller that must preserve the file past this handle).
 pub struct RecoveryJournal {
@@ -216,6 +251,123 @@ pub fn recovery_dir() -> Option<PathBuf> {
     }
 }
 
+/// Discovers leftover journals in `dir` at startup (D-11).
+///
+/// Every `*.{JOURNAL_EXT}` file is parsed: a valid header yields a [`RecoveredSession`]
+/// with all fully-written records; a truncated or corrupt tail (partial record, garbage
+/// after the last record) is silently ignored without panicking. Files with an
+/// unreadable or invalid header are skipped. A missing or unreadable directory yields an
+/// empty list. Results are sorted by file name (creation order) for a deterministic
+/// recovery banner.
+pub fn scan_journals(dir: &Path) -> Vec<RecoveredSession> {
+    let mut out = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return out,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some(JOURNAL_EXT) {
+            continue;
+        }
+        if let Some(session) = parse_journal_file(&path) {
+            out.push(session);
+        }
+    }
+    out.sort_by(|a, b| a.journal_path.file_name().cmp(&b.journal_path.file_name()));
+    out
+}
+
+/// Parses one journal file, returning `None` for a missing/invalid header and stopping
+/// (but keeping earlier records) at the first incomplete or corrupt record (D-11).
+fn parse_journal_file(path: &Path) -> Option<RecoveredSession> {
+    let file = File::open(path).ok()?;
+    let mut r = io::BufReader::new(file);
+
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).ok()?;
+    if &magic != MAGIC {
+        return None;
+    }
+    let mut v = [0u8; 4];
+    r.read_exact(&mut v).ok()?;
+    if u32::from_le_bytes(v) != VERSION {
+        return None;
+    }
+    let base_path = match read_u64(&mut r)? {
+        NO_PATH => None,
+        len => {
+            let len = usize::try_from(len).ok()?;
+            // A header path can never exceed the whole journal cap.
+            if len as u64 > JOURNAL_CAP {
+                return None;
+            }
+            let mut buf = vec![0u8; len];
+            r.read_exact(&mut buf).ok()?;
+            Some(PathBuf::from(String::from_utf8(buf).ok()?))
+        }
+    };
+    let file_len = read_u64(&mut r)?;
+    let mut flag = [0u8; 1];
+    r.read_exact(&mut flag).ok()?;
+    let mtime = match flag[0] {
+        0 => None,
+        1 => {
+            let secs = read_u64(&mut r)?;
+            let nanos = read_u32(&mut r)?;
+            decode_mtime(i64::from_le_bytes(secs.to_le_bytes()), nanos)
+        }
+        _ => return None,
+    };
+
+    // Records: keep every fully-written one; a partial/corrupt tail ends the scan (D-11).
+    let mut records = Vec::new();
+    while let Some(rec) = read_record(&mut r) {
+        records.push(rec);
+    }
+
+    Some(RecoveredSession {
+        journal_path: path.to_path_buf(),
+        base_path,
+        file_len,
+        mtime,
+        records,
+    })
+}
+
+fn read_record(r: &mut impl Read) -> Option<JournalRecord> {
+    let offset = read_u64(r)?;
+    let old_len = read_u64(r)?;
+    let new_len = read_u64(r)?;
+    // A record payload can never legitimately exceed the journal cap; anything larger
+    // means a corrupt tail, which we treat as truncation (never allocate on garbage).
+    if new_len > JOURNAL_CAP {
+        return None;
+    }
+    let mut new_bytes = vec![0u8; new_len as usize];
+    r.read_exact(&mut new_bytes).ok()?;
+    Some(JournalRecord {
+        offset,
+        old_len,
+        new_bytes,
+    })
+}
+
+fn read_u64(r: &mut impl Read) -> Option<u64> {
+    let mut buf = [0u8; 8];
+    r.read_exact(&mut buf).ok()?;
+    Some(u64::from_le_bytes(buf))
+}
+
+fn read_u32(r: &mut impl Read) -> Option<u32> {
+    let mut buf = [0u8; 4];
+    r.read_exact(&mut buf).ok()?;
+    Some(u32::from_le_bytes(buf))
+}
+
 fn encode_mtime(t: Option<SystemTime>) -> Option<(i64, u32)> {
     t.map(|t| match t.duration_since(UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
@@ -223,10 +375,24 @@ fn encode_mtime(t: Option<SystemTime>) -> Option<(i64, u32)> {
     })
 }
 
+fn decode_mtime(secs: i64, nanos: u32) -> Option<SystemTime> {
+    if secs >= 0 {
+        UNIX_EPOCH.checked_add(std::time::Duration::new(secs as u64, nanos))
+    } else {
+        UNIX_EPOCH.checked_sub(std::time::Duration::new(-secs as u64, 0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    fn base_file(dir: &Path, name: &str) -> PathBuf {
+        let p = dir.join(name);
+        fs::write(&p, b"original content").unwrap();
+        p
+    }
 
     fn identity_of(path: &Path) -> (u64, Option<SystemTime>) {
         let meta = fs::metadata(path).unwrap();
@@ -239,10 +405,217 @@ mod tests {
     }
 
     #[test]
-    fn header_records_expected_identity() {
+    fn record_roundtrips_through_scan() {
         let dir = TempDir::new();
-        let base = dir.path().join("notes.txt");
-        fs::write(&base, b"original content").unwrap();
+        let base = base_file(dir.path(), "notes.txt");
+        let (file_len, mtime) = identity_of(&base);
+
+        let journal = RecoveryJournal::open(dir.path(), Some(&base), file_len, mtime).unwrap();
+        let p = journal.path().to_path_buf();
+        {
+            let mut j = journal;
+            assert!(j.record(9, 7, b"edits").unwrap());
+            assert!(j.record(0, 0, b"prefix-").unwrap());
+            assert!(j.record(5, 3, b"").unwrap()); // pure delete
+            assert!(!j.is_capped());
+            j.keep();
+        }
+
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!(s.journal_path, p);
+        assert_eq!(s.base_path.as_deref(), Some(base.as_path()));
+        assert_eq!(s.file_len, file_len);
+        assert_eq!(s.mtime, mtime);
+        assert_eq!(
+            s.records,
+            vec![
+                JournalRecord {
+                    offset: 9,
+                    old_len: 7,
+                    new_bytes: b"edits".to_vec(),
+                },
+                JournalRecord {
+                    offset: 0,
+                    old_len: 0,
+                    new_bytes: b"prefix-".to_vec(),
+                },
+                JournalRecord {
+                    offset: 5,
+                    old_len: 3,
+                    new_bytes: Vec::new(),
+                },
+            ]
+        );
+        assert!(s.has_edits());
+    }
+
+    #[test]
+    fn untitled_journal_roundtrips_without_base_path() {
+        let dir = TempDir::new();
+        let mut j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        j.record(0, 0, b"typed text").unwrap();
+        let p = j.path().to_path_buf();
+        j.keep();
+
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].base_path, None);
+        assert_eq!(sessions[0].file_len, 0);
+        assert_eq!(sessions[0].mtime, None);
+        assert_eq!(
+            sessions[0].records,
+            vec![JournalRecord {
+                offset: 0,
+                old_len: 0,
+                new_bytes: b"typed text".to_vec(),
+            }]
+        );
+        assert!(p.exists());
+    }
+
+    #[test]
+    fn drop_removes_journal_but_keep_preserves_it() {
+        let dir = TempDir::new();
+        let j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        let p = j.path().to_path_buf();
+        assert!(p.exists(), "journal file exists while open");
+        drop(j);
+        assert!(!p.exists(), "clean drop must delete the journal (D-10)");
+
+        let mut j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        let p = j.path().to_path_buf();
+        j.keep();
+        drop(j);
+        assert!(p.exists(), "kept journal must survive drop");
+    }
+
+    #[test]
+    fn cap_stops_appending_without_exceeding_limit() {
+        let dir = TempDir::new();
+        // Probe the deterministic header size, then leave room for exactly one small
+        // record (24-byte header + 4-byte payload) and no more.
+        let probe = RecoveryJournal::open_with_cap(dir.path(), None, 0, None, 4096).unwrap();
+        let header_len = probe.bytes_written;
+        assert!(header_len > 0);
+        drop(probe); // removes the probe journal file so discovery sees only the real one
+        let cap = header_len + 28 + 1;
+
+        let mut j = RecoveryJournal::open_with_cap(dir.path(), None, 0, None, cap).unwrap();
+        let p = j.path().to_path_buf();
+        // Fits exactly.
+        assert!(j.record(0, 0, b"abcd").unwrap());
+        // Next record would exceed the cap: refused and flagged.
+        assert!(!j.record(0, 0, b"efgh").unwrap());
+        assert!(j.is_capped());
+        // Further records are also refused without touching the file.
+        assert!(!j.record(4, 0, b"ij").unwrap());
+        j.keep();
+
+        let size = fs::metadata(&p).unwrap().len();
+        assert!(size <= cap, "journal must never exceed the cap, got {size}");
+
+        // What was written before the cap still parses.
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].records.len(), 1);
+        assert_eq!(sessions[0].records[0].new_bytes, b"abcd");
+    }
+
+    #[test]
+    fn truncated_tail_is_ignored_without_panicking() {
+        let dir = TempDir::new();
+        let mut j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        let p = j.path().to_path_buf();
+        j.record(0, 0, b"first").unwrap();
+        j.record(5, 0, b"second").unwrap();
+        j.record(11, 0, b"third-record-will-be-truncated").unwrap();
+        j.keep();
+        let full = fs::read(&p).unwrap();
+
+        // Chop mid-payload of the last record: the first two records must survive.
+        let cut = full.len() - 10;
+        fs::write(&p, &full[..cut]).unwrap();
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].records.len(), 2);
+        assert_eq!(sessions[0].records[0].new_bytes, b"first");
+        assert_eq!(sessions[0].records[1].new_bytes, b"second");
+
+        // Garbage appended after a complete journal is ignored (no records lost).
+        fs::write(&p, [&full[..], b"\x01\x02 garbage\xFF".as_slice()].concat()).unwrap();
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].records.len(), 3);
+
+        // A record whose payload length is absurd (corrupt tail) ends the scan without
+        // allocating: only the earlier records survive.
+        let mut evil = full.clone();
+        evil.extend_from_slice(&0u64.to_le_bytes()); // offset
+        evil.extend_from_slice(&0u64.to_le_bytes()); // old_len
+        evil.extend_from_slice(&u64::MAX.to_le_bytes()); // new_len: garbage
+        fs::write(&p, &evil).unwrap();
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].records.len(), 3);
+
+        // Truncating the header itself skips the whole file.
+        fs::write(&p, &full[..5]).unwrap();
+        assert!(scan_journals(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn corrupt_files_are_skipped_by_discovery() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join("garbage.whimjrnl"), b"not a journal at all").unwrap();
+        fs::write(dir.path().join("empty.whimjrnl"), b"").unwrap();
+        // Wrong extension: ignored entirely.
+        fs::write(dir.path().join("notes.txt"), b"plain file").unwrap();
+        // Valid journal alongside the garbage still parses.
+        let mut j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        j.record(0, 0, b"x").unwrap();
+        j.keep();
+
+        let sessions = scan_journals(dir.path());
+        assert_eq!(sessions.len(), 1);
+        assert!(sessions[0].base_path.is_none());
+    }
+
+    #[test]
+    fn scan_handles_missing_and_empty_dirs() {
+        assert!(scan_journals(Path::new("does-not-exist-04-02")).is_empty());
+        let dir = TempDir::new();
+        assert!(scan_journals(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn recovery_dir_ends_with_whim_recovery() {
+        if let Some(d) = recovery_dir() {
+            assert!(d.file_name().is_some_and(|n| n == "recovery"));
+            assert!(
+                d.parent()
+                    .is_some_and(|p| p.file_name().is_some_and(|n| n == "whim"))
+            );
+        }
+        // None is only acceptable when the platform base env var is absent.
+    }
+
+    #[test]
+    fn mtime_encoding_roundtrips() {
+        let now = SystemTime::now();
+        let enc = encode_mtime(Some(now)).unwrap();
+        let dec = decode_mtime(enc.0, enc.1).unwrap();
+        let delta = dec.duration_since(now).unwrap_or_else(|e| e.duration());
+        assert!(delta.as_secs() < 2, "roundtrip drift too large: {delta:?}");
+        assert_eq!(encode_mtime(None), None);
+        assert_eq!(decode_mtime(0, 0), Some(UNIX_EPOCH));
+    }
+
+    #[test]
+    fn header_layout_matches_the_documented_format() {
+        let dir = TempDir::new();
+        let base = base_file(dir.path(), "notes.txt");
         let (file_len, mtime) = identity_of(&base);
 
         let j = RecoveryJournal::open(dir.path(), Some(&base), file_len, mtime).unwrap();
@@ -303,66 +676,5 @@ mod tests {
             5
         );
         assert_eq!(&bytes[off + 24..], b"edits");
-    }
-
-    #[test]
-    fn drop_removes_journal_but_keep_preserves_it() {
-        let dir = TempDir::new();
-        let j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
-        let p = j.path().to_path_buf();
-        assert!(p.exists(), "journal file exists while open");
-        drop(j);
-        assert!(!p.exists(), "clean drop must delete the journal (D-10)");
-
-        let mut j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
-        let p = j.path().to_path_buf();
-        j.keep();
-        drop(j);
-        assert!(p.exists(), "kept journal must survive drop");
-    }
-
-    #[test]
-    fn cap_stops_appending_without_exceeding_limit() {
-        let dir = TempDir::new();
-        // Probe the deterministic header size, then leave room for exactly one small
-        // record (24-byte header + 4-byte payload) and no more.
-        let probe = RecoveryJournal::open_with_cap(dir.path(), None, 0, None, 4096).unwrap();
-        let header_len = probe.bytes_written;
-        assert!(header_len > 0);
-        drop(probe); // removes the probe journal file from the dir
-        let cap = header_len + 28 + 1;
-
-        let mut j = RecoveryJournal::open_with_cap(dir.path(), None, 0, None, cap).unwrap();
-        let p = j.path().to_path_buf();
-        // Fits exactly.
-        assert!(j.record(0, 0, b"abcd").unwrap());
-        // Next record would exceed the cap: refused and flagged.
-        assert!(!j.record(0, 0, b"efgh").unwrap());
-        assert!(j.is_capped());
-        // Further records are also refused without touching the file.
-        assert!(!j.record(4, 0, b"ij").unwrap());
-
-        let size = fs::metadata(&p).unwrap().len();
-        assert!(size <= cap, "journal must never exceed the cap, got {size}");
-    }
-
-    #[test]
-    fn recovery_dir_ends_with_whim_recovery() {
-        if let Some(d) = recovery_dir() {
-            assert!(d.file_name().is_some_and(|n| n == "recovery"));
-            assert!(
-                d.parent()
-                    .is_some_and(|p| p.file_name().is_some_and(|n| n == "whim"))
-            );
-        }
-        // None is only acceptable when the platform base env var is absent.
-    }
-
-    #[test]
-    fn mtime_encoding_roundtrips() {
-        let now = SystemTime::now();
-        let enc = encode_mtime(Some(now)).unwrap();
-        assert!(enc.0 > 0);
-        assert_eq!(encode_mtime(None), None);
     }
 }
