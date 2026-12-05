@@ -1,6 +1,6 @@
 ---
 phase: 04
-status: findings_found
+status: fixes_applied
 depth: standard
 files_reviewed: 11
 findings:
@@ -289,3 +289,75 @@ same theme: the journal's fidelity is only as good as the assumptions about *wha
 undo stack and the filesystem still look like when the journal is rewritten or
 consumed. Fixing CR-1 and WR-1 before shipping would go a long way; WR-2..WR-6 and the
 infos are addressable incrementally.
+
+## Review Fixes
+
+All critical and warning findings fixed on `master` (branch point `fc1c025`).
+`cargo build`, `cargo test` (179 passed), `cargo clippy --all-targets -- -D warnings`
+and `cargo fmt --check` all pass at HEAD.
+
+### FIXED
+
+- **CR-1** — *Undo after a save resurrects already-saved edits in the journal*
+  (`8c6ab72`, together with WR-3). The journal is now strictly **append-only** and is
+  never rebuilt from the undo stack: `rebuild_journal()` is deleted, and `undo()`
+  appends the **inverse record** of the undone edit (replace the edit's `new_bytes`
+  back with its `old_bytes`). This preserves the invariant "replaying the journal over
+  the base file reproduces the buffer exactly" across saves, evictions and undo/redo
+  ping-pong; `redo()` dropping back to the clean baseline now deletes the journal so a
+  stale inverse can never corrupt recovery. Regression test
+  `doc::tests::undo_after_save_crash_recovers_post_undo_content`
+  (edit → save → undo → crash → replay asserts the recovered bytes equal the post-undo
+  buffer), plus `undo_appends_inverse_records_never_resurrecting_undone_edits`.
+- **WR-1** — *Recovery deletes the journal before the edits are replayed* (`6cca3b0`).
+  `start_recovery` no longer deletes the journal up front. Base-file path: the journal
+  is deleted only after the open worker delivers the matching doc **and every record
+  applied** (a partial replay keeps the file as a manual fallback). Untitled path:
+  deleted only after a full synchronous replay. An open failure or a path mismatch
+  re-surfaces the session in the recovery banner instead of stranding or silently
+  dropping `pending_replay`. The file branch now reports "Recovered n of m" like the
+  Untitled branch. *Sub-item deferred:* storing the base path as raw OS-string bytes
+  instead of lossy UTF-8 (non-UTF-8 Unix paths) — a journal header format change; the
+  re-surface behavior now makes a skipped replay recoverable rather than lossy.
+- **WR-2** — *A running instance's live journal offered for recovery/discard*
+  (`49bba8e`). Journal file names embed the owning pid; the startup scan now skips
+  journals whose pid belongs to another **live** process (`journal_from_live_process`:
+  `OpenProcess` + `GetExitCodeProcess` on Windows, `kill(pid, 0)` on Unix; inconclusive
+  checks conservatively treat the pid as alive, so a live journal is never offered).
+  Tests cover name parsing (strict `journal-<pid>-<millis>` form), pid liveness across
+  a process lifecycle, and that the current process's own journals are never filtered.
+- **WR-3** — *`rebuild_journal` drops evicted undo edits* (`8c6ab72`, together with
+  CR-1). Fixed by the same mechanism: with no rebuild path, the journal records every
+  edit the moment it is applied, so undo-stack eviction (1000 entries / 64 MiB) can no
+  longer remove records, and undo's inverse record does not depend on what the stack
+  still remembers. Regression test `doc::tests::journal_survives_undo_stack_eviction`
+  (bounded stack, 4 edits with 2 evicted, undo, then full replay reproduces the
+  post-undo buffer).
+- **WR-4** — *`patch_in_place` validates length only* (`66ff92d`). `SavePlan::InPlace`
+  now carries the doc's `FileIdentity` `(len, modified)` captured at open;
+  `patch_in_place` re-checks both fields **through the open write handle** immediately
+  before patching (also narrowing the TOCTOU window) and refuses an external
+  same-length modification with the existing "file changed on disk" error. Regression
+  test `save::tests::patch_in_place_refuses_external_same_length_modification`.
+- **WR-5** — *`saving_label` sticks when the doc is replaced mid-save* (`6cca3b0` for
+  the open-worker path, `8021c64` for the rest). `saving_label` is cleared in
+  `new_empty_doc`, in the open-worker success branch, and on `begin_save_to`'s
+  vanished-doc early return — everywhere the old `Doc` (and its un-drainable
+  `Cancelled` message) is dropped.
+- **WR-6** — *Recovery replaces a dirty open doc without confirmation* (`8021c64`).
+  The recovery banner's **Recover** now defers with a status hint ("Save or close the
+  current document before recovering") while the open doc is dirty; the session stays
+  queued for retry instead of being consumed and its content (plus the current doc's
+  edits and journal) discarded.
+
+### DEFERRED
+
+- **WR-1 sub-item:** journal header stores the base path via `to_string_lossy()`; on
+  Unix, non-UTF-8 paths still round-trip lossily. Fixing it means a header format
+  change (raw OS-string bytes + version bump). The WR-1 fix above turns a failed path
+  match from silent loss into a re-surfaced banner, so the residual risk is a
+  repeated-prompt annoyance, not edit loss.
+- **IN-1 … IN-6** (info findings): out of scope for this fix pass; addressable
+  incrementally as noted in the review (temp-file startup sweep, `0600` temp modes on
+  Unix, dir fsync after rename, final cancel check, mtime tolerance, patch-vector
+  materialization).
