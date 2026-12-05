@@ -1,3 +1,9 @@
+---
+status: human_needed
+verified: 2026-12-05
+head: ea695f4
+---
+
 # Phase 4 Verification: Safe Save & Recovery
 
 **Verified:** 2026-12-05 (UTC) on Windows 11 (Ryzen 9 5950X), HEAD `ea695f4` + this doc.
