@@ -40,6 +40,7 @@ MB = MiB (1,048,576 bytes) everywhere in this project.
 | 2026-11-19 | 2 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 5.9 | 351.0 | 559.3 | 334.0 | Warm | 67.8 | 0.0 | 20 GiB sparse | windows-local-glow | Settled min +20..+30 s; peak 101.4 MB; private 62.7 MB (down from 100.5 MB in Phase 1 after removing mmap). Size (5.86 MB), idle footprint (67.8 MB) and idle CPU (0.0%) PASS; warm startup median 351.0 ms exceeds 300 ms gate (+51 ms) |
 | 2026-11-19 | 2 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | wgpu | wgpu,bundled-mono | 10.1 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-wgpu | Size-only check: 10.08 MB (10,566,656 B), +4.21 MB over glow |
 | 2026-11-19 | 3 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 5.9 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p3 | Size gate PASS: 5.92 MB (6,204,416 B), +0.06 MB over Phase 2 for PieceTable + UndoStack + editing/hex overwrite |
+| 2026-12-04 | 4 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 6.0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p4 | Size gate PASS: 6.01 MB (6,298,112 B), +0.09 MB over Phase 3 for the save engine, recovery journal and Save/Save As/recovery-banner UI wiring (`cargo xtask check-size`) |
 
 ## Size deltas
 
