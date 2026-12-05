@@ -160,6 +160,125 @@ fn map_close_result(result: &rfd::MessageDialogResult) -> CloseChoice {
     }
 }
 
+// ---- 05-03: generic confirm worker + save-conflict dialog (SAVE-06) ----
+
+/// A generic native confirmation prompt: title, description and the requested
+/// buttons (first button = primary). rfd caps customizable buttons at three, so
+/// longer requests degrade: only the first three are clickable and Cancel /
+/// dismissal maps to the LAST index (the conventional "Cancel" slot).
+#[derive(Clone, Debug)]
+pub struct ConfirmRequest {
+    pub title: String,
+    pub description: String,
+    pub buttons: Vec<String>,
+}
+
+/// Runs a [`ConfirmRequest`] as a native `rfd::MessageDialog` on a background
+/// thread (UI keeps repainting) and delivers the clicked button index (0-based),
+/// or `None` when the dialog was dismissed (Esc / window close).
+pub fn confirm_dialog_worker(ctx: egui::Context, req: ConfirmRequest) -> Receiver<Option<usize>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let dlg = rfd::MessageDialog::new()
+            .set_title(&req.title)
+            .set_description(&req.description);
+        let buttons = &req.buttons;
+        let result = match buttons.len() {
+            2 => dlg.set_buttons(rfd::MessageButtons::OkCancel).show(),
+            _ => dlg
+                .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                    buttons.first().cloned().unwrap_or_default(),
+                    buttons.get(1).cloned().unwrap_or_default(),
+                    buttons.get(2).cloned().unwrap_or_default(),
+                ))
+                .show(),
+        };
+        let idx = map_confirm_result(buttons, &result);
+        if tx.send(idx).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// Pure mapping from a native dialog result to the clicked [`ConfirmRequest`]
+/// button index. `Ok`/`Yes` are the first (primary) button, `No` the second,
+/// `Cancel` the last, and `Custom(text)` looks the label up in `buttons`;
+/// anything unrecognised is `None` (dismissal).
+fn map_confirm_result(buttons: &[String], result: &rfd::MessageDialogResult) -> Option<usize> {
+    let last = buttons.len().saturating_sub(1);
+    let idx = match result {
+        rfd::MessageDialogResult::Ok | rfd::MessageDialogResult::Yes => Some(0),
+        rfd::MessageDialogResult::No => Some(1.min(last)),
+        rfd::MessageDialogResult::Cancel => Some(last),
+        rfd::MessageDialogResult::Custom(text) => buttons.iter().position(|b| b == text),
+    };
+    idx.filter(|i| *i < buttons.len())
+}
+
+/// The user's answer to the save-conflict prompt (SAVE-06): the file changed on
+/// disk since the doc was opened and a save would overwrite that change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveConflictChoice {
+    /// Rebase onto the external change (keeping the user's edits), then save over it.
+    SaveAnyway,
+    /// Reload first (confirm-if-dirty); the save is NOT performed.
+    ReloadFirst,
+    /// Open the Save As dialog for this tab.
+    SaveAs,
+    /// Keep everything (also the safe fallback on dismissal).
+    Cancel,
+}
+
+/// The four save-conflict buttons, in display order (first = primary).
+pub const SAVE_CONFLICT_BUTTONS: [&str; 4] = ["Save anyway", "Reload first", "Save As", "Cancel"];
+
+/// Spawns the native save-conflict dialog for `path` on a background thread and
+/// delivers the [`SaveConflictChoice`]. rfd 0.17.2 has no four-button shape, so
+/// the request degrades to `YesNoCancelCustom("Save anyway", "Reload first",
+/// "Save As")` with Cancel / dismissal mapping to [`SaveConflictChoice::Cancel`]
+/// (same limitation as the 05-02 close prompt; Save As remains reachable via
+/// Ctrl+Shift+S).
+pub fn save_conflict_dialog_worker(
+    ctx: egui::Context,
+    path: String,
+) -> Receiver<SaveConflictChoice> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let buttons: Vec<String> = SAVE_CONFLICT_BUTTONS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let result = rfd::MessageDialog::new()
+            .set_title("File Changed")
+            .set_description(format!(
+                "The file changed on disk since it was opened.\n\n{path}"
+            ))
+            .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                buttons[0].clone(),
+                buttons[1].clone(),
+                buttons[2].clone(),
+            ))
+            .show();
+        let choice = map_save_conflict_choice(map_confirm_result(&buttons, &result));
+        if tx.send(choice).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+/// Pure mapping from a confirm-dialog button index to a [`SaveConflictChoice`];
+/// anything unrecognised (including dismissal) is Cancel.
+fn map_save_conflict_choice(idx: Option<usize>) -> SaveConflictChoice {
+    match idx {
+        Some(0) => SaveConflictChoice::SaveAnyway,
+        Some(1) => SaveConflictChoice::ReloadFirst,
+        Some(2) => SaveConflictChoice::SaveAs,
+        _ => SaveConflictChoice::Cancel,
+    }
+}
+
 /// Renders the modal copy-size confirmation / over-cap dialog. Returns `Some(CopyResult)`
 /// when the user makes a choice or presses Esc.
 pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<CopyResult> {
@@ -283,6 +402,112 @@ mod tests {
         assert_eq!(
             map_close_result(&MessageDialogResult::Ok),
             CloseChoice::Cancel
+        );
+    }
+
+    // ---- 05-03: confirm / save-conflict mapping (SAVE-06) ----
+
+    fn btns(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn map_confirm_result_indexes_and_dismissal() {
+        use rfd::MessageDialogResult;
+        // Two-button OkCancel shape (the reload confirmation).
+        let two = btns(&["Reload", "Cancel"]);
+        assert_eq!(map_confirm_result(&two, &MessageDialogResult::Ok), Some(0));
+        assert_eq!(
+            map_confirm_result(&two, &MessageDialogResult::Cancel),
+            Some(1)
+        );
+        // Three-button custom shape.
+        let three = btns(&["Save anyway", "Reload first", "Save As"]);
+        assert_eq!(
+            map_confirm_result(
+                &three,
+                &MessageDialogResult::Custom("Save anyway".to_owned())
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            map_confirm_result(
+                &three,
+                &MessageDialogResult::Custom("Reload first".to_owned())
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            map_confirm_result(&three, &MessageDialogResult::Custom("Save As".to_owned())),
+            Some(2)
+        );
+        // Degraded Yes/No shapes map onto the first two buttons.
+        assert_eq!(
+            map_confirm_result(&three, &MessageDialogResult::Yes),
+            Some(0)
+        );
+        assert_eq!(
+            map_confirm_result(&three, &MessageDialogResult::No),
+            Some(1)
+        );
+        // Unknown custom labels and unmatchable results are dismissal (None).
+        assert_eq!(
+            map_confirm_result(&three, &MessageDialogResult::Custom("Nope".to_owned())),
+            None
+        );
+    }
+
+    #[test]
+    fn map_save_conflict_choice_covers_all_variants() {
+        assert_eq!(
+            map_save_conflict_choice(Some(0)),
+            SaveConflictChoice::SaveAnyway
+        );
+        assert_eq!(
+            map_save_conflict_choice(Some(1)),
+            SaveConflictChoice::ReloadFirst
+        );
+        assert_eq!(
+            map_save_conflict_choice(Some(2)),
+            SaveConflictChoice::SaveAs
+        );
+        assert_eq!(
+            map_save_conflict_choice(Some(3)),
+            SaveConflictChoice::Cancel
+        );
+        // Dismissal and out-of-range indices are the safe Cancel.
+        assert_eq!(map_save_conflict_choice(None), SaveConflictChoice::Cancel);
+        assert_eq!(
+            map_save_conflict_choice(Some(9)),
+            SaveConflictChoice::Cancel
+        );
+        // End-to-end: a four-button request maps Cancel -> Cancel and the
+        // degraded Windows Cancel result -> Cancel (last index = 3).
+        let four = btns(&SAVE_CONFLICT_BUTTONS);
+        assert_eq!(
+            map_save_conflict_choice(map_confirm_result(&four, &rfd::MessageDialogResult::Cancel)),
+            SaveConflictChoice::Cancel
+        );
+        assert_eq!(
+            map_save_conflict_choice(map_confirm_result(
+                &four,
+                &rfd::MessageDialogResult::Custom("Save As".to_owned())
+            )),
+            SaveConflictChoice::SaveAs
+        );
+        assert_eq!(
+            map_save_conflict_choice(map_confirm_result(
+                &four,
+                &rfd::MessageDialogResult::Custom("Save anyway".to_owned())
+            )),
+            SaveConflictChoice::SaveAnyway
+        );
+        assert_eq!(
+            map_save_conflict_choice(map_confirm_result(
+                &four,
+                &rfd::MessageDialogResult::Custom("Reload first".to_owned())
+            )),
+            SaveConflictChoice::ReloadFirst
         );
     }
 }
