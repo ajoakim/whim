@@ -14,7 +14,8 @@ Whim is built core-first. Phase 1 is a gate: it proves the toolkit and footprint
  (completed 2026-11-01)
 - [x] **Phase 2: Core Storage & Read-Only Viewers** - Open any-size file instantly (File > Open, drag & drop) in virtualized text and hex views with background line index (completed 2026-11-20)
 - [x] **Phase 3: Editing, Undo & Hex Overwrite** - Insert/delete/replace anywhere, selection, clipboard, IME, bounded undo, byte overwrite (completed 2026-11-20)
-- [ ] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
+- [x] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
+  (completed 2026-12-05)
 - [ ] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety
 - [ ] **Phase 6: Search, Replace & Tail** - Streaming find/replace with regex on huge files, results list, follow-a-growing-file mode
 - [ ] **Phase 7: Syntax Highlighting & Markdown** - Viewport-only highlighting and a safe source/rendered Markdown toggle
@@ -109,7 +110,7 @@ Plans:
   4. After saving, unedited bytes are identical to the original, including line endings, BOM and invalid byte sequences
   5. User sees a clear message for read-only files and permission errors instead of a silent failure
   6. After killing the app mid-edit, user is offered recovery of unsaved edits from the journal on next launch
-**Plans**: TBD
+**Plans**: 3 plans
 
 ### Phase 5: Encoding, Tabs & File-Change Safety
 **Goal**: User can work with many files in tabs in any common encoding and line-ending style, and the app stays safe when files change on disk
@@ -172,7 +173,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 1. Toolkit & Footprint Gate | 5/5 | Complete    | 2026-11-01 |
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
-| 4. Safe Save & Recovery | 0/TBD | Not started | - |
+| 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
 | 5. Encoding, Tabs & File-Change Safety | 0/TBD | Not started | - |
 | 6. Search, Replace & Tail | 0/TBD | Not started | - |
 | 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
