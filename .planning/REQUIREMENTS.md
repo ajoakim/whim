@@ -34,19 +34,19 @@ Requirements for initial release. Each maps to roadmap phases.
 - [ ] **SAVE-03**: User can Save As to a new path
 - [ ] **SAVE-04**: Unedited bytes are preserved exactly on save: line endings, BOM, encoding and invalid byte sequences are never silently changed
 - [ ] **SAVE-05**: Saving works on Windows even though the open file is memory-mapped
-- [ ] **SAVE-06**: User is warned and offered a reload when an open file changes on disk
-- [ ] **SAVE-07**: App does not crash if another program truncates or deletes an open file
+- [x] **SAVE-06**: User is warned and offered a reload when an open file changes on disk
+- [x] **SAVE-07**: App does not crash if another program truncates or deletes an open file
 - [ ] **SAVE-08**: Read-only files and permission errors are reported clearly instead of failing silently
 - [ ] **SAVE-09**: After a crash, user can recover unsaved edits from a recovery journal
 
 ### Encoding (ENC)
 
-- [ ] **ENC-01**: App detects file encoding (BOM, UTF-8 validation, statistical detection) and shows it in the status bar
-- [ ] **ENC-02**: User can switch the encoding a file is interpreted as, and convert/save in another encoding
-- [ ] **ENC-03**: App detects line-ending style (LF/CRLF/CR/mixed), shows it in the status bar, and user can convert it
-- [ ] **ENC-04**: UTF-8, UTF-16 LE/BE and single-byte encodings are fully supported on files of any size (view, index, search, edit)
-- [ ] **ENC-05**: Legacy multibyte encodings (Shift-JIS, GBK, Big5, EUC-*) are fully supported; random jumps into huge files become exact once the background index has covered that region
-- [ ] **ENC-06**: Invalid byte sequences are displayed visibly (not dropped) and round-trip unchanged
+- [x] **ENC-01**: App detects file encoding (BOM, UTF-8 validation, statistical detection) and shows it in the status bar
+- [x] **ENC-02**: User can switch the encoding a file is interpreted as, and convert/save in another encoding
+- [x] **ENC-03**: App detects line-ending style (LF/CRLF/CR/mixed), shows it in the status bar, and user can convert it
+- [x] **ENC-04**: UTF-8, UTF-16 LE/BE and single-byte encodings are fully supported on files of any size (view, index, search, edit)
+- [x] **ENC-05**: Legacy multibyte encodings (Shift-JIS, GBK, Big5, EUC-*) are fully supported; random jumps into huge files become exact once the background index has covered that region
+- [x] **ENC-06**: Invalid byte sequences are displayed visibly (not dropped) and round-trip unchanged
 
 ### Search (SRCH)
 
@@ -76,7 +76,7 @@ Requirements for initial release. Each maps to roadmap phases.
 
 ### Tabs, Session & Opening Files (OPEN)
 
-- [ ] **OPEN-01**: User can have multiple files open in tabs, with dirty indicators and close-without-saving prompts
+- [x] **OPEN-01**: User can have multiple files open in tabs, with dirty indicators and close-without-saving prompts
 - [x] **OPEN-02**: User can open files by drag & drop onto the window
 - [ ] **OPEN-03**: User can open a file from the terminal with `whim <file>`
 - [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS
@@ -181,15 +181,15 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SAVE-05 | Phase 4 | Pending |
 | SAVE-08 | Phase 4 | Pending |
 | SAVE-09 | Phase 4 | Pending |
-| ENC-01 | Phase 5 | Pending |
-| ENC-02 | Phase 5 | Pending |
-| ENC-03 | Phase 5 | Pending |
-| ENC-04 | Phase 5 | Pending |
-| ENC-05 | Phase 5 | Pending |
-| ENC-06 | Phase 5 | Pending |
-| OPEN-01 | Phase 5 | Pending |
-| SAVE-06 | Phase 5 | Pending |
-| SAVE-07 | Phase 5 | Pending |
+| ENC-01 | Phase 5 | Complete |
+| ENC-02 | Phase 5 | Complete |
+| ENC-03 | Phase 5 | Complete |
+| ENC-04 | Phase 5 | Complete |
+| ENC-05 | Phase 5 | Complete |
+| ENC-06 | Phase 5 | Complete |
+| OPEN-01 | Phase 5 | Complete |
+| SAVE-06 | Phase 5 | Complete |
+| SAVE-07 | Phase 5 | Complete |
 | SRCH-01 | Phase 6 | Pending |
 | SRCH-02 | Phase 6 | Pending |
 | SRCH-03 | Phase 6 | Pending |

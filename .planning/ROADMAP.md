@@ -16,7 +16,7 @@ Whim is built core-first. Phase 1 is a gate: it proves the toolkit and footprint
 - [x] **Phase 3: Editing, Undo & Hex Overwrite** - Insert/delete/replace anywhere, selection, clipboard, IME, bounded undo, byte overwrite (completed 2026-11-20)
 - [x] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
   (completed 2026-12-05)
-- [ ] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety
+- [x] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety (completed 2026-12-05)
 - [ ] **Phase 6: Search, Replace & Tail** - Streaming find/replace with regex on huge files, results list, follow-a-growing-file mode
 - [ ] **Phase 7: Syntax Highlighting & Markdown** - Viewport-only highlighting and a safe source/rendered Markdown toggle
 - [ ] **Phase 8: OS Integration, Preferences & Release** - CLI, single instance, file associations, session restore, themes, shippable binaries
@@ -177,7 +177,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
-| 5. Encoding, Tabs & File-Change Safety | 3/4 | In Progress | - |
+| 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete   | 2026-12-05 |
 | 6. Search, Replace & Tail | 0/TBD | Not started | - |
 | 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
 | 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |

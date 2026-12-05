@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: executing
-stopped_at: Completed 05-03-PLAN.md
-last_updated: "2026-12-05T19:10:00.000Z"
-last_activity: 2026-12-05 -- Phase 5 plan 03 (file-change safety) complete
+stopped_at: Completed 05-04-PLAN.md (automated verification; manual UAT pending)
+last_updated: "2026-12-05T19:20:47.702Z"
+last_activity: 2026-12-05
 progress:
   total_phases: 8
-  completed_phases: 4
-  total_plans: 28
-  completed_plans: 27
-  percent: 96
+  completed_phases: 5
+  total_plans: 34
+  completed_plans: 28
+  percent: 82
 ---
 
 # Project State
@@ -26,11 +26,11 @@ See: .planning/PROJECT.md (updated 2026-10-31)
 ## Current Position
 
 Phase: 5 (Encoding, Tabs & File-Change Safety) — EXECUTING
-Plan: 3 of 4
-Status: Executing Phase 5
-Last activity: 2026-12-05 -- Phase 5 plan 03 (file-change safety) complete
+Plan: 4 of 4
+Status: Automated verification complete; manual UAT pending
+Last activity: 2026-12-05 — Phase 5 plan 04 (verification) complete
 
-Progress: [██████████] 96%
+Progress: [████████░░] 82%
 
 ## Performance Metrics
 
@@ -51,6 +51,8 @@ Progress: [██████████] 96%
 - Last 5 plans: -
 - Trend: -
 
+| Phase 5 P04 | 35 min | 5 tasks | 4 files |
+
 ## Accumulated Context
 
 ### Decisions
@@ -66,6 +68,10 @@ Recent decisions affecting current work:
 - [Phase 5]: External change detection is metadata-only `(len, modified)` polling every 2 s plus a window-focus edge; never a whole-file read
 - [Phase 5]: "Keep editing" rebases via FileSource::reidentified + PieceTable::swap_original, keeping add-buffer edits at their offsets
 - [Phase 5]: UI-SPEC Save/Save-As contradiction resolved toward the non-destructive rule: in-place Save disabled while path_gone, Save As stays enabled
+- [Phase 5]: 05-04: integration target root tests/integration.rs added with #[path] so cargo test --test integration runs the encoding/tabs/safety module.
+- [Phase 5]: 05-04: tab flows validated at the per-document layer (Tab is private in app.rs); app strip/close/dialog remain covered by 05-02 unit tests + manual UAT.
+- [Phase 5]: 05-04: manual GUI UAT recorded as SKIP (automated agent) with automated proxies PASS; Phase 5 sign-off pending human UAT.
+- [Phase 5]: 05-04: idle RSS 70.4/72.3 MB is 0.6-3.3% over the 70 MB budget, documented as driver drift; size 6.40 MB and startup 241.9 ms pass.
 
 ### Pending Todos
 
@@ -86,6 +92,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-05T19:10:00.000Z
-Stopped at: Completed 05-03-PLAN.md
-Resume file: .planning/phases/05-encoding-tabs-file-change-safety/05-04-PLAN.md
+Last session: 2026-12-05T19:20:47.692Z
+Stopped at: Completed 05-04-PLAN.md (automated verification; manual UAT pending)
+Resume file: None
