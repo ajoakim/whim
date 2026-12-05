@@ -1,4 +1,4 @@
-﻿//! App shell: menu bar, tab strip, binary banner, Go-to box, dialogs, status bar and central view.
+//! App shell: menu bar, tab strip, binary banner, Go-to box, dialogs, status bar and central view.
 
 use crate::backend::BACKEND;
 use crate::bench::StartupClock;
@@ -2042,3 +2042,189 @@ impl eframe::App for WhimApp {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::StartupClock;
+    use crate::open::open_blocking;
+    use crate::testutil::TempDir;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    fn test_app() -> WhimApp {
+        WhimApp::bare(StartupClock::new(Instant::now(), false), false)
+    }
+
+    #[test]
+    fn add_tab_appends_after_active_and_activates() {
+        let mut app = test_app();
+        let a = app.add_tab();
+        assert_eq!(a, 0);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.tabs.len(), 1);
+        // A new tab is appended after the active tab and activated (OPEN-01).
+        let b = app.add_tab();
+        assert_eq!(b, 1);
+        assert_eq!(app.active, 1);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(
+            app.tabs[1]
+                .doc
+                .as_ref()
+                .is_some_and(|d| d.name == "Untitled")
+        );
+        assert_eq!(app.tabs[0].id + 1, app.tabs[1].id);
+        // No hard tab limit.
+        for _ in 0..60 {
+            app.add_tab();
+        }
+        assert_eq!(app.tabs.len(), 62);
+    }
+
+    #[test]
+    fn close_tab_fixes_active_index() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        app.add_tab();
+        assert_eq!(app.tabs.len(), 3);
+        let middle_id = app.tabs[1].id;
+        app.activate(1);
+        assert_eq!(app.active, 1);
+        // Closing a tab *before* the active one keeps active on the same doc.
+        app.close_tab(0);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, 0);
+        assert_eq!(app.tabs[app.active].id, middle_id);
+        // Closing the last tab falls back to the previous index.
+        app.close_tab(1);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, 0);
+        // Closing the last remaining tab leaves the "No file open" state.
+        app.close_tab(0);
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.active, 0);
+        assert!(app.active_doc().is_none());
+        // Out-of-range closes are no-ops.
+        app.close_tab(5);
+        assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn activate_clamps_out_of_range() {
+        let mut app = test_app();
+        app.add_tab();
+        app.activate(99);
+        assert_eq!(app.active, 0);
+        app.activate(usize::MAX);
+        assert_eq!(app.active, 0);
+    }
+
+    #[test]
+    fn add_opening_tab_title_fallback_and_activation() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let path = dir.path().join("notes.txt");
+        let idx = app.add_opening_tab(&ctx, path.clone());
+        assert_eq!(idx, 0);
+        assert_eq!(app.active, 0);
+        let tab = &app.tabs[idx];
+        assert!(tab.doc.is_none());
+        let pending = tab.pending_open.as_ref().expect("pending open");
+        assert_eq!(pending.path, path);
+        assert_eq!(pending.generation, app.open_gen);
+        // The tab label falls back to the opening path's display name.
+        assert_eq!(open::display_name(&pending.path), "notes.txt");
+        assert_eq!(app.last_dir.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn stale_open_generation_is_dropped() {
+        let mut app = test_app();
+        let dir = TempDir::new();
+        let path = dir.file("s.txt", b"data\n");
+        let (tx, rx) = mpsc::channel();
+        app.tabs.push(Tab {
+            id: app.next_tab_id,
+            doc: None,
+            pending_open: Some(PendingOpen {
+                path: path.clone(),
+                generation: 7,
+                rx,
+            }),
+        });
+        app.next_tab_id += 1;
+        app.active = 0;
+        let ctx = egui::Context::default();
+
+        // A result from a stale generation leaves the tab untouched.
+        let opened = open_blocking(&path).unwrap();
+        tx.send((3, path.clone(), Ok(opened))).unwrap();
+        app.drain_tab_open(&ctx, 0);
+        assert!(
+            app.tabs[0].doc.is_none(),
+            "stale result must not install a doc"
+        );
+        assert!(app.tabs[0].pending_open.is_none());
+
+        // A current-generation result installs the doc.
+        let (tx2, rx2) = mpsc::channel();
+        app.tabs[0].pending_open = Some(PendingOpen {
+            path: path.clone(),
+            generation: 7,
+            rx: rx2,
+        });
+        let opened = open_blocking(&path).unwrap();
+        tx2.send((7, path, Ok(opened))).unwrap();
+        app.drain_tab_open(&ctx, 0);
+        let doc = app.tabs[0].doc.as_ref().expect("doc installed");
+        assert_eq!(doc.name, "s.txt");
+        assert_eq!(doc.generation, 7);
+    }
+
+    #[test]
+    fn open_failure_drops_tab_and_surfaces_status() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        // A healthy tab so the failure surfaces as a status, not a central error.
+        app.add_tab();
+        let missing = dir.path().join("missing.txt");
+        let idx = app.add_opening_tab(&ctx, missing);
+        assert_eq!(idx, 1);
+        // Wait for the open worker to deliver the failure.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tabs.len() > 1 && Instant::now() < deadline {
+            app.drain_tab_open(&ctx, 1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(app.tabs.len(), 1, "failed open drops its tab");
+        assert!(app.status.transient.as_ref().is_some_and(|t| t.destructive));
+    }
+
+    #[test]
+    fn close_tab_clears_prompt_and_replay_for_removed_tab() {
+        let mut app = test_app();
+        let (_tx, rx) = mpsc::channel();
+        app.tabs.push(Tab {
+            id: 42,
+            doc: Some(Doc::new_empty(app.open_gen)),
+            pending_open: None,
+        });
+        app.close_prompt = Some(ClosePrompt::Asking { tab: 42, rx });
+        app.replay_tab = Some(42);
+        app.pending_replay = Some(RecoveredSession {
+            journal_path: PathBuf::from("nonexistent.journal"),
+            base_path: None,
+            file_len: 0,
+            mtime: None,
+            records: Vec::new(),
+        });
+        app.close_tab(0);
+        assert!(app.close_prompt.is_none());
+        assert!(app.replay_tab.is_none());
+        // WR-1: the stranded session re-surfaces in the banner instead of being lost.
+        assert_eq!(app.recovery_sessions.len(), 1);
+    }
+}
