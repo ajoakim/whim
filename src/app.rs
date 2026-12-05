@@ -1325,6 +1325,7 @@ impl eframe::App for WhimApp {
                                 index: &doc.index,
                                 frozen: doc.frozen,
                                 keys_blocked,
+                                encoding: doc.encoding,
                             };
                             let out = doc.text_view.show(ui, &cx, &mut doc.sel);
                             if let Some(err) = out.error {

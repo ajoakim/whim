@@ -5,13 +5,14 @@
 //! lazy system font fallback (D-07), frozen dimmed rendering on read errors (D-01), and
 //! Phase 1's IME composition probe. Selection/caret interaction is extended in plan 02-09.
 
+use crate::encoding::Encoding;
 use crate::fonts::FontFallback;
 use crate::ime::ImeProbe;
 use crate::lineindex::{Exactness, LineIndex};
 use crate::scroll::{self, Segment};
 use crate::selection::{self, Selection};
 use crate::source::{SourceError, TextSource, read_clamped};
-use crate::text::{self, Decoded, decode_segment};
+use crate::text::{self, Decoded, decode_segment_with};
 use crate::theme;
 use crate::view::scrollbar::{self, Axis, HBAR_H, VBAR_W};
 use crate::view::snap;
@@ -81,6 +82,7 @@ impl RowLayouter for MonoLayouter {
 pub(crate) fn decode_seg_from_source(
     src: &dyn TextSource,
     seg: &Segment,
+    enc: Encoding,
 ) -> Result<Decoded, SourceError> {
     let seg_len =
         usize::try_from(seg.end.saturating_sub(seg.start)).map_err(|_| SourceError::Changed)?;
@@ -92,7 +94,7 @@ pub(crate) fn decode_seg_from_source(
     } else {
         false
     };
-    Ok(decode_segment(&bytes, next_is_newline))
+    Ok(decode_segment_with(&bytes, next_is_newline, enc))
 }
 
 fn row_byte(seg: &Segment, decoded: &Decoded, row: RowSpan) -> u64 {
@@ -117,6 +119,7 @@ pub(crate) fn row_start_of(
     src: &dyn TextSource,
     lay: &mut dyn RowLayouter,
     off: u64,
+    enc: Encoding,
 ) -> Result<u64, SourceError> {
     let len = src.len();
     if len == 0 {
@@ -125,7 +128,7 @@ pub(crate) fn row_start_of(
     let clamped = off.min(len.saturating_sub(1));
     let seg_s = scroll::segment_start(src, clamped)?;
     let seg = scroll::segment_at(src, seg_s)?;
-    let dec = decode_seg_from_source(src, &seg)?;
+    let dec = decode_seg_from_source(src, &seg, enc)?;
     let rows = lay.rows(&seg, &dec);
     let idx = row_index_for_byte(&seg, &dec, &rows, clamped);
     Ok(row_byte(&seg, &dec, rows[idx]))
@@ -137,6 +140,7 @@ pub(crate) fn step_rows(
     lay: &mut dyn RowLayouter,
     anchor: u64,
     delta: i64,
+    enc: Encoding,
 ) -> Result<u64, SourceError> {
     let len = src.len();
     if len == 0 || delta == 0 {
@@ -145,7 +149,7 @@ pub(crate) fn step_rows(
 
     let clamped = anchor.min(len - 1);
     let mut seg = scroll::segment_at(src, scroll::segment_start(src, clamped)?)?;
-    let mut dec = decode_seg_from_source(src, &seg)?;
+    let mut dec = decode_seg_from_source(src, &seg, enc)?;
     let mut rows = lay.rows(&seg, &dec);
     let mut row_idx = row_index_for_byte(&seg, &dec, &rows, clamped);
 
@@ -163,7 +167,7 @@ pub(crate) fn step_rows(
                 break;
             }
             seg = scroll::segment_at(src, seg.end)?;
-            dec = decode_seg_from_source(src, &seg)?;
+            dec = decode_seg_from_source(src, &seg, enc)?;
             rows = lay.rows(&seg, &dec);
             row_idx = 0;
             rem -= 1;
@@ -181,7 +185,7 @@ pub(crate) fn step_rows(
                 break;
             };
             seg = scroll::segment_at(src, prev_s)?;
-            dec = decode_seg_from_source(src, &seg)?;
+            dec = decode_seg_from_source(src, &seg, enc)?;
             rows = lay.rows(&seg, &dec);
             row_idx = rows.len() - 1;
             rem -= 1;
@@ -196,6 +200,7 @@ pub(crate) fn anchor_for_end(
     src: &dyn TextSource,
     lay: &mut dyn RowLayouter,
     visible_rows: usize,
+    enc: Encoding,
 ) -> Result<u64, SourceError> {
     let len = src.len();
     if len == 0 {
@@ -203,11 +208,11 @@ pub(crate) fn anchor_for_end(
     }
     let last_seg_s = scroll::last_segment_start(src)?;
     let seg = scroll::segment_at(src, last_seg_s)?;
-    let dec = decode_seg_from_source(src, &seg)?;
+    let dec = decode_seg_from_source(src, &seg, enc)?;
     let rows = lay.rows(&seg, &dec);
     let last_row_off = row_byte(&seg, &dec, rows[rows.len() - 1]);
     let back = visible_rows.saturating_sub(1) as i64;
-    step_rows(src, lay, last_row_off, -back)
+    step_rows(src, lay, last_row_off, -back, enc)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +283,8 @@ pub struct TextViewCtx<'a> {
     pub index: &'a LineIndex,
     pub frozen: bool,
     pub keys_blocked: bool,
+    /// Document codec for segment decoding (ENC-06); switching it re-lays out.
+    pub encoding: Encoding,
 }
 
 pub struct TextViewOutput {
@@ -296,6 +303,8 @@ struct LayoutKey {
     ppp_bits: u32,
     version: u64,
     len: u64,
+    /// Codec the cached layouts were decoded with; changing it invalidates.
+    encoding: Encoding,
 }
 
 #[derive(Clone)]
@@ -373,6 +382,17 @@ impl TextView {
         self.cache_order.clear();
         self.last_good.clear();
         self.focus_requested = false;
+    }
+
+    /// Drops every cached layout so the next frame re-decodes and re-lays-out
+    /// all visible lines (e.g. right after the document encoding is switched).
+    /// The per-frame [`LayoutKey`] already invalidates on codec change; this is
+    /// the explicit hook for callers that change `TextViewCtx::encoding`
+    /// outside the render loop.
+    pub fn invalidate_layout(&mut self) {
+        self.layout_key = None;
+        self.cache.clear();
+        self.cache_order.clear();
     }
 
     pub fn top(&self) -> u64 {
@@ -540,13 +560,14 @@ impl TextView {
         src: &dyn TextSource,
         seg: Segment,
         content_w: f32,
+        enc: Encoding,
         notice: &mut Option<&'static str>,
     ) -> Result<ParaLayout, SourceError> {
         if let Some(hit) = self.cache.get(&seg.start) {
             return Ok(hit.clone());
         }
 
-        let decoded = Arc::new(decode_seg_from_source(src, &seg)?);
+        let decoded = Arc::new(decode_seg_from_source(src, &seg, enc)?);
         let font = FontId::monospace(theme::MONO_SIZE);
         if !decoded.text.is_ascii()
             && let Some(msg) = self.fonts.check(ui.ctx(), &font, &decoded.text)
@@ -586,6 +607,7 @@ impl TextView {
         content_w: f32,
         visible_rows: usize,
         composing: bool,
+        enc: Encoding,
         sel: &mut Selection,
         notice: &mut Option<&'static str>,
     ) -> Result<(), SourceError> {
@@ -703,7 +725,7 @@ impl TextView {
                 content_w,
                 notice,
             };
-            let next = step_rows(src, &mut lay, cur_anchor, delta)?;
+            let next = step_rows(src, &mut lay, cur_anchor, delta, enc)?;
             if next != cur_anchor {
                 lay.view.anchor = next;
                 lay.view.sub_px = 0.0;
@@ -732,7 +754,7 @@ impl TextView {
                 content_w,
                 notice,
             };
-            let end_a = anchor_for_end(src, &mut lay, visible_rows)?;
+            let end_a = anchor_for_end(src, &mut lay, visible_rows, enc)?;
             if end_a != lay.view.anchor {
                 lay.view.anchor = end_a;
                 lay.view.sub_px = 0.0;
@@ -898,6 +920,7 @@ impl TextView {
             ppp_bits: ppp.to_bits(),
             version: cx.source.version(),
             len,
+            encoding: cx.encoding,
         });
 
         // Focus & editing/IME events (D-05, D-07).
@@ -952,7 +975,13 @@ impl TextView {
                         content_w,
                         notice: &mut notice,
                     };
-                    match step_rows(cx.source, &mut lay, cur_anchor, -(whole as i64)) {
+                    match step_rows(
+                        cx.source,
+                        &mut lay,
+                        cur_anchor,
+                        -(whole as i64),
+                        cx.encoding,
+                    ) {
                         Ok(next) => {
                             if next != cur_anchor {
                                 lay.view.anchor = next;
@@ -976,6 +1005,7 @@ impl TextView {
                 content_w,
                 visible_rows,
                 composing,
+                cx.encoding,
                 sel,
                 &mut notice,
             )
@@ -1118,7 +1148,7 @@ impl TextView {
                 content_w,
                 notice: &mut notice,
             };
-            match row_start_of(cx.source, &mut lay, target) {
+            match row_start_of(cx.source, &mut lay, target, cx.encoding) {
                 Ok(snapped) => {
                     if snapped != lay.view.anchor {
                         lay.view.anchor = snapped;
@@ -1180,7 +1210,7 @@ impl TextView {
         let mut line1 = first_line0.saturating_add(1);
 
         let mut seg = scroll::segment_at(cx.source, first_seg_s)?;
-        let mut para = self.get_or_layout(ui, cx.source, seg, content_w, notice)?;
+        let mut para = self.get_or_layout(ui, cx.source, seg, content_w, cx.encoding, notice)?;
         let mut row_in_seg = row_index_for_byte(&seg, &para.decoded, &para.rows, anchor);
 
         let mut out = Vec::with_capacity(max_rows);
@@ -1212,7 +1242,7 @@ impl TextView {
                     line1 = line1.saturating_add(1);
                 }
                 seg = scroll::segment_at(cx.source, seg.end)?;
-                para = self.get_or_layout(ui, cx.source, seg, content_w, notice)?;
+                para = self.get_or_layout(ui, cx.source, seg, content_w, cx.encoding, notice)?;
                 row_in_seg = 0;
             }
         }
@@ -1563,14 +1593,14 @@ mod tests {
             let mut lay = MonoLayouter {
                 wrap_at: wraps[case % wraps.len()],
             };
-            let last = anchor_for_end(&src, &mut lay, 1).unwrap();
+            let last = anchor_for_end(&src, &mut lay, 1, Encoding::Utf8).unwrap();
             for _ in 0..10 {
                 let off = rng.below(src.len().max(1));
-                let a = row_start_of(&src, &mut lay, off).unwrap();
+                let a = row_start_of(&src, &mut lay, off, Encoding::Utf8).unwrap();
                 let k = 1 + rng.below(40) as i64;
-                let fwd = step_rows(&src, &mut lay, a, k).unwrap();
+                let fwd = step_rows(&src, &mut lay, a, k, Encoding::Utf8).unwrap();
                 if fwd < last {
-                    let back = step_rows(&src, &mut lay, fwd, -k).unwrap();
+                    let back = step_rows(&src, &mut lay, fwd, -k, Encoding::Utf8).unwrap();
                     assert_eq!(back, a, "case={case} a={a} k={k} fwd={fwd}");
                 }
             }
@@ -1581,9 +1611,12 @@ mod tests {
     fn step_clamps() {
         let src = MemSource::new(b"aa\nbb\ncc".to_vec());
         let mut lay = MonoLayouter { wrap_at: None };
-        assert_eq!(step_rows(&src, &mut lay, 0, -1).unwrap(), 0);
-        assert_eq!(step_rows(&src, &mut lay, 0, 100).unwrap(), 6);
-        assert_eq!(step_rows(&src, &mut lay, 6, 1).unwrap(), 6);
+        assert_eq!(step_rows(&src, &mut lay, 0, -1, Encoding::Utf8).unwrap(), 0);
+        assert_eq!(
+            step_rows(&src, &mut lay, 0, 100, Encoding::Utf8).unwrap(),
+            6
+        );
+        assert_eq!(step_rows(&src, &mut lay, 6, 1, Encoding::Utf8).unwrap(), 6);
     }
 
     #[test]
@@ -1591,13 +1624,19 @@ mod tests {
         let data = fixtures::tiny_lines(30);
         let src = MemSource::new(data);
         let mut lay = MonoLayouter { wrap_at: None };
-        let a = anchor_for_end(&src, &mut lay, 10).unwrap();
-        let last = step_rows(&src, &mut lay, a, 9).unwrap();
-        assert_eq!(step_rows(&src, &mut lay, last, 1).unwrap(), last);
+        let a = anchor_for_end(&src, &mut lay, 10, Encoding::Utf8).unwrap();
+        let last = step_rows(&src, &mut lay, a, 9, Encoding::Utf8).unwrap();
+        assert_eq!(
+            step_rows(&src, &mut lay, last, 1, Encoding::Utf8).unwrap(),
+            last
+        );
 
         // Short file stays at 0.
         let short = MemSource::new(b"a\nb\nc".to_vec());
-        assert_eq!(anchor_for_end(&short, &mut lay, 10).unwrap(), 0);
+        assert_eq!(
+            anchor_for_end(&short, &mut lay, 10, Encoding::Utf8).unwrap(),
+            0
+        );
     }
 
     #[test]
@@ -1605,9 +1644,9 @@ mod tests {
         let src = MemSource::new(b"abcdefghij\nklmnop".to_vec());
         let mut lay = MonoLayouter { wrap_at: Some(4) };
         for off in 0..src.len() {
-            let r = row_start_of(&src, &mut lay, off).unwrap();
+            let r = row_start_of(&src, &mut lay, off, Encoding::Utf8).unwrap();
             assert!(r <= off);
-            assert_eq!(row_start_of(&src, &mut lay, r).unwrap(), r);
+            assert_eq!(row_start_of(&src, &mut lay, r, Encoding::Utf8).unwrap(), r);
         }
     }
 
@@ -1624,7 +1663,7 @@ mod tests {
         let mut marks = Vec::new();
         let mut line1 = 1u64;
         loop {
-            let dec = decode_seg_from_source(&src, &seg).unwrap();
+            let dec = decode_seg_from_source(&src, &seg, Encoding::Utf8).unwrap();
             let rows = lay.rows(&seg, &dec);
             for (i, _) in rows.iter().enumerate() {
                 marks.push(gutter_mark_for_row(&seg, i, line1, &idx));
@@ -1681,6 +1720,7 @@ mod tests {
                     index: &idx,
                     frozen: false,
                     keys_blocked: false,
+                    encoding: Encoding::Utf8,
                 };
                 let out = view.show(ui, &cx, &mut sel);
                 assert!(out.error.is_none());
@@ -1712,6 +1752,7 @@ mod tests {
                     index: &idx_l,
                     frozen: false,
                     keys_blocked: false,
+                    encoding: Encoding::Utf8,
                 };
                 let out = view_l.show(ui, &cx, &mut sel);
                 assert!(out.error.is_none());
@@ -1738,6 +1779,7 @@ mod tests {
                     index: &idx_e,
                     frozen: false,
                     keys_blocked: false,
+                    encoding: Encoding::Utf8,
                 };
                 let out = view_e.show(ui, &cx, &mut sel);
                 assert!(out.error.is_none());
@@ -1774,6 +1816,7 @@ mod tests {
                 index: &idx,
                 frozen: false,
                 keys_blocked: false,
+                encoding: Encoding::Utf8,
             };
             let _ = view.show(ui, &cx, &mut sel);
         });
@@ -1784,6 +1827,7 @@ mod tests {
             index: &idx,
             frozen: false,
             keys_blocked: false,
+            encoding: Encoding::Utf8,
         };
         let text_rect = Rect::from_min_size(pos2(80.0, 0.0), vec2(700.0, 600.0));
         let b0 = view.handle_click(&cx, text_rect, pos2(80.0, 5.0));
