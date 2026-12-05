@@ -8,7 +8,7 @@ use crate::dialogs::{
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
 use crate::goto;
-use crate::journal::{RecoveredSession, recovery_dir, scan_journals};
+use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
 use crate::open::{self, OpenResult};
 use crate::save::SaveMsg;
@@ -109,6 +109,11 @@ impl WhimApp {
             app.recovery_sessions = scan_journals(&dir)
                 .into_iter()
                 .filter(|s| s.has_edits())
+                // WR-2: a journal whose embedded pid is a *running* process
+                // belongs to a live Whim instance still appending to it; offering
+                // it would let Recover steal another document's edits or Discard
+                // delete its crash protection.
+                .filter(|s| !journal_from_live_process(&s.journal_path))
                 .collect();
         }
         if let Some(path) = initial_path {

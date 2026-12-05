@@ -251,6 +251,83 @@ pub fn recovery_dir() -> Option<PathBuf> {
     }
 }
 
+/// Parses the owning process id out of a journal file name
+/// (`journal-<pid>-<millis>.whimjrnl`); `None` for any other name.
+pub fn journal_owner_pid(journal: &Path) -> Option<u32> {
+    let mut parts = journal.file_stem()?.to_str()?.split('-');
+    if parts.next()? != "journal" {
+        return None;
+    }
+    let pid = parts.next()?.parse().ok()?;
+    // Strict three-part form: never attribute a pid to an unrelated file name.
+    parts.next()?;
+    Some(pid)
+}
+
+/// True when a process with `pid` is currently running. Conservative: when the
+/// platform check is inconclusive, the pid is treated as alive, so a running
+/// instance's live journal is never offered for recovery or discard (WR-2).
+pub fn pid_is_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, STILL_ACTIVE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        // SAFETY: query-limited access only inspects the process; the handle is
+        // closed on every path below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                // Exists, but we may not query it: still alive.
+                Some(e) if e == ERROR_ACCESS_DENIED as i32 => true,
+                Some(e) if e == ERROR_INVALID_PARAMETER as i32 => false,
+                // Inconclusive: treat as alive (never touch another instance's journal).
+                _ => true,
+            };
+        }
+        // OpenProcess also succeeds for an exited process whose kernel object
+        // still has references, so consult its exit code: STILL_ACTIVE means
+        // the process is running.
+        let mut code = 0u32;
+        // SAFETY: `handle` is the valid handle returned by OpenProcess and
+        // `code` is a valid out-param for the duration of the call.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut code) };
+        // SAFETY: `handle` is the valid handle returned by OpenProcess.
+        unsafe { CloseHandle(handle) };
+        // Query failure is inconclusive (treat as alive); STILL_ACTIVE means
+        // the process is running, any other exit code means it has exited.
+        ok == 0 || code == STILL_ACTIVE as u32
+    }
+    #[cfg(unix)]
+    {
+        let Ok(pid_i) = i32::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: `kill(pid, 0)` performs error checking only; no signal is delivered.
+        let rc = unsafe { libc::kill(pid_i, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // ESRCH => no such process; anything else (e.g. EPERM) => conservatively alive.
+        std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+}
+
+/// True when the journal file appears to belong to a *running* Whim instance
+/// (WR-2): the pid embedded in its file name is alive and is not this process.
+/// Such a journal is being actively appended to by its owner and must never be
+/// offered for recovery (which would steal another document's edits) or
+/// discard (which would delete its crash protection).
+pub fn journal_from_live_process(journal: &Path) -> bool {
+    match journal_owner_pid(journal) {
+        Some(pid) => pid != std::process::id() && pid_is_alive(pid),
+        None => false,
+    }
+}
+
 /// Discovers leftover journals in `dir` at startup (D-11).
 ///
 /// Every `*.{JOURNAL_EXT}` file is parsed: a valid header yields a [`RecoveredSession`]
@@ -587,6 +664,55 @@ mod tests {
         assert!(scan_journals(Path::new("does-not-exist-04-02")).is_empty());
         let dir = TempDir::new();
         assert!(scan_journals(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn owner_pid_parses_journal_names() {
+        assert_eq!(
+            journal_owner_pid(Path::new("journal-4242-1700000000000.whimjrnl")),
+            Some(4242)
+        );
+        assert_eq!(journal_owner_pid(Path::new("journal-x-1.whimjrnl")), None);
+        assert_eq!(journal_owner_pid(Path::new("notes.whimjrnl")), None);
+        assert_eq!(journal_owner_pid(Path::new("journal-99.whimjrnl")), None);
+    }
+
+    #[test]
+    fn pid_liveness_matches_process_lifecycle() {
+        // The current process is trivially alive.
+        assert!(pid_is_alive(std::process::id()));
+
+        // A spawned-and-reaped child is dead (pid reuse within this window is
+        // vanishingly unlikely and would only make the check conservative).
+        #[cfg(windows)]
+        let mut cmd = {
+            use std::os::windows::process::CommandExt;
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/C", "exit 0"]).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            c
+        };
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = std::process::Command::new("/bin/true");
+            let _ = &mut c;
+            c
+        };
+        let mut child = cmd.spawn().expect("spawn liveness probe");
+        let pid = child.id();
+        let _ = child.wait();
+        assert!(!pid_is_alive(pid), "exited process must not appear alive");
+    }
+
+    #[test]
+    fn journal_of_current_process_is_not_foreign_live() {
+        let dir = TempDir::new();
+        let j = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        // The journal name embeds this process's pid, which is alive — but it
+        // is *our* journal, so it must never be filtered as a foreign instance.
+        assert_eq!(journal_owner_pid(j.path()), Some(std::process::id()));
+        assert!(!journal_from_live_process(j.path()));
+        // An unparseable name is not attributed to a live process.
+        assert!(!journal_from_live_process(Path::new("weird.whimjrnl")));
     }
 
     #[test]
