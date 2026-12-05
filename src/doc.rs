@@ -110,7 +110,9 @@ pub struct Doc {
     journal_dir: Option<PathBuf>,
     /// Set when the app-data recovery dir is unavailable or journal creation failed;
     /// journaling then stays off for this doc (best-effort, never user-visible).
-    journal_broken: bool,
+    /// `pub(crate)` so app-level tests can keep file-backed docs out of the real
+    /// recovery dir.
+    pub(crate) journal_broken: bool,
     /// One-shot pending "journal is full" notice for the UI (D-12).
     journal_capped_pending: bool,
     /// Latch so the cap notice is only ever queued once per doc.

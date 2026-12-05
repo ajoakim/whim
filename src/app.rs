@@ -5,11 +5,13 @@ use crate::bench::StartupClock;
 use crate::config::Config;
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
-    CloseChoice, CopyDialog, CopyResult, close_dialog_worker, confirm_copy_ui, open_dialog_worker,
+    CloseChoice, ConfirmRequest, CopyDialog, CopyResult, SaveConflictChoice, close_dialog_worker,
+    confirm_copy_ui, confirm_dialog_worker, open_dialog_worker, save_conflict_dialog_worker,
     save_dialog_worker,
 };
-use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
+use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, PollResult, SaveOutcome, ViewMode};
 use crate::encoding::Encoding;
+use crate::filesource::{self, FileIdentity, ProbeError};
 use crate::goto;
 use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
@@ -27,7 +29,7 @@ use eframe::egui::{
 };
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
@@ -61,6 +63,28 @@ enum ClosePrompt {
     /// A save was started to gate the close: the tab closes only when that save
     /// reaches a terminal Saved outcome; Cancelled/Failed keep the tab.
     SavingThenClose { tab: u64 },
+}
+
+/// A banner **Reload** on a possibly-dirty doc waiting for the native
+/// "Discard unsaved changes?" confirmation (SAVE-06).
+struct ReloadPrompt {
+    tab: u64,
+    rx: Receiver<Option<usize>>,
+}
+
+/// A confirmed reload (SAVE-06): the file re-opens on a worker; on success the
+/// tab's doc is replaced in place via [`Doc::reset_for_reload`].
+struct PendingReload {
+    tab: u64,
+    generation: u64,
+    rx: Receiver<OpenResult>,
+}
+
+/// A save intercepted by an external change, waiting for the native
+/// save-conflict dialog (SAVE-06).
+struct SaveConflictPending {
+    tab: u64,
+    rx: Receiver<SaveConflictChoice>,
 }
 
 pub struct WhimApp {
@@ -98,6 +122,16 @@ pub struct WhimApp {
     encoding_menu_open: bool,
     /// Line-ending dropdown open (status-bar EOL label clicked, ENC-03).
     eol_menu_open: bool,
+    /// Window-focus tracking for change polling (SAVE-06): a `false -> true`
+    /// edge forces an immediate poll of every doc via [`Doc::touch_poll`].
+    was_focused: bool,
+    /// In-flight reload confirmation for the file-change banner / save-conflict
+    /// "Reload first" (SAVE-06).
+    reload_prompt: Option<ReloadPrompt>,
+    /// In-flight confirmed reload (SAVE-06).
+    pending_reload: Option<PendingReload>,
+    /// In-flight save-conflict dialog (SAVE-06).
+    save_conflict: Option<SaveConflictPending>,
 }
 
 impl WhimApp {
@@ -162,6 +196,10 @@ impl WhimApp {
             show_about: false,
             encoding_menu_open: false,
             eol_menu_open: false,
+            was_focused: false,
+            reload_prompt: None,
+            pending_reload: None,
+            save_conflict: None,
         }
     }
 
@@ -287,6 +325,27 @@ impl WhimApp {
         {
             self.close_prompt = None;
         }
+        if self
+            .reload_prompt
+            .as_ref()
+            .is_some_and(|p| p.tab == removed_id)
+        {
+            self.reload_prompt = None;
+        }
+        if self
+            .pending_reload
+            .as_ref()
+            .is_some_and(|p| p.tab == removed_id)
+        {
+            self.pending_reload = None;
+        }
+        if self
+            .save_conflict
+            .as_ref()
+            .is_some_and(|p| p.tab == removed_id)
+        {
+            self.save_conflict = None;
+        }
         if self.replay_tab == Some(removed_id) {
             // WR-1: the tab that owned the replay vanished; re-surface the session.
             self.replay_tab = None;
@@ -319,18 +378,105 @@ impl WhimApp {
     }
 
     /// File > Save / Ctrl+S (D-06): saves a backed dirty doc in place, or opens the
-    /// Save As dialog for "Untitled". No-ops for clean docs or during a save.
+    /// Save As dialog for "Untitled". No-ops for clean docs, during a save, and
+    /// while the doc's file is gone (SAVE-07). A save over an externally changed
+    /// file is intercepted by the native conflict dialog BEFORE the save worker
+    /// starts (SAVE-06).
     fn trigger_save(&mut self, ctx: &egui::Context) {
+        let Some(tab_id) = self.active_tab().map(|t| t.id) else {
+            return;
+        };
         let Some(doc) = self.active_doc() else {
             return;
         };
         if doc.save_in_progress() || !doc.is_dirty() {
             return;
         }
+        // SAVE-07: in-place Save is disabled while the file is gone. Save As stays
+        // available on purpose — the open handle survives unlink on Windows/Unix,
+        // so streaming the snapshot to a new location usually still evacuates the
+        // full buffer. (A TRUNCATED file whose handle reads now hit EOF surfaces
+        // the existing SourceError::Changed -> frozen view + clear save error;
+        // only cached regions remain savable.)
+        if doc.path_gone {
+            return;
+        }
         match doc.path.clone() {
-            Some(p) => self.begin_save_to(ctx, p),
+            Some(p) => {
+                if self.save_conflict.is_some() {
+                    return;
+                }
+                // SAVE-06: a fresh metadata probe catches changes the 2 s poll has
+                // not seen yet; a mismatch intercepts the save with the conflict
+                // dialog instead of silently overwriting.
+                let probed = filesource::probe_identity(&p);
+                if save_needs_conflict_prompt(
+                    true,
+                    doc.external_change,
+                    doc.accepted_identity,
+                    &probed,
+                ) {
+                    let rx = save_conflict_dialog_worker(ctx.clone(), p.display().to_string());
+                    self.save_conflict = Some(SaveConflictPending { tab: tab_id, rx });
+                } else {
+                    self.begin_save_to(ctx, p);
+                }
+            }
             None => self.trigger_save_as(ctx),
         }
+    }
+
+    /// Spawns the reload for a tab (SAVE-06): confirms first when the doc is dirty
+    /// ("Discard unsaved changes?"), otherwise re-opens silently. The banner stays
+    /// until the reload lands or the confirmation is cancelled.
+    fn request_reload(&mut self, ctx: &egui::Context, tab_idx: usize) {
+        if self.reload_prompt.is_some() || self.pending_reload.is_some() {
+            return;
+        }
+        let Some(tab_id) = self.tabs.get(tab_idx).map(|t| t.id) else {
+            return;
+        };
+        let dirty = self
+            .tabs
+            .get(tab_idx)
+            .and_then(|t| t.doc.as_ref())
+            .is_some_and(Doc::is_dirty);
+        if dirty {
+            let rx = confirm_dialog_worker(
+                ctx.clone(),
+                ConfirmRequest {
+                    title: "Discard unsaved changes?".to_owned(),
+                    description: "Reloading replaces your unsaved edits with the file on disk."
+                        .to_owned(),
+                    buttons: vec!["Reload".to_owned(), "Cancel".to_owned()],
+                },
+            );
+            self.reload_prompt = Some(ReloadPrompt { tab: tab_id, rx });
+        } else {
+            self.begin_reload(ctx, tab_id);
+        }
+    }
+
+    /// Starts the background re-open whose result replaces the tab's doc via
+    /// [`Doc::reset_for_reload`] (cancel save, drop journal, re-detect encoding/EOL).
+    fn begin_reload(&mut self, ctx: &egui::Context, tab_id: u64) {
+        let Some(path) = self
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.doc.as_ref())
+            .and_then(|d| d.path.clone())
+        else {
+            return;
+        };
+        self.open_gen = self.open_gen.wrapping_add(1);
+        let generation = self.open_gen;
+        let ctx_c = ctx.clone();
+        self.pending_reload = Some(PendingReload {
+            tab: tab_id,
+            generation,
+            rx: open::spawn_open(generation, path, Box::new(move || ctx_c.request_repaint())),
+        });
     }
 
     /// File > Save As... / Ctrl+Shift+S (D-06, SAVE-03): non-blocking native save
@@ -710,6 +856,96 @@ impl WhimApp {
             }
         }
 
+        // 1d. Reload confirmation result (SAVE-06): the banner's Reload on a dirty
+        // doc. Confirmed -> start the background re-open; Cancel/dismissal keeps
+        // the banner (the doc still carries `external_change`).
+        if let Some(prompt) = &self.reload_prompt
+            && let Ok(idx) = prompt.rx.try_recv()
+        {
+            let tab = prompt.tab;
+            self.reload_prompt = None;
+            if idx == Some(0) {
+                self.begin_reload(ctx, tab);
+            }
+        }
+
+        // 1e. Confirmed reload result (SAVE-06): replace the tab's doc in place
+        // through Doc::reset_for_reload (cancel save, drop journal, re-detect).
+        if let Some(pending) = &self.pending_reload
+            && let Ok((generation, _path, result)) = pending.rx.try_recv()
+        {
+            let (tab, reload_gen) = (pending.tab, pending.generation);
+            self.pending_reload = None;
+            if generation == reload_gen
+                && let Some(idx) = self.tab_index(tab)
+            {
+                match result {
+                    Ok(opened) => {
+                        let ctx_r = ctx.clone();
+                        if let Some(doc) = self.tabs[idx].doc.as_mut() {
+                            doc.reset_for_reload(
+                                opened,
+                                reload_gen,
+                                Box::new(move || ctx_r.request_repaint()),
+                            );
+                        }
+                        if idx == self.active {
+                            self.status.show("Reloaded from disk", Some(NOTICE_TTL));
+                            ctx.request_repaint_after(NOTICE_TTL);
+                        }
+                    }
+                    Err(e) => {
+                        // The re-open failed: the doc keeps its previous content
+                        // and the banner state is untouched.
+                        if idx == self.active {
+                            self.status.show_error(e.short_message());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1f. Save-conflict dialog result (SAVE-06): a save over an externally
+        // changed file was intercepted before the save worker started.
+        if let Some(pending) = &self.save_conflict
+            && let Ok(choice) = pending.rx.try_recv()
+        {
+            let tab = pending.tab;
+            self.save_conflict = None;
+            if let Some(idx) = self.tab_index(tab) {
+                // The save targeted that tab; make it active so the choice acts
+                // on the right document.
+                self.activate(idx);
+                match choice {
+                    SaveConflictChoice::SaveAnyway => {
+                        // Rebase onto the external change (keeping the user's
+                        // edits), then save. The WR-4 in-place identity backstop
+                        // still applies inside the save worker.
+                        let adopted = self.active_doc_mut().map(|doc| {
+                            let ctx_a = ctx.clone();
+                            doc.adopt_external(Box::new(move || ctx_a.request_repaint()))
+                        });
+                        match adopted {
+                            Some(Ok(())) => {
+                                if let Some(p) = self.active_doc().and_then(|d| d.path.clone()) {
+                                    self.begin_save_to(ctx, p);
+                                }
+                            }
+                            Some(Err(e)) => self.status.show_error(e),
+                            None => {}
+                        }
+                    }
+                    SaveConflictChoice::ReloadFirst => {
+                        // The save is NOT performed; reload instead
+                        // (confirm-if-dirty, then re-open).
+                        self.request_reload(ctx, self.active);
+                    }
+                    SaveConflictChoice::SaveAs => self.trigger_save_as(ctx),
+                    SaveConflictChoice::Cancel => {}
+                }
+            }
+        }
+
         // 2. Per-tab open worker results (05-02): every tab's open is drained.
         for idx in 0..self.tabs.len() {
             self.drain_tab_open(ctx, idx);
@@ -951,6 +1187,46 @@ impl WhimApp {
     }
 }
 
+/// SAVE-06: whether saving this doc would overwrite externally changed disk
+/// content and must offer the native conflict dialog. Pure for testability:
+/// `probed` is the result of a fresh [`filesource::probe_identity`] (or a mock).
+///
+/// - No path (Untitled) -> never prompts.
+/// - A detected, unhandled [`Doc::external_change`] -> prompts.
+/// - A fresh probe differing from the accepted identity -> prompts (Ignore does
+///   NOT authorize an overwrite: acknowledging a banner is not consent).
+/// - Gone / transient Io errors -> never prompt (a gone doc cannot save in place
+///   at all; an Io error is transient and must not block a save).
+fn save_needs_conflict_prompt(
+    has_path: bool,
+    external_change: Option<FileIdentity>,
+    accepted: Option<FileIdentity>,
+    probed: &Result<FileIdentity, ProbeError>,
+) -> bool {
+    if !has_path {
+        return false;
+    }
+    if external_change.is_some() {
+        return true;
+    }
+    match probed {
+        Ok(id) => accepted.is_some_and(|a| *id != a),
+        Err(_) => false,
+    }
+}
+
+/// File > Save enable condition (SAVE-06/07): a doc exists, is dirty, no save is
+/// in flight, and in-place saving is allowed (the file is not gone). Pure for
+/// testability.
+fn save_menu_enabled(
+    has_doc: bool,
+    is_dirty: bool,
+    save_in_progress: bool,
+    path_gone: bool,
+) -> bool {
+    has_doc && is_dirty && !save_in_progress && !path_gone
+}
+
 fn prev_char_start(src: &dyn TextSource, off: u64) -> u64 {
     if off == 0 {
         return 0;
@@ -1009,6 +1285,59 @@ impl eframe::App for WhimApp {
         self.clock.on_frame(&ctx);
         self.status.poll();
         self.drain_workers(&ctx);
+
+        // SAVE-06/07: external-change polling. Every tab's doc probes its file's
+        // metadata at most every 2 s (the throttle lives in Doc::poll_change, so
+        // this is one syscall per tab per 2 s — never a whole-file read); a
+        // window-focus edge forces an immediate probe of every doc.
+        let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        if focused && !self.was_focused {
+            for tab in &mut self.tabs {
+                if let Some(doc) = tab.doc.as_mut() {
+                    doc.touch_poll();
+                }
+            }
+        }
+        self.was_focused = focused;
+        let now = Instant::now();
+        let active_idx = self.active;
+        for idx in 0..self.tabs.len() {
+            let Some(doc) = self.tabs.get_mut(idx).and_then(|t| t.doc.as_mut()) else {
+                continue;
+            };
+            let was_gone = doc.path_gone;
+            let result = doc.poll_change(now);
+            if idx != active_idx {
+                continue;
+            }
+            match result {
+                PollResult::Gone => {
+                    // SAVE-07: persistent, recoverable error — the buffer, undo
+                    // history and journal stay in memory; the piece table is NEVER
+                    // cleared so Save As can still evacuate it.
+                    let path = doc
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    self.status.show_error(format!("File unavailable: {path}"));
+                    // Freeze only if the buffer can no longer be read at all;
+                    // otherwise the view keeps rendering what it can.
+                    if read_clamped(&doc.buffer, 0, 1).is_err() {
+                        doc.frozen = true;
+                    }
+                }
+                PollResult::Unchanged if was_gone => {
+                    // The path is valid again: re-enable in-place Save.
+                    self.status.show(
+                        "Path available again \u{2014} save or reload",
+                        Some(NOTICE_TTL),
+                    );
+                    ctx.request_repaint_after(NOTICE_TTL);
+                }
+                _ => {}
+            }
+        }
 
         // Drag & drop (OPEN-02, D-15, 05-02): take path() only, never .bytes();
         // EVERY dropped file opens in its own new tab.
@@ -1176,17 +1505,36 @@ impl eframe::App for WhimApp {
                         }
                         let save_enabled = self
                             .active_doc()
-                            .is_some_and(|d| d.is_dirty() && !d.save_in_progress());
-                        if ui
-                            .add_enabled(
-                                save_enabled,
-                                egui::Button::new("Save").shortcut_text(save_text),
+                            .map(|d| {
+                                save_menu_enabled(
+                                    true,
+                                    d.is_dirty(),
+                                    d.save_in_progress(),
+                                    d.path_gone,
+                                )
+                            })
+                            .unwrap_or(false);
+                        // SAVE-07: explain why in-place Save is unavailable while
+                        // the file is gone (Save As can still evacuate the buffer).
+                        let path_gone = self.active_doc().is_some_and(|d| d.path_gone);
+                        let save_resp = ui.add_enabled(
+                            save_enabled,
+                            egui::Button::new("Save").shortcut_text(save_text),
+                        );
+                        let save_resp = if path_gone {
+                            save_resp.on_disabled_hover_text(
+                                "File is no longer at its path \u{2014} use Save As to keep your work",
                             )
-                            .clicked()
-                        {
+                        } else {
+                            save_resp
+                        };
+                        if save_resp.clicked() {
                             self.trigger_save(&ctx);
                             ui.close();
                         }
+                        // Save As stays ENABLED while path_gone: the open handle
+                        // survives unlink on Windows/Unix, so the snapshot can
+                        // usually still be streamed to a new location (SAVE-07).
                         let save_as_enabled = self.active_doc().is_some();
                         if ui
                             .add_enabled(
@@ -1598,6 +1946,97 @@ impl eframe::App for WhimApp {
                     doc.binary_banner_dismissed = true;
                 } else if dismiss {
                     doc.binary_banner_dismissed = true;
+                }
+            }
+        }
+
+        // File-change banner (SAVE-06, UI-SPEC): the ACTIVE doc detected an
+        // external change on disk. The state lives on the Doc, so switching tabs
+        // reveals (or hides) it; any action clears it.
+        if self
+            .active_doc()
+            .is_some_and(|d| d.external_change.is_some())
+        {
+            let mut banner_action = None;
+            egui::Panel::top("file_change_banner")
+                .exact_size(theme::BANNER_H)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::SECONDARY)
+                        .inner_margin(egui::Margin::symmetric(12, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new("File changed on disk.")
+                                .size(12.0)
+                                .color(theme::TEXT),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Reload").size(12.0).color(theme::ACCENT),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            banner_action = Some(0);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Keep editing").size(12.0).color(theme::MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            banner_action = Some(1);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Ignore").size(12.0).color(theme::MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            banner_action = Some(2);
+                        }
+                    });
+                });
+            if let Some(action) = banner_action {
+                match action {
+                    0 => {
+                        // Reload: confirm first when dirty, silent when clean.
+                        self.request_reload(&ctx, self.active);
+                    }
+                    1 => {
+                        // Keep editing: rebase onto the new content, keeping the
+                        // user's edits at their recorded offsets.
+                        if let Some(doc) = self.active_doc_mut() {
+                            let ctx_k = ctx.clone();
+                            match doc.adopt_external(Box::new(move || ctx_k.request_repaint())) {
+                                Ok(()) => {
+                                    self.status.show(
+                                        "Kept your edits; unedited regions now match the file on disk",
+                                        Some(NOTICE_TTL),
+                                    );
+                                    ctx.request_repaint_after(NOTICE_TTL);
+                                }
+                                Err(e) => self.status.show_error(e),
+                            }
+                        }
+                    }
+                    _ => {
+                        // Ignore: record the identity so this change does not
+                        // re-banner; a further change re-triggers it.
+                        if let Some(doc) = self.active_doc_mut() {
+                            doc.ignore_external();
+                        }
+                    }
                 }
             }
         }
@@ -2226,5 +2665,121 @@ mod tests {
         assert!(app.replay_tab.is_none());
         // WR-1: the stranded session re-surfaces in the banner instead of being lost.
         assert_eq!(app.recovery_sessions.len(), 1);
+    }
+
+    // ---- 05-03: save-conflict interception + path-gone gating (SAVE-06/07) ----
+
+    fn fid(len: u64) -> FileIdentity {
+        FileIdentity {
+            len,
+            modified: None,
+        }
+    }
+
+    #[test]
+    fn save_needs_conflict_prompt_cases() {
+        let a = fid(10);
+        let b = fid(11);
+        // No path (Untitled) -> never prompt.
+        assert!(!save_needs_conflict_prompt(false, None, None, &Ok(a)));
+        // Matching identity -> no prompt.
+        assert!(!save_needs_conflict_prompt(true, None, Some(a), &Ok(a)));
+        // Mismatching identity -> prompt.
+        assert!(save_needs_conflict_prompt(true, None, Some(a), &Ok(b)));
+        // A detected external change prompts even when the probe is unavailable.
+        assert!(save_needs_conflict_prompt(
+            true,
+            Some(b),
+            Some(a),
+            &Err(ProbeError::Gone)
+        ));
+        // Transient Io errors never block a save.
+        let io = Err(ProbeError::Io(std::io::Error::other("x")));
+        assert!(!save_needs_conflict_prompt(true, None, Some(a), &io));
+        // Unknown accepted identity (should not happen for path-backed docs).
+        assert!(!save_needs_conflict_prompt(true, None, None, &Ok(a)));
+    }
+
+    #[test]
+    fn save_menu_enabled_gating() {
+        assert!(save_menu_enabled(true, true, false, false));
+        assert!(!save_menu_enabled(true, false, false, false), "clean doc");
+        assert!(!save_menu_enabled(true, true, true, false), "saving");
+        assert!(!save_menu_enabled(true, true, false, true), "path gone");
+        assert!(!save_menu_enabled(false, true, false, false), "no doc");
+    }
+
+    /// Pushes a real file-backed dirty doc as the only tab.
+    fn push_dirty_file_tab(app: &mut WhimApp, path: &std::path::Path) {
+        let opened = open_blocking(path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        doc.apply_edit(0..0, b"x", EditOrigin::Text, false).unwrap();
+        app.tabs.push(Tab {
+            id: app.next_tab_id,
+            doc: Some(doc),
+            pending_open: None,
+        });
+        app.next_tab_id += 1;
+        app.active = 0;
+    }
+
+    #[test]
+    fn trigger_save_noops_while_path_gone() {
+        // SAVE-07: in-place Save is disabled while the file is gone — no save
+        // job, no conflict dialog, no Save As dialog is spawned.
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let path = dir.file("gone.txt", b"data\n");
+        push_dirty_file_tab(&mut app, &path);
+        app.tabs[0].doc.as_mut().unwrap().path_gone = true;
+
+        app.trigger_save(&ctx);
+        assert!(app.tabs[0].doc.as_ref().unwrap().save_job.is_none());
+        assert!(app.save_conflict.is_none());
+        assert!(app.pending_save_dialog.is_none());
+    }
+
+    #[test]
+    fn trigger_save_proceeds_without_external_change() {
+        // A matching probe goes straight to the save worker (no interception).
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let path = dir.file("ok.txt", b"data\n");
+        push_dirty_file_tab(&mut app, &path);
+
+        app.trigger_save(&ctx);
+        assert!(
+            app.tabs[0].doc.as_ref().unwrap().save_job.is_some(),
+            "clean probe -> straight to save"
+        );
+        assert!(app.save_conflict.is_none());
+        app.tabs[0].doc.as_mut().unwrap().cancel_save();
+    }
+
+    #[test]
+    fn close_tab_clears_reload_and_conflict_prompts() {
+        let mut app = test_app();
+        let (_tx1, rx1) = mpsc::channel::<Option<usize>>();
+        let (_tx2, rx2) = mpsc::channel::<OpenResult>();
+        let (_tx3, rx3) = mpsc::channel::<SaveConflictChoice>();
+        app.tabs.push(Tab {
+            id: 7,
+            doc: Some(Doc::new_empty(app.open_gen)),
+            pending_open: None,
+        });
+        app.reload_prompt = Some(ReloadPrompt { tab: 7, rx: rx1 });
+        app.pending_reload = Some(PendingReload {
+            tab: 7,
+            generation: 1,
+            rx: rx2,
+        });
+        app.save_conflict = Some(SaveConflictPending { tab: 7, rx: rx3 });
+        app.close_tab(0);
+        assert!(app.reload_prompt.is_none());
+        assert!(app.pending_reload.is_none());
+        assert!(app.save_conflict.is_none());
     }
 }
