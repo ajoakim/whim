@@ -1,11 +1,12 @@
-//! App shell: menu bar, tab strip, binary banner, Go-to box, dialogs, status bar and central view.
+﻿//! App shell: menu bar, tab strip, binary banner, Go-to box, dialogs, status bar and central view.
 
 use crate::backend::BACKEND;
 use crate::bench::StartupClock;
 use crate::config::Config;
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
-    CopyDialog, CopyResult, confirm_copy_ui, open_dialog_worker, save_dialog_worker,
+    CloseChoice, CopyDialog, CopyResult, close_dialog_worker, confirm_copy_ui, open_dialog_worker,
+    save_dialog_worker,
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
 use crate::encoding::Encoding;
@@ -37,20 +38,44 @@ enum PendingClipboardOp {
     Paste(String),
 }
 
-pub struct WhimApp {
+/// A file open in flight on a background worker (05-02): the result must carry the
+/// same generation the worker was spawned with, or it is dropped as stale.
+struct PendingOpen {
+    path: PathBuf,
+    generation: u64,
+    rx: Receiver<OpenResult>,
+}
+
+/// One tab of the editor (05-02, OPEN-01): an optional document and/or an in-flight
+/// open. Every command (save, undo, hex toggle, go-to, copy) acts on the active tab.
+struct Tab {
+    id: u64,
     doc: Option<Doc>,
+    pending_open: Option<PendingOpen>,
+}
+
+/// In-flight close confirmation for a dirty tab (05-02, OPEN-01).
+enum ClosePrompt {
+    /// The native Save / Don't Save / Cancel dialog is up for the tab with this id.
+    Asking { tab: u64, rx: Receiver<CloseChoice> },
+    /// A save was started to gate the close: the tab closes only when that save
+    /// reaches a terminal Saved outcome; Cancelled/Failed keep the tab.
+    SavingThenClose { tab: u64 },
+}
+
+pub struct WhimApp {
+    tabs: Vec<Tab>,
+    active: usize,
+    next_tab_id: u64,
     open_error: Option<String>,
     last_dir: Option<PathBuf>,
-    pending_open: Option<Receiver<OpenResult>>,
+    close_prompt: Option<ClosePrompt>,
     pending_dialog: Option<Receiver<Option<PathBuf>>>,
     pending_save_dialog: Option<Receiver<Option<PathBuf>>>,
     open_gen: u64,
     copy_gen: u64,
-    copying_label: Option<String>,
-    saving_label: Option<String>,
     copy_dialog: CopyDialog,
     pending_clip_op: Option<PendingClipboardOp>,
-    active_cut_range: Option<std::ops::Range<u64>>,
     /// Leftover recovery journals found at startup (D-11); the first one drives the
     /// recovery banner.
     recovery_sessions: Vec<RecoveredSession>,
@@ -59,6 +84,9 @@ pub struct WhimApp {
     /// only after a full replay succeeds (WR-1). A mismatched or failed open
     /// re-surfaces the session in the recovery banner instead of losing it.
     pending_replay: Option<RecoveredSession>,
+    /// The tab that owns [`pending_replay`] (by [`Tab::id`]); 05-02 recovery opens
+    /// into its own tab instead of replacing the active doc.
+    replay_tab: Option<u64>,
     status: Status,
     goto_visible: bool,
     goto_input: String,
@@ -70,10 +98,6 @@ pub struct WhimApp {
     encoding_menu_open: bool,
     /// Line-ending dropdown open (status-bar EOL label clicked, ENC-03).
     eol_menu_open: bool,
-    /// Pending "Convert & Save as …" offer shown as a status-bar accent button (ENC-02/03).
-    convert_offer: Option<String>,
-    /// The conversion the pending offer would run: `(target encoding, optional EOL)`.
-    convert_target: Option<(Encoding, Option<EolKind>)>,
 }
 
 impl WhimApp {
@@ -88,34 +112,7 @@ impl WhimApp {
         if let Some(p) = ppp {
             cc.egui_ctx.set_pixels_per_point(p);
         }
-        let mut app = Self {
-            doc: None,
-            open_error: None,
-            last_dir: None,
-            pending_open: None,
-            pending_dialog: None,
-            pending_save_dialog: None,
-            open_gen: 0,
-            copy_gen: 0,
-            copying_label: None,
-            saving_label: None,
-            copy_dialog: CopyDialog::default(),
-            pending_clip_op: None,
-            active_cut_range: None,
-            recovery_sessions: Vec::new(),
-            pending_replay: None,
-            status: Status::new(),
-            goto_visible: false,
-            goto_input: String::new(),
-            goto_just_opened: false,
-            clock,
-            bench,
-            show_about: false,
-            encoding_menu_open: false,
-            eol_menu_open: false,
-            convert_offer: None,
-            convert_target: None,
-        };
+        let mut app = Self::bare(clock, bench);
         // Crash recovery (D-11): leftover journals from a previous crash drive the
         // startup recovery banner. Journals are removed on clean exit, so an empty
         // list is the normal case.
@@ -131,46 +128,200 @@ impl WhimApp {
                 .collect();
         }
         if let Some(path) = initial_path {
-            app.request_open(&cc.egui_ctx, path);
+            // 05-02: `whim <path>` opens into its own tab alongside any others.
+            app.add_opening_tab(&cc.egui_ctx, path);
         }
         app
     }
 
-    /// Starts opening `path` on a background worker thread (D-19). Any in-flight open or
-    /// previous document's indexer is cancelled / superseded by `open_gen`.
-    fn request_open(&mut self, ctx: &egui::Context, path: PathBuf) {
+    /// Field-default constructor without any egui context (unit tests build the app
+    /// through this; `new` layers theme/ppp/recovery/initial-path on top).
+    fn bare(clock: StartupClock, bench: bool) -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_tab_id: 1,
+            open_error: None,
+            last_dir: None,
+            close_prompt: None,
+            pending_dialog: None,
+            pending_save_dialog: None,
+            open_gen: 0,
+            copy_gen: 0,
+            copy_dialog: CopyDialog::default(),
+            pending_clip_op: None,
+            recovery_sessions: Vec::new(),
+            pending_replay: None,
+            replay_tab: None,
+            status: Status::new(),
+            goto_visible: false,
+            goto_input: String::new(),
+            goto_just_opened: false,
+            clock,
+            bench,
+            show_about: false,
+            encoding_menu_open: false,
+            eol_menu_open: false,
+        }
+    }
+
+    // ---- Tab model (05-02, OPEN-01) ----
+
+    /// Index of the tab with this id, if still open.
+    fn tab_index(&self, id: u64) -> Option<usize> {
+        self.tabs.iter().position(|t| t.id == id)
+    }
+
+    fn active_tab(&self) -> Option<&Tab> {
+        self.tabs.get(self.active)
+    }
+
+    fn active_doc(&self) -> Option<&Doc> {
+        self.active_tab().and_then(|t| t.doc.as_ref())
+    }
+
+    fn active_doc_mut(&mut self) -> Option<&mut Doc> {
+        self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
+    }
+
+    /// Appends a new empty "Untitled" tab *after the active tab* and activates it.
+    /// Returns its index. No hard tab limit.
+    fn add_tab(&mut self) -> usize {
+        self.open_error = None;
+        let idx = (self.active + 1).min(self.tabs.len());
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        self.tabs.insert(
+            idx,
+            Tab {
+                id,
+                doc: Some(Doc::new_empty(self.open_gen)),
+                pending_open: None,
+            },
+        );
+        self.activate(idx);
+        idx
+    }
+
+    /// File > New / Ctrl+N / Ctrl+T (05-02): a NEW Untitled tab, never replacing the
+    /// current doc.
+    fn new_tab(&mut self) -> usize {
+        self.add_tab()
+    }
+
+    /// Starts opening `path` on a background worker thread (D-19) in a NEW tab after
+    /// the active one (05-02); returns its index. The tab shows `nameâ€¦` until the
+    /// open result lands. Updates `last_dir` like the old single-doc `request_open`.
+    fn add_opening_tab(&mut self, ctx: &egui::Context, path: PathBuf) -> usize {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             self.last_dir = Some(parent.to_path_buf());
         }
+        self.open_error = None;
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let ctx_c = ctx.clone();
-        self.pending_open = Some(open::spawn_open(
-            generation,
-            path,
-            Box::new(move || ctx_c.request_repaint()),
-        ));
+        let idx = (self.active + 1).min(self.tabs.len());
+        let id = self.next_tab_id;
+        self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        self.tabs.insert(
+            idx,
+            Tab {
+                id,
+                doc: None,
+                pending_open: Some(PendingOpen {
+                    path: path.clone(),
+                    generation,
+                    rx: open::spawn_open(
+                        generation,
+                        path,
+                        Box::new(move || ctx_c.request_repaint()),
+                    ),
+                }),
+            },
+        );
+        self.activate(idx);
+        idx
     }
 
-    fn new_empty_doc(&mut self) {
-        self.pending_open = None;
-        self.open_error = None;
-        self.status.clear();
-        // WR-5: replacing the doc drops any in-flight save job without its
-        // terminal message ever being drained; the "Saving …" label must not stick.
-        self.saving_label = None;
-        self.convert_offer = None;
-        self.convert_target = None;
-        self.open_gen = self.open_gen.wrapping_add(1);
-        self.doc = Some(Doc::new_empty(self.open_gen));
+    /// Makes the tab at `idx` active (clamped). Status messages belong to the
+    /// previously active doc, so a change clears the transient status.
+    fn activate(&mut self, idx: usize) {
+        if self.tabs.is_empty() {
+            self.active = 0;
+            return;
+        }
+        let idx = idx.min(self.tabs.len() - 1);
+        if idx != self.active {
+            self.active = idx;
+            self.status.clear();
+        }
+    }
+
+    /// Removes the tab at `idx` and fixes up `active` so it keeps pointing at the
+    /// same doc (or falls back to the last tab). An empty vec is the "No file open"
+    /// state.
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let removed_id = self.tabs[idx].id;
+        let prev_active = self.active;
+        self.tabs.remove(idx);
+        if idx < self.active {
+            self.active -= 1;
+        }
+        if self.tabs.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.tabs.len() {
+            self.active = self.tabs.len() - 1;
+        }
+        if self.active != prev_active {
+            self.status.clear();
+        }
+        // A close prompt (or pending replay) for the removed tab must not dangle.
+        if let Some(ClosePrompt::Asking { tab, .. }) | Some(ClosePrompt::SavingThenClose { tab }) =
+            &self.close_prompt
+            && *tab == removed_id
+        {
+            self.close_prompt = None;
+        }
+        if self.replay_tab == Some(removed_id) {
+            // WR-1: the tab that owned the replay vanished; re-surface the session.
+            self.replay_tab = None;
+            if let Some(session) = self.pending_replay.take() {
+                self.recovery_sessions.push(session);
+            }
+        }
+    }
+
+    /// Requests closing the tab at `tab_idx` (Ã— button, middle-click, Ctrl+W):
+    /// clean or still-opening tabs close immediately; dirty tabs spawn the native
+    /// Save / Don't Save / Cancel worker (05-02, OPEN-01). Requests are ignored
+    /// while a prompt is already open for another tab.
+    fn request_close(&mut self, ctx: &egui::Context, tab_idx: usize) {
+        if self.close_prompt.is_some() {
+            return;
+        }
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return;
+        };
+        match &tab.doc {
+            // Still opening: dropping the pending open closes it without a prompt.
+            None => self.close_tab(tab_idx),
+            Some(doc) if doc.is_dirty() => {
+                let rx = close_dialog_worker(ctx.clone(), doc.name.clone());
+                self.close_prompt = Some(ClosePrompt::Asking { tab: tab.id, rx });
+            }
+            Some(_) => self.close_tab(tab_idx),
+        }
     }
 
     /// File > Save / Ctrl+S (D-06): saves a backed dirty doc in place, or opens the
     /// Save As dialog for "Untitled". No-ops for clean docs or during a save.
     fn trigger_save(&mut self, ctx: &egui::Context) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.active_doc() else {
             return;
         };
         if doc.save_in_progress() || !doc.is_dirty() {
@@ -189,8 +340,7 @@ impl WhimApp {
             return;
         }
         let default_name = self
-            .doc
-            .as_ref()
+            .active_doc()
             .and_then(|d| {
                 d.path
                     .as_ref()
@@ -205,7 +355,7 @@ impl WhimApp {
         ));
     }
 
-    /// Starts the cancellable background save of the current doc to `dest` (D-01,
+    /// Starts the cancellable background save of the active doc to `dest` (D-01,
     /// D-04). Progress and cancellation surface in the status bar.
     fn begin_save_to(&mut self, ctx: &egui::Context, dest: PathBuf) {
         if let Some(parent) = dest.parent()
@@ -213,9 +363,8 @@ impl WhimApp {
         {
             self.last_dir = Some(parent.to_path_buf());
         }
-        let Some(doc) = self.doc.as_mut() else {
-            // WR-5: the doc vanished (replaced or closed) mid-save; no save UI may linger.
-            self.saving_label = None;
+        let Some(doc) = self.active_doc_mut() else {
+            // The active doc vanished (tab closed) mid-save; nothing to save.
             return;
         };
         if doc.save_in_progress() {
@@ -224,17 +373,19 @@ impl WhimApp {
         let ctx_c = ctx.clone();
         match doc.start_save(dest, Box::new(move || ctx_c.request_repaint())) {
             Ok(()) => {
-                self.saving_label = Some("Saving\u{2026}".to_owned());
+                doc.saving_label = Some("Saving\u{2026}".to_owned());
             }
             Err(e) => self.status.show_error(e),
         }
     }
 
-    /// Starts recovering one journal session (D-11): opens the base file and queues
-    /// the edit replay, or replays straight into a fresh "Untitled" doc. The journal
-    /// file is kept until its records have been replayed successfully (WR-1): the
-    /// Untitled path deletes it here after a full replay; the base-file path deletes
-    /// it in the open-worker success branch once the replay completes.
+    /// Starts recovering one journal session (D-11) **into its own tab** (05-02):
+    /// the base file opens in a new tab with the replay queued for it, or the edits
+    /// replay straight into a fresh "Untitled" tab. The current doc â€” even a dirty
+    /// one â€” is never touched, so the old WR-6 "save or close first" guard is gone.
+    /// The journal file is kept until its records have been replayed successfully
+    /// (WR-1): the Untitled path deletes it here after a full replay; the base-file
+    /// path deletes it in the open-worker success branch once the replay completes.
     fn start_recovery(&mut self, ctx: &egui::Context, session: RecoveredSession) {
         match session.base_path.clone() {
             Some(base) if base.is_file() => {
@@ -253,16 +404,21 @@ impl WhimApp {
                         ctx.request_repaint_after(NOTICE_TTL);
                     }
                 }
+                let idx = self.add_opening_tab(ctx, base);
+                if let Some(tab) = self.tabs.get(idx) {
+                    self.replay_tab = Some(tab.id);
+                }
                 self.pending_replay = Some(session);
-                self.request_open(ctx, base);
             }
             _ => {
-                // Untitled session, or the base file vanished: recover into Untitled.
+                // Untitled session, or the base file vanished: recover into a new
+                // Untitled tab alongside whatever is open.
                 let total = session.records.len();
-                self.new_empty_doc();
+                let idx = self.new_tab();
                 let applied = self
-                    .doc
-                    .as_mut()
+                    .tabs
+                    .get_mut(idx)
+                    .and_then(|t| t.doc.as_mut())
                     .map(|d| d.replay_journal(&session.records))
                     .unwrap_or(0);
                 if applied == total {
@@ -285,19 +441,19 @@ impl WhimApp {
         kind: CopyKind,
         cut_range: Option<std::ops::Range<u64>>,
     ) {
-        let Some(doc) = self.doc.as_mut() else {
-            return;
-        };
-        if doc.sel.is_empty() {
+        if !self.active_doc().is_some_and(|d| !d.sel.is_empty()) {
             return;
         }
+        self.copy_gen = self.copy_gen.wrapping_add(1);
+        let generation = self.copy_gen;
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
         let range = cut_range.clone().unwrap_or_else(|| doc.sel.range());
         let snap = doc.buffer.snapshot();
         let encoding = doc.encoding;
-        self.copy_gen = self.copy_gen.wrapping_add(1);
-        let generation = self.copy_gen;
         let ctx_c = ctx.clone();
-        self.active_cut_range = cut_range;
+        doc.active_cut_range = cut_range;
         doc.copy_job = Some(spawn_copy(
             generation,
             Box::new(snap),
@@ -309,7 +465,7 @@ impl WhimApp {
     }
 
     fn trigger_copy(&mut self, ctx: &egui::Context) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.active_doc() else {
             return;
         };
         if doc.sel.is_empty() || doc.frozen {
@@ -335,7 +491,7 @@ impl WhimApp {
     }
 
     fn trigger_cut(&mut self, ctx: &egui::Context) {
-        let Some(doc) = self.doc.as_ref() else {
+        let Some(doc) = self.active_doc() else {
             return;
         };
         if doc.mode != ViewMode::Text || doc.sel.is_empty() || doc.frozen {
@@ -357,7 +513,7 @@ impl WhimApp {
     }
 
     fn trigger_paste(&mut self, text: String) {
-        let Some(doc) = self.doc.as_mut() else {
+        let Some(doc) = self.active_doc_mut() else {
             return;
         };
         if doc.mode != ViewMode::Text || doc.frozen || text.is_empty() {
@@ -394,7 +550,7 @@ impl WhimApp {
                 TextEditIntent::Cut => self.trigger_cut(ctx),
                 TextEditIntent::Paste(s) => self.trigger_paste(s),
                 TextEditIntent::InsertText(s) => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let range = doc.sel.range();
                         let coalescable = range.is_empty() && s.chars().count() == 1;
                         let encoded = doc.encode_input(&s);
@@ -411,7 +567,7 @@ impl WhimApp {
                     }
                 }
                 TextEditIntent::ImeCommit(s) => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let range = doc.sel.range();
                         let encoded = doc.encode_input(&s);
                         if let Err(e) = doc.apply_edit(range, &encoded, EditOrigin::Text, false) {
@@ -425,7 +581,7 @@ impl WhimApp {
                     }
                 }
                 TextEditIntent::Enter => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let range = doc.sel.range();
                         let eol = doc.eol_bytes_for();
                         if let Err(e) = doc.apply_edit(range, &eol, EditOrigin::Text, false) {
@@ -439,7 +595,7 @@ impl WhimApp {
                     }
                 }
                 TextEditIntent::Tab => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let range = doc.sel.range();
                         if let Err(e) = doc.apply_edit(range, b"\t", EditOrigin::Text, false) {
                             doc.frozen = true;
@@ -452,7 +608,7 @@ impl WhimApp {
                     }
                 }
                 TextEditIntent::Backspace => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let range = if !doc.sel.is_empty() {
                             doc.sel.range()
                         } else if doc.sel.head > 0 {
@@ -473,7 +629,7 @@ impl WhimApp {
                     }
                 }
                 TextEditIntent::Delete => {
-                    if let Some(doc) = self.doc.as_mut() {
+                    if let Some(doc) = self.active_doc_mut() {
                         let len = doc.len();
                         let range = if !doc.sel.is_empty() {
                             doc.sel.range()
@@ -494,56 +650,265 @@ impl WhimApp {
     }
 
     fn drain_workers(&mut self, ctx: &egui::Context) {
-        // 1. Native File > Open dialog result.
+        // 1. Native File > Open dialog result: opens into a NEW tab (05-02).
         if let Some(rx) = &self.pending_dialog
             && let Ok(picked) = rx.try_recv()
         {
             self.pending_dialog = None;
             if let Some(path) = picked {
-                self.request_open(ctx, path);
+                self.add_opening_tab(ctx, path);
             }
         }
 
-        // 1b. Native File > Save As dialog result (D-06, SAVE-03).
+        // 1b. Native File > Save As dialog result (D-06, SAVE-03). A cancelled
+        // dialog also releases a close-prompt waiting on it (Untitled save-then-
+        // close), keeping the tab open.
         if let Some(rx) = &self.pending_save_dialog
             && let Ok(picked) = rx.try_recv()
         {
             self.pending_save_dialog = None;
-            if let Some(path) = picked {
-                self.begin_save_to(ctx, path);
+            match picked {
+                Some(path) => self.begin_save_to(ctx, path),
+                None => {
+                    if matches!(self.close_prompt, Some(ClosePrompt::SavingThenClose { .. })) {
+                        self.close_prompt = None;
+                    }
+                }
             }
         }
 
-        // 2. Open worker result.
-        if let Some(rx) = &self.pending_open
-            && let Ok((generation, _path, result)) = rx.try_recv()
+        // 1c. Close-confirmation dialog result (05-02, OPEN-01).
+        if let Some(ClosePrompt::Asking { tab, rx }) = &self.close_prompt
+            && let Ok(choice) = rx.try_recv()
         {
-            self.pending_open = None;
-            if generation == self.open_gen {
-                match result {
-                    Ok(opened) => {
-                        self.open_error = None;
-                        self.status.clear();
-                        let ctx_c = ctx.clone();
-                        let mut doc = Doc::new(
-                            opened,
-                            generation,
-                            Box::new(move || ctx_c.request_repaint()),
-                        );
-                        if doc.wrap_auto_disabled {
-                            self.status
-                                .show("Word wrap off for large files", Some(NOTICE_TTL));
-                            ctx.request_repaint_after(NOTICE_TTL);
+            let tab_id = *tab;
+            match choice {
+                CloseChoice::Cancel => self.close_prompt = None,
+                CloseChoice::DontSave => {
+                    self.close_prompt = None;
+                    if let Some(idx) = self.tab_index(tab_id) {
+                        self.close_tab(idx);
+                    }
+                }
+                CloseChoice::Save => {
+                    // Save first; the tab closes only when that save reaches a
+                    // terminal Saved outcome (SavingThenClose). The tab becomes
+                    // active so the save â€” and any Save As dialog â€” target it.
+                    if let Some(idx) = self.tab_index(tab_id) {
+                        self.activate(idx);
+                        let path = self.active_doc().and_then(|d| d.path.clone());
+                        match path {
+                            Some(p) => self.begin_save_to(ctx, p),
+                            // Untitled doc: Save As gates the close.
+                            None => self.trigger_save_as(ctx),
                         }
-                        // Crash recovery (D-11): replay journaled edits into the
-                        // freshly opened document when it matches the recovery base.
-                        // WR-1: the journal file is deleted only after every record
-                        // applied; a partial replay keeps it as a manual fallback;
-                        // a path mismatch re-surfaces the session in the banner.
-                        if let Some(session) = self.pending_replay.take() {
-                            if session.base_path.as_deref() == doc.path.as_deref() {
-                                let total = session.records.len();
-                                let n = doc.replay_journal(&session.records);
+                        self.close_prompt = Some(ClosePrompt::SavingThenClose { tab: tab_id });
+                    } else {
+                        self.close_prompt = None;
+                    }
+                }
+            }
+        }
+
+        // 2. Per-tab open worker results (05-02): every tab's open is drained.
+        for idx in 0..self.tabs.len() {
+            self.drain_tab_open(ctx, idx);
+        }
+
+        // 3-5. Background workers of ALL tabs (indexer, copy, save) are drained
+        // every frame (05-02); status messages follow the active tab, except
+        // terminal save failures, which surface as "{tab name}: {error}".
+        for idx in 0..self.tabs.len() {
+            let mut close_after = false;
+            let Some(tab_id) = self.tabs.get(idx).map(|t| t.id) else {
+                continue;
+            };
+            {
+                let Some(doc) = self.tabs.get_mut(idx).and_then(|t| t.doc.as_mut()) else {
+                    continue;
+                };
+                let is_active = idx == self.active;
+                let tab_name = doc.name.clone();
+
+                // 3. Background line indexer messages.
+                let mut msgs = Vec::new();
+                if let Some(job) = &doc.index_job {
+                    while let Ok(m) = job.rx.try_recv() {
+                        msgs.push(m);
+                    }
+                }
+                for m in msgs {
+                    if let Some(err) = doc.handle_index_msg(m) {
+                        doc.frozen = true;
+                        if is_active {
+                            self.status.show_error(err);
+                        }
+                    }
+                }
+
+                // 4. Copy worker messages.
+                let mut cmsgs = Vec::new();
+                if let Some(job) = &doc.copy_job {
+                    while let Ok(m) = job.rx.try_recv() {
+                        cmsgs.push(m);
+                    }
+                }
+                for m in cmsgs {
+                    if let CopyMsg::Progress { done, total, .. } = &m {
+                        doc.copying_label = Some(format!(
+                            "Copying {} of {}",
+                            copy_size_text(*done),
+                            copy_size_text(*total)
+                        ));
+                        continue;
+                    }
+                    if let Some(res) = doc.handle_copy_msg(m) {
+                        doc.copying_label = None;
+                        let cut_range = doc.active_cut_range.take();
+                        match res {
+                            Ok(text) => {
+                                ctx.copy_text(text);
+                                if let Some(r) = cut_range
+                                    && let Err(e) = doc.apply_edit(r, &[], EditOrigin::Text, false)
+                                {
+                                    doc.frozen = true;
+                                    if is_active {
+                                        self.status.show_error(e.to_string());
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                if is_active {
+                                    self.status.show_error(e);
+                                }
+                            }
+                        }
+                    } else {
+                        doc.copying_label = None;
+                        doc.active_cut_range = None;
+                    }
+                }
+
+                // 5. Save worker messages (D-04): throttled progress, then the
+                // terminal outcome (clean state + preserved undo on success).
+                let mut smsgs = Vec::new();
+                if let Some(job) = &doc.save_job {
+                    while let Ok(m) = job.rx.try_recv() {
+                        smsgs.push(m);
+                    }
+                }
+                for m in smsgs {
+                    if let SaveMsg::Progress { done, total, .. } = &m {
+                        doc.saving_label = Some(status::saving_pct_text(*done, *total));
+                        continue;
+                    }
+                    let ctx_save = ctx.clone();
+                    let notify: Box<dyn Fn() + Send> = Box::new(move || ctx_save.request_repaint());
+                    if let Some(outcome) = doc.handle_save_msg(m, notify) {
+                        doc.saving_label = None;
+                        // Close-with-prompt flow (05-02): the SavingThenClose tab
+                        // closes on a terminal Saved outcome and stays open on
+                        // Cancelled/Failed (the status already shows the outcome).
+                        if let Some(ClosePrompt::SavingThenClose { tab }) = self.close_prompt
+                            && tab == tab_id
+                        {
+                            match &outcome {
+                                SaveOutcome::Saved | SaveOutcome::SavedWithWarning(_) => {
+                                    self.close_prompt = None;
+                                    close_after = true;
+                                }
+                                SaveOutcome::Cancelled | SaveOutcome::Failed(_) => {
+                                    self.close_prompt = None;
+                                }
+                            }
+                        }
+                        match outcome {
+                            SaveOutcome::Saved => {
+                                if is_active {
+                                    self.status.show("Saved", Some(NOTICE_TTL));
+                                    ctx.request_repaint_after(NOTICE_TTL);
+                                }
+                            }
+                            SaveOutcome::SavedWithWarning(w) => {
+                                if is_active {
+                                    self.status.show_error(w);
+                                } else {
+                                    self.status.show_error(format!("{tab_name}: {w}"));
+                                }
+                            }
+                            SaveOutcome::Cancelled => {
+                                if is_active {
+                                    self.status.show("Save cancelled", Some(NOTICE_TTL));
+                                    ctx.request_repaint_after(NOTICE_TTL);
+                                }
+                            }
+                            SaveOutcome::Failed(e) => {
+                                if is_active {
+                                    self.status.show_error(e);
+                                } else {
+                                    self.status.show_error(format!("{tab_name}: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if close_after {
+                self.close_tab(idx);
+            }
+        }
+    }
+
+    /// Drains one tab's pending open worker (05-02). Stale generations are dropped;
+    /// a success installs the doc (replaying a recovery session when this tab owns
+    /// one, WR-1); a failure drops the tab and surfaces the error.
+    fn drain_tab_open(&mut self, ctx: &egui::Context, idx: usize) {
+        let Some(pending) = self.tabs.get_mut(idx).and_then(|t| t.pending_open.take()) else {
+            return;
+        };
+        let Ok((generation, _path, result)) = pending.rx.try_recv() else {
+            // Worker still running: keep the pending open for the next frame.
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.pending_open = Some(pending);
+            }
+            return;
+        };
+        let Some(tab_id) = self.tabs.get(idx).map(|t| t.id) else {
+            return;
+        };
+        if generation != pending.generation {
+            // Stale result for a superseded generation: drop it, tab untouched.
+            return;
+        }
+        match result {
+            Ok(opened) => {
+                self.open_error = None;
+                if idx == self.active {
+                    self.status.clear();
+                }
+                let ctx_c = ctx.clone();
+                let mut doc = Doc::new(
+                    opened,
+                    generation,
+                    Box::new(move || ctx_c.request_repaint()),
+                );
+                if doc.wrap_auto_disabled && idx == self.active {
+                    self.status
+                        .show("Word wrap off for large files", Some(NOTICE_TTL));
+                    ctx.request_repaint_after(NOTICE_TTL);
+                }
+                // Crash recovery (D-11, 05-02): replay journaled edits into the
+                // freshly opened document of the tab that owns the pending replay.
+                // WR-1: the journal file is deleted only after every record applied;
+                // a partial replay keeps it as a manual fallback; a path mismatch
+                // re-surfaces the session in the banner.
+                if self.replay_tab == Some(tab_id) {
+                    self.replay_tab = None;
+                    if let Some(session) = self.pending_replay.take() {
+                        if session.base_path.as_deref() == doc.path.as_deref() {
+                            let total = session.records.len();
+                            let n = doc.replay_journal(&session.records);
+                            if idx == self.active {
                                 self.status.show(
                                     format!(
                                         "Recovered {n} of {total} unsaved edit(s) \u{2014} review and save"
@@ -551,118 +916,35 @@ impl WhimApp {
                                     Some(NOTICE_TTL),
                                 );
                                 ctx.request_repaint_after(NOTICE_TTL);
-                                if n == total {
-                                    let _ = std::fs::remove_file(&session.journal_path);
-                                }
-                            } else {
-                                self.recovery_sessions.push(session);
                             }
-                        }
-                        // WR-5: assigning a new doc drops the old one's save job
-                        // without its Cancelled message ever being drained, so the
-                        // "Saving …" label must be cleared here.
-                        self.saving_label = None;
-                        self.convert_offer = None;
-                        self.convert_target = None;
-                        self.doc = Some(doc);
-                    }
-                    Err(e) => {
-                        // WR-1: an open failure must not strand a pending replay —
-                        // put the session back so the banner offers it again.
-                        if let Some(session) = self.pending_replay.take() {
+                            if n == total {
+                                let _ = std::fs::remove_file(&session.journal_path);
+                            }
+                        } else {
                             self.recovery_sessions.push(session);
                         }
-                        if self.doc.is_some() {
-                            self.status.show_error(e.short_message());
-                        } else {
-                            self.open_error = Some(e.message());
-                        }
                     }
                 }
-            }
-        }
-
-        // 3. Background line indexer messages.
-        if let Some(doc) = self.doc.as_mut() {
-            let mut msgs = Vec::new();
-            if let Some(job) = &doc.index_job {
-                while let Ok(m) = job.rx.try_recv() {
-                    msgs.push(m);
+                if let Some(tab) = self.tabs.get_mut(idx) {
+                    tab.doc = Some(doc);
                 }
             }
-            for m in msgs {
-                if let Some(err) = doc.handle_index_msg(m) {
-                    doc.frozen = true;
-                    self.status.show_error(err);
-                }
-            }
-
-            // 4. Copy worker messages.
-            let mut cmsgs = Vec::new();
-            if let Some(job) = &doc.copy_job {
-                while let Ok(m) = job.rx.try_recv() {
-                    cmsgs.push(m);
-                }
-            }
-            for m in cmsgs {
-                if let CopyMsg::Progress { done, total, .. } = &m {
-                    self.copying_label = Some(format!(
-                        "Copying {} of {}",
-                        copy_size_text(*done),
-                        copy_size_text(*total)
-                    ));
-                    continue;
-                }
-                if let Some(res) = doc.handle_copy_msg(m) {
-                    self.copying_label = None;
-                    let cut_range = self.active_cut_range.take();
-                    match res {
-                        Ok(text) => {
-                            ctx.copy_text(text);
-                            if let Some(r) = cut_range
-                                && let Err(e) = doc.apply_edit(r, &[], EditOrigin::Text, false)
-                            {
-                                doc.frozen = true;
-                                self.status.show_error(e.to_string());
-                            }
-                        }
-                        Err(e) => self.status.show_error(e),
+            Err(e) => {
+                // WR-1: an open failure must not strand a pending replay â€”
+                // put the session back so the banner offers it again.
+                if self.replay_tab == Some(tab_id) {
+                    self.replay_tab = None;
+                    if let Some(session) = self.pending_replay.take() {
+                        self.recovery_sessions.push(session);
                     }
+                }
+                // The tab never got a doc: drop it. With other tabs open the error
+                // is a status message; as the only tab it becomes the central error.
+                self.close_tab(idx);
+                if self.tabs.is_empty() {
+                    self.open_error = Some(e.message());
                 } else {
-                    self.copying_label = None;
-                    self.active_cut_range = None;
-                }
-            }
-
-            // 5. Save worker messages (D-04): throttled progress, then the terminal
-            // outcome (clean state + preserved undo on success).
-            let mut smsgs = Vec::new();
-            if let Some(job) = &doc.save_job {
-                while let Ok(m) = job.rx.try_recv() {
-                    smsgs.push(m);
-                }
-            }
-            for m in smsgs {
-                if let SaveMsg::Progress { done, total, .. } = &m {
-                    self.saving_label = Some(status::saving_pct_text(*done, *total));
-                    continue;
-                }
-                let ctx_save = ctx.clone();
-                let notify: Box<dyn Fn() + Send> = Box::new(move || ctx_save.request_repaint());
-                if let Some(outcome) = doc.handle_save_msg(m, notify) {
-                    self.saving_label = None;
-                    match outcome {
-                        SaveOutcome::Saved => {
-                            self.status.show("Saved", Some(NOTICE_TTL));
-                            ctx.request_repaint_after(NOTICE_TTL);
-                        }
-                        SaveOutcome::SavedWithWarning(w) => self.status.show_error(w),
-                        SaveOutcome::Cancelled => {
-                            self.status.show("Save cancelled", Some(NOTICE_TTL));
-                            ctx.request_repaint_after(NOTICE_TTL);
-                        }
-                        SaveOutcome::Failed(e) => self.status.show_error(e),
-                    }
+                    self.status.show_error(e.short_message());
                 }
             }
         }
@@ -728,7 +1010,8 @@ impl eframe::App for WhimApp {
         self.status.poll();
         self.drain_workers(&ctx);
 
-        // Drag & drop (OPEN-02, D-15): take path() only, never .bytes(); first file only.
+        // Drag & drop (OPEN-02, D-15, 05-02): take path() only, never .bytes();
+        // EVERY dropped file opens in its own new tab.
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -736,12 +1019,14 @@ impl eframe::App for WhimApp {
                 .map(|f| f.path().to_path_buf())
                 .collect()
         });
-        if let Some(first) = dropped.into_iter().next() {
-            self.request_open(&ctx, first);
+        for path in dropped {
+            self.add_opening_tab(&ctx, path);
         }
 
         // Global shortcuts.
         let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
+        let new_tab_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::T);
+        let close_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
         let quit_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
         let open_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
         let save_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -761,12 +1046,20 @@ impl eframe::App for WhimApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if ui.input_mut(|i| i.consume_shortcut(&new_sc)) {
-            self.new_empty_doc();
+            self.new_tab();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&new_tab_sc)) {
+            // Ctrl+T (05-02, OPEN-01): new Untitled tab after the active one.
+            self.add_tab();
+        }
+        if ui.input_mut(|i| i.consume_shortcut(&close_sc)) {
+            // Ctrl+W (05-02): close the active tab through the prompt flow.
+            self.request_close(&ctx, self.active);
         }
         if ui.input_mut(|i| i.consume_shortcut(&open_sc)) && self.pending_dialog.is_none() {
             self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
         }
-        if self.doc.is_some() {
+        if self.active_doc().is_some() {
             if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
                 self.trigger_save(&ctx);
             }
@@ -778,12 +1071,12 @@ impl eframe::App for WhimApp {
                 self.goto_just_opened = true;
             }
             if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
-                && let Some(doc) = self.doc.as_mut()
+                && let Some(doc) = self.active_doc_mut()
             {
                 doc.toggle_mode();
             }
             if ui.input_mut(|i| i.consume_shortcut(&wrap_sc))
-                && let Some(doc) = self.doc.as_mut()
+                && let Some(doc) = self.active_doc_mut()
             {
                 doc.text_view.wrap = !doc.text_view.wrap;
                 if doc.text_view.wrap && doc.len() > LARGE_WRAP_LIMIT {
@@ -795,7 +1088,7 @@ impl eframe::App for WhimApp {
             if !self.goto_visible && !self.copy_dialog.shown() && !self.show_about {
                 if ui.input_mut(|i| {
                     i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
-                }) && let Some(doc) = self.doc.as_mut()
+                }) && let Some(doc) = self.active_doc_mut()
                     && doc.redo()
                 {
                     let _ = doc
@@ -803,7 +1096,7 @@ impl eframe::App for WhimApp {
                         .ensure_caret_visible(&doc.buffer, doc.sel.head);
                 }
                 if ui.input_mut(|i| i.consume_shortcut(&undo_sc))
-                    && let Some(doc) = self.doc.as_mut()
+                    && let Some(doc) = self.active_doc_mut()
                     && doc.undo()
                 {
                     let _ = doc
@@ -826,12 +1119,12 @@ impl eframe::App for WhimApp {
                 self.goto_visible = false;
             } else if self.show_about {
                 self.show_about = false;
-            } else if let Some(doc) = self.doc.as_mut() {
+            } else if let Some(doc) = self.active_doc_mut() {
                 if doc.save_job.is_some() {
                     doc.cancel_save();
                 } else if doc.copy_job.is_some() {
                     doc.cancel_copy();
-                    self.copying_label = None;
+                    doc.copying_label = None;
                 } else if doc.index_job.is_some() {
                     doc.cancel_index();
                 }
@@ -868,7 +1161,7 @@ impl eframe::App for WhimApp {
                             .add(egui::Button::new("New").shortcut_text(new_text))
                             .clicked()
                         {
-                            self.new_empty_doc();
+                            self.new_tab();
                             ui.close();
                         }
                         if ui
@@ -882,8 +1175,7 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         let save_enabled = self
-                            .doc
-                            .as_ref()
+                            .active_doc()
                             .is_some_and(|d| d.is_dirty() && !d.save_in_progress());
                         if ui
                             .add_enabled(
@@ -895,7 +1187,7 @@ impl eframe::App for WhimApp {
                             self.trigger_save(&ctx);
                             ui.close();
                         }
-                        let save_as_enabled = self.doc.is_some();
+                        let save_as_enabled = self.active_doc().is_some();
                         if ui
                             .add_enabled(
                                 save_as_enabled,
@@ -916,8 +1208,7 @@ impl eframe::App for WhimApp {
                     });
                     ui.menu_button("Edit", |ui| {
                         let (can_undo, can_redo, can_copy, can_cut, can_select_all) = self
-                            .doc
-                            .as_ref()
+                            .active_doc()
                             .map(|d| {
                                 (
                                     d.undo.can_undo() && !d.frozen,
@@ -935,7 +1226,7 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut()
+                            if let Some(doc) = self.active_doc_mut()
                                 && doc.undo()
                             {
                                 let _ = doc
@@ -951,7 +1242,7 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut()
+                            if let Some(doc) = self.active_doc_mut()
                                 && doc.redo()
                             {
                                 let _ = doc
@@ -994,17 +1285,16 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut() {
+                            if let Some(doc) = self.active_doc_mut() {
                                 doc.sel = Selection::select_all(doc.len());
                             }
                             ui.close();
                         }
                     });
                     ui.menu_button("View", |ui| {
-                        let has_doc = self.doc.is_some();
+                        let has_doc = self.active_doc().is_some();
                         let (wrap_on, ln_on, hex_on) = self
-                            .doc
-                            .as_ref()
+                            .active_doc()
                             .map(|d| {
                                 (
                                     d.text_view.wrap,
@@ -1025,7 +1315,7 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut() {
+                            if let Some(doc) = self.active_doc_mut() {
                                 doc.text_view.wrap = !doc.text_view.wrap;
                             }
                             ui.close();
@@ -1039,7 +1329,7 @@ impl eframe::App for WhimApp {
                             .add_enabled(has_doc && !hex_on, egui::Button::new(ln_lbl))
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut() {
+                            if let Some(doc) = self.active_doc_mut() {
                                 doc.text_view.line_numbers = !doc.text_view.line_numbers;
                             }
                             ui.close();
@@ -1056,7 +1346,7 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.doc.as_mut() {
+                            if let Some(doc) = self.active_doc_mut() {
                                 doc.toggle_mode();
                             }
                             ui.close();
@@ -1083,19 +1373,15 @@ impl eframe::App for WhimApp {
                 });
             });
 
-        // Tab strip (24 pt, UI-SPEC D-08, D-11): visible only when a file is open; `•` when dirty.
-        if let Some(doc) = &self.doc {
-            let base_title = truncate_middle(&doc.name, 30);
-            let tab_title = if doc.is_dirty() {
-                format!("\u{2022} {base_title}")
-            } else {
-                base_title
-            };
-            let full_path = doc
-                .path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| doc.name.clone());
+        // Tab strip (24 pt, UI-SPEC D-08/D-11, 05-02 OPEN-01): visible when at
+        // least one tab is open; `â€¢` dirty prefix, `Ã—` close button on hover/active,
+        // accent underline on the active tab, horizontal scroll on overflow.
+        // Virtualization budget: one label-button + one close button per tab and no
+        // per-tab layout caches, so hundreds of tabs stay responsive; the labels are
+        // the only per-tab cost.
+        if !self.tabs.is_empty() {
+            let mut activate_idx = None;
+            let mut close_idx = None;
             egui::Panel::top("tabs")
                 .exact_size(theme::TAB_H)
                 .frame(
@@ -1104,25 +1390,98 @@ impl eframe::App for WhimApp {
                         .inner_margin(egui::Margin::symmetric(8, 0)),
                 )
                 .show(ui, |ui| {
-                    ui.horizontal_centered(|ui| {
-                        let resp = ui
-                            .add(
-                                egui::Label::new(
-                                    RichText::new(tab_title).size(12.0).color(theme::TEXT),
-                                )
-                                .sense(egui::Sense::hover()),
-                            )
-                            .on_hover_text(full_path);
-                        let r = resp.rect;
-                        ui.painter().line_segment(
-                            [
-                                egui::pos2(r.left(), r.bottom() + 2.0),
-                                egui::pos2(r.right(), r.bottom() + 2.0),
-                            ],
-                            Stroke::new(2.0, theme::ACCENT),
-                        );
-                    });
+                    egui::ScrollArea::horizontal()
+                        .id_salt("tab_strip")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for (i, tab) in self.tabs.iter().enumerate() {
+                                    let is_active = i == self.active;
+                                    let (title, color, full_path) = match &tab.doc {
+                                        Some(doc) => {
+                                            let base = truncate_middle(&doc.name, 30);
+                                            let title = if doc.is_dirty() {
+                                                format!("\u{2022} {base}")
+                                            } else {
+                                                base
+                                            };
+                                            let path = doc
+                                                .path
+                                                .as_ref()
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| doc.name.clone());
+                                            (
+                                                title,
+                                                if is_active { theme::TEXT } else { theme::MUTED },
+                                                path,
+                                            )
+                                        }
+                                        // Still opening: `nameâ€¦` in MUTED until the
+                                        // open worker lands.
+                                        None => {
+                                            let name = tab
+                                                .pending_open
+                                                .as_ref()
+                                                .map(|p| {
+                                                    truncate_middle(
+                                                        &open::display_name(&p.path),
+                                                        30,
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| "Untitled".to_owned());
+                                            (format!("{name}\u{2026}"), theme::MUTED, String::new())
+                                        }
+                                    };
+                                    let resp = ui.add(
+                                        egui::Button::new(
+                                            RichText::new(title).size(12.0).color(color),
+                                        )
+                                        .frame(false),
+                                    );
+                                    let resp = if full_path.is_empty() {
+                                        resp
+                                    } else {
+                                        resp.on_hover_text(full_path)
+                                    };
+                                    if is_active {
+                                        let r = resp.rect;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(r.left(), r.bottom() + 2.0),
+                                                egui::pos2(r.right(), r.bottom() + 2.0),
+                                            ],
+                                            Stroke::new(2.0, theme::ACCENT),
+                                        );
+                                    }
+                                    if resp.clicked() {
+                                        activate_idx = Some(i);
+                                    }
+                                    if resp.clicked_by(egui::PointerButton::Middle) {
+                                        close_idx = Some(i);
+                                    }
+                                    if resp.hovered() || is_active {
+                                        let x = ui.add(
+                                            egui::Button::new(
+                                                RichText::new("\u{d7}")
+                                                    .size(12.0)
+                                                    .color(theme::MUTED),
+                                            )
+                                            .frame(false),
+                                        );
+                                        if x.clicked() {
+                                            close_idx = Some(i);
+                                        }
+                                    }
+                                }
+                            });
+                        });
                 });
+            if let Some(i) = activate_idx {
+                self.activate(i);
+            }
+            if let Some(i) = close_idx {
+                self.request_close(&ctx, i);
+            }
         }
 
         // Recovery banner (D-11, SAVE-09): leftover journals from a crash offer
@@ -1177,26 +1536,18 @@ impl eframe::App for WhimApp {
                 let s = self.recovery_sessions.remove(0);
                 let _ = std::fs::remove_file(&s.journal_path);
             } else if recover {
-                // WR-6: recovering replaces the open doc; never discard a dirty
-                // document (its edits and its journal would vanish with no
-                // confirmation). Defer instead — the banner stays for retry.
-                if self.doc.as_ref().is_some_and(|d| d.is_dirty()) {
-                    self.status.show(
-                        "Save or close the current document before recovering",
-                        Some(NOTICE_TTL),
-                    );
-                    ctx.request_repaint_after(NOTICE_TTL);
-                } else {
-                    let s = self.recovery_sessions.remove(0);
-                    self.start_recovery(&ctx, s);
-                }
+                // 05-02: recovery opens into its OWN tab (the base file or a new
+                // Untitled); the current doc â€” even a dirty one â€” is never replaced,
+                // so the old WR-6 "save or close the current document first" guard
+                // is gone.
+                let s = self.recovery_sessions.remove(0);
+                self.start_recovery(&ctx, s);
             }
         }
 
         // Binary-file banner (24 pt, D-10, HEX-05): never auto-switches.
         let show_binary_banner = self
-            .doc
-            .as_ref()
+            .active_doc()
             .is_some_and(|d| d.binary && !d.binary_banner_dismissed && d.mode == ViewMode::Text);
         if show_binary_banner {
             let mut switch_hex = false;
@@ -1241,7 +1592,7 @@ impl eframe::App for WhimApp {
                         });
                     });
                 });
-            if let Some(doc) = self.doc.as_mut() {
+            if let Some(doc) = self.active_doc_mut() {
                 if switch_hex {
                     doc.toggle_mode();
                     doc.binary_banner_dismissed = true;
@@ -1251,9 +1602,9 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Status bar (24 pt, D-16).
+        // Status bar (24 pt, D-16): progress labels follow the active doc (05-02).
         let (has_doc, line1, line_exact, col1, offset, len, encoding, eol, indexing_pct) =
-            if let Some(doc) = &self.doc {
+            if let Some(doc) = self.active_doc() {
                 let off = doc.current_top();
                 let (ln0, ex) = doc
                     .index
@@ -1290,6 +1641,9 @@ impl eframe::App for WhimApp {
                 )
             };
 
+        let copying_text = self.active_doc().and_then(|d| d.copying_label.as_deref());
+        let saving_text = self.active_doc().and_then(|d| d.saving_label.as_deref());
+        let convert_offer = self.active_doc().and_then(|d| d.convert_offer.as_deref());
         let status_action = egui::Panel::bottom("status")
             .exact_size(24.0)
             .frame(
@@ -1308,24 +1662,24 @@ impl eframe::App for WhimApp {
                     encoding,
                     eol,
                     indexing_pct,
-                    copying_text: self.copying_label.as_deref(),
-                    saving_text: self.saving_label.as_deref(),
+                    copying_text,
+                    saving_text,
                     transient: self.status.transient.as_ref(),
                     bench: self.bench,
                     startup_ms: self.clock.startup_ms(),
-                    convert_offer: self.convert_offer.as_deref(),
+                    convert_offer,
                 };
                 status::render_status_bar(ui, &scx)
             })
             .inner;
 
-        if let Some(doc) = self.doc.as_mut() {
+        if let Some(doc) = self.active_doc_mut() {
             if status_action.cancel_indexing {
                 doc.cancel_index();
             }
             if status_action.cancel_copy {
                 doc.cancel_copy();
-                self.copying_label = None;
+                doc.copying_label = None;
             }
             if status_action.cancel_saving {
                 doc.cancel_save();
@@ -1342,24 +1696,26 @@ impl eframe::App for WhimApp {
             self.encoding_menu_open = false;
         }
         if status_action.convert_and_save
-            && let Some((to, eol)) = self.convert_target
+            && let Some((to, eol)) = self.active_doc().and_then(|d| d.convert_target)
         {
-            let result = self.doc.as_mut().map(|doc| {
+            let result = self.active_doc_mut().map(|doc| {
                 let ctx_c = ctx.clone();
                 doc.start_convert(to, eol, Box::new(move || ctx_c.request_repaint()))
             });
             match result {
                 Some(Ok(())) => {
-                    self.convert_offer = None;
-                    self.convert_target = None;
-                    self.saving_label = Some("Converting\u{2026}".to_owned());
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.convert_offer = None;
+                        doc.convert_target = None;
+                        doc.saving_label = Some("Converting\u{2026}".to_owned());
+                    }
                 }
                 Some(Err(e)) => self.status.show_error(e),
                 None => {}
             }
         }
 
-        let (cur_enc, cur_eol) = match &self.doc {
+        let (cur_enc, cur_eol) = match self.active_doc() {
             Some(d) => (d.encoding, d.eol),
             None => (Encoding::Utf8, EolKind::Unknown),
         };
@@ -1388,11 +1744,13 @@ impl eframe::App for WhimApp {
                 if enc != cur_enc {
                     // Selecting offers a streaming rewrite from the file's current
                     // encoding to `enc`; the view updates when the conversion lands.
-                    self.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
-                    self.convert_target = Some((enc, None));
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
+                        doc.convert_target = Some((enc, None));
+                    }
                     self.status.show(
                         format!(
-                            "Selected {} — click Convert & Save to rewrite.",
+                            "Selected {} â€” click Convert & Save to rewrite.",
                             enc.label()
                         ),
                         None,
@@ -1431,11 +1789,13 @@ impl eframe::App for WhimApp {
             if let Some(kind) = sel {
                 self.eol_menu_open = false;
                 if kind != cur_eol {
-                    self.convert_offer = Some(format!(
-                        "Convert & Save with {} line endings",
-                        status::eol_label(kind)
-                    ));
-                    self.convert_target = Some((cur_enc, Some(kind)));
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.convert_offer = Some(format!(
+                            "Convert & Save with {} line endings",
+                            status::eol_label(kind)
+                        ));
+                        doc.convert_target = Some((cur_enc, Some(kind)));
+                    }
                     self.status
                         .show("Click Convert & Save to rewrite line endings.", None);
                 }
@@ -1452,7 +1812,7 @@ impl eframe::App for WhimApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                if let Some(doc) = self.doc.as_mut() {
+                if let Some(doc) = self.active_doc_mut() {
                     match doc.mode {
                         ViewMode::Text => {
                             let cx = TextViewCtx {
@@ -1511,7 +1871,7 @@ impl eframe::App for WhimApp {
         // Edits collected while a save is in flight are dropped, not applied: the
         // save re-bases the buffer onto the saved file on success, so post-snapshot
         // edits could not survive it anyway (the save is cancellable via Esc).
-        if self.doc.as_ref().is_some_and(Doc::save_in_progress) {
+        if self.active_doc().is_some_and(Doc::save_in_progress) {
             text_edits.clear();
             hex_edits.clear();
         }
@@ -1520,7 +1880,7 @@ impl eframe::App for WhimApp {
             self.apply_text_intents(&ctx, text_edits);
         }
         if !hex_edits.is_empty()
-            && let Some(doc) = self.doc.as_mut()
+            && let Some(doc) = self.active_doc_mut()
         {
             for HexEditIntent::Overwrite { offset, byte } in hex_edits {
                 if let Err(e) = doc.overwrite_byte(offset, byte) {
@@ -1532,7 +1892,7 @@ impl eframe::App for WhimApp {
         }
 
         if let Some(err) = view_error {
-            if let Some(doc) = self.doc.as_mut() {
+            if let Some(doc) = self.active_doc_mut() {
                 doc.frozen = true;
             }
             self.status.show_error(err);
@@ -1543,7 +1903,7 @@ impl eframe::App for WhimApp {
         }
 
         // One-time notice when the recovery journal cap (D-12) stops appends.
-        if let Some(doc) = self.doc.as_mut()
+        if let Some(doc) = self.active_doc_mut()
             && doc.take_journal_capped_notice()
         {
             self.status.show(
@@ -1554,14 +1914,18 @@ impl eframe::App for WhimApp {
         }
 
         // Go-to box (Ctrl+G, D-11).
-        if self.goto_visible
-            && let Some(doc) = self.doc.as_mut()
-        {
-            let hex_mode = doc.mode == ViewMode::Hex;
-            let total_lines = doc.index.total_lines();
-            let doc_len = doc.len();
+        if self.goto_visible && self.active_doc().is_some() {
+            let (hex_mode, total_lines, doc_len) = self
+                .active_doc()
+                .map(|doc| {
+                    (
+                        doc.mode == ViewMode::Hex,
+                        doc.index.total_lines(),
+                        doc.len(),
+                    )
+                })
+                .unwrap();
             let mut commit_jump = false;
-            let mut close_goto = false;
 
             egui::Window::new("Go to")
                 .title_bar(false)
@@ -1604,7 +1968,9 @@ impl eframe::App for WhimApp {
                 });
 
             if commit_jump && let Ok(target) = goto::parse_goto(&self.goto_input, hex_mode) {
-                if let Ok(resolved) = goto::resolve(target, &doc.buffer, &doc.index) {
+                if let Some(doc) = self.active_doc_mut()
+                    && let Ok(resolved) = goto::resolve(target, &doc.buffer, &doc.index)
+                {
                     match doc.mode {
                         ViewMode::Text => {
                             let _ = doc.text_view.jump_to(&doc.buffer, resolved.offset);
@@ -1623,9 +1989,6 @@ impl eframe::App for WhimApp {
                         doc.pending_jump = None;
                     }
                 }
-                close_goto = true;
-            }
-            if close_goto {
                 self.goto_visible = false;
             }
         }
@@ -1642,7 +2005,7 @@ impl eframe::App for WhimApp {
                         self.start_copy(&ctx, CopyKind::Text, Some(range))
                     }
                     PendingClipboardOp::Paste(text) => {
-                        if let Some(doc) = self.doc.as_mut() {
+                        if let Some(doc) = self.active_doc_mut() {
                             let range = doc.sel.range();
                             if let Err(e) =
                                 doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false)
@@ -1678,3 +2041,4 @@ impl eframe::App for WhimApp {
         }
     }
 }
+

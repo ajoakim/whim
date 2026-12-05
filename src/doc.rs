@@ -104,6 +104,19 @@ pub struct Doc {
     /// Conversion applied when the in-flight save finishes (see [`Doc::start_convert`]).
     pending_convert: Option<PendingConvert>,
     save_gen: u64,
+    /// Status-bar progress label for this doc's save/conversion ("Saving …").
+    /// Per-tab since 05-02: every tab keeps its own progress state.
+    pub saving_label: Option<String>,
+    /// Status-bar progress label for this doc's copy worker ("Copying …").
+    pub copying_label: Option<String>,
+    /// Pending "Convert & Save as …" offer shown as a status-bar accent button
+    /// (ENC-02/03); per-doc so it follows the tab that raised it.
+    pub convert_offer: Option<String>,
+    /// The conversion the pending offer would run: `(target encoding, optional EOL)`.
+    pub convert_target: Option<(Encoding, Option<EolKind>)>,
+    /// Selection range of a pending cut, applied when the copy worker delivers
+    /// the cut text; per-doc so a background tab's cut lands on the right buffer.
+    pub active_cut_range: Option<Range<u64>>,
 }
 
 impl Doc {
@@ -141,6 +154,11 @@ impl Doc {
             journal_cap_latched: false,
             pending_convert: None,
             save_gen: 0,
+            saving_label: None,
+            copying_label: None,
+            convert_offer: None,
+            convert_target: None,
+            active_cut_range: None,
         }
     }
 
@@ -208,6 +226,11 @@ impl Doc {
             journal_cap_latched: false,
             pending_convert: None,
             save_gen: 0,
+            saving_label: None,
+            copying_label: None,
+            convert_offer: None,
+            convert_target: None,
+            active_cut_range: None,
         }
     }
 
