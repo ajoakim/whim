@@ -144,6 +144,9 @@ impl WhimApp {
         self.pending_open = None;
         self.open_error = None;
         self.status.clear();
+        // WR-5: replacing the doc drops any in-flight save job without its
+        // terminal message ever being drained; the "Saving …" label must not stick.
+        self.saving_label = None;
         self.open_gen = self.open_gen.wrapping_add(1);
         self.doc = Some(Doc::new_empty(self.open_gen));
     }
@@ -195,6 +198,8 @@ impl WhimApp {
             self.last_dir = Some(parent.to_path_buf());
         }
         let Some(doc) = self.doc.as_mut() else {
+            // WR-5: the doc vanished (replaced or closed) mid-save; no save UI may linger.
+            self.saving_label = None;
             return;
         };
         if doc.save_in_progress() {
@@ -1148,8 +1153,19 @@ impl eframe::App for WhimApp {
                 let s = self.recovery_sessions.remove(0);
                 let _ = std::fs::remove_file(&s.journal_path);
             } else if recover {
-                let s = self.recovery_sessions.remove(0);
-                self.start_recovery(&ctx, s);
+                // WR-6: recovering replaces the open doc; never discard a dirty
+                // document (its edits and its journal would vanish with no
+                // confirmation). Defer instead — the banner stays for retry.
+                if self.doc.as_ref().is_some_and(|d| d.is_dirty()) {
+                    self.status.show(
+                        "Save or close the current document before recovering",
+                        Some(NOTICE_TTL),
+                    );
+                    ctx.request_repaint_after(NOTICE_TTL);
+                } else {
+                    let s = self.recovery_sessions.remove(0);
+                    self.start_recovery(&ctx, s);
+                }
             }
         }
 
