@@ -14,6 +14,7 @@ pub mod filesource;
 pub mod fonts;
 pub mod goto;
 pub mod ime;
+pub mod journal;
 pub mod lineindex;
 pub mod open;
 pub mod piecetable;
