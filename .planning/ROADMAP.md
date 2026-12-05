@@ -141,12 +141,15 @@ Plans:
 ### Phase 7: Syntax Highlighting & Markdown
 **Goal**: User gets colored code and a safe rendered Markdown view without any cost on huge files
 **Depends on**: Phase 2
-**Requirements**: VIEW-01, VIEW-02, VIEW-03, VIEW-04
+**Requirements**: VIEW-01, VIEW-02, VIEW-03, VIEW-04, VIEW-05, VIEW-06, SRCH-06
 **Success Criteria** (what must be TRUE):
   1. User sees syntax highlighting for common languages, computed only for the visible area
   2. On very large files or very long lines, highlighting turns off automatically and the status bar says so
   3. User can toggle a `.md` tab between source and rendered Markdown
   4. A malicious Markdown file cannot execute raw HTML or load remote images by default, and only safe link schemes are clickable
+  5. Code blocks inside rendered Markdown are syntax-highlighted, and standalone code files are highlighted on open based on their extension
+  6. User can add custom syntax definitions (e.g. Sublime `.sublime-syntax` from a config directory) and apply them to a file
+  7. All occurrences of the current search query are highlighted in the editor (marking), driven by the Phase 6 search engine
 **Plans**: TBD
 **UI hint**: yes
 

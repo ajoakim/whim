@@ -70,6 +70,9 @@ Requirements for initial release. Each maps to roadmap phases.
 - [ ] **VIEW-02**: Rendered Markdown is safe for untrusted files: no raw HTML execution, remote images off by default, only safe link schemes
 - [ ] **VIEW-03**: Syntax highlighting for common languages, computed for the visible area only
 - [ ] **VIEW-04**: Highlighting is automatically disabled on very large files or very long lines, with a status-bar notice
+- [ ] **VIEW-05**: Syntax highlighting covers code blocks inside rendered Markdown, and code files are highlighted on open by file extension (both Markdown-embedded and standalone code)
+- [ ] **VIEW-06**: User can add custom syntax definitions (e.g. Sublime `.sublime-syntax` files from a config directory) and select them for a file
+- [ ] **SRCH-06**: All occurrences of the current search query are highlighted in the editor (marking), wired to the Phase 6 search engine
 
 ### Tabs, Session & Opening Files (OPEN)
 
@@ -197,6 +200,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | VIEW-02 | Phase 7 | Pending |
 | VIEW-03 | Phase 7 | Pending |
 | VIEW-04 | Phase 7 | Pending |
+| VIEW-05 | Phase 7 | Pending |
+| VIEW-06 | Phase 7 | Pending |
+| SRCH-06 | Phase 7 | Pending |
 | OPEN-03 | Phase 8 | Pending |
 | OPEN-04 | Phase 8 | Pending |
 | OPEN-05 | Phase 8 | Pending |
