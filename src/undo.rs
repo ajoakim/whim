@@ -134,13 +134,6 @@ impl UndoStack {
         self.evict_if_needed();
     }
 
-    /// Entries still applied, oldest first. Used to rebuild the recovery journal after
-    /// an undo: they are exactly the edits sitting on top of the clean baseline, in the
-    /// order they were applied.
-    pub fn entries(&self) -> std::collections::vec_deque::Iter<'_, UndoEntry> {
-        self.undo.iter()
-    }
-
     /// Pops the top undo entry and moves it to the redo stack, returning a clone to apply.
     pub fn pop_undo(&mut self) -> Option<UndoEntry> {
         let entry = self.undo.pop_back()?;

@@ -303,13 +303,17 @@ impl Doc {
         );
         self.index
             .apply_edit(entry.offset, new_len, new_nl, old_len, old_nl);
-        // Restore clean state if we undid back to clean_version; otherwise rebuild the
-        // journal so it never contains edits the user already undid (D-10).
+        // Restore clean state if we undid back to the clean baseline; otherwise record the
+        // inverse of the undone edit. The journal is strictly append-only and is never
+        // rebuilt from the (bounded, post-save-surviving) undo stack: a rebuild would
+        // resurrect edits already baked into a saved baseline (CR-1) and would drop edits
+        // evicted from the stack (WR-3). The inverse record neutralizes the undone edit on
+        // replay, so recovery reproduces the post-undo buffer exactly (D-10).
         if !self.undo.is_dirty(entry.version_before) {
             self.undo.mark_clean(self.buffer.version());
             self.journal = None;
         } else {
-            self.rebuild_journal();
+            self.journal_undo(&entry);
         }
         self.sel = entry.sel_before;
         self.sel.clamp(self.buffer.len());
@@ -334,6 +338,10 @@ impl Doc {
             .apply_edit(entry.offset, old_len, old_nl, new_len, new_nl);
         if !self.undo.is_dirty(entry.version_after) {
             self.undo.mark_clean(self.buffer.version());
+            // Back at the clean baseline the buffer matches the on-disk file
+            // again, so any journal (e.g. inverse records written while undoing
+            // past a save) must go — replaying it would corrupt recovery (CR-1).
+            self.journal = None;
         } else {
             // The re-applied edit is unsaved again: journal it (D-10).
             self.journal_edit(entry.offset, old_len, &entry.new_bytes);
@@ -490,27 +498,16 @@ impl Doc {
         std::mem::take(&mut self.journal_capped_pending)
     }
 
-    /// Rebuilds the journal from the undo stack after an undo: the remaining entries
-    /// are exactly the edits still applied over the clean baseline, in order, so the
-    /// rebuilt journal never resurrects edits the user undid. A clean doc gets no
-    /// journal at all (D-10).
-    fn rebuild_journal(&mut self) {
-        self.journal = None;
-        if !self.is_dirty() {
-            return;
-        }
-        self.ensure_journal();
-        if let Some(j) = self.journal.as_mut() {
-            for e in self.undo.entries() {
-                if matches!(
-                    j.record(e.offset, e.old_bytes.len() as u64, &e.new_bytes),
-                    Ok(false)
-                ) {
-                    self.note_journal_cap();
-                    break;
-                }
-            }
-        }
+    /// Appends the inverse of an undone edit to the journal: the edit's
+    /// `new_bytes` at its offset are replaced back with its `old_bytes`
+    /// (CR-1, WR-3, D-10). The journal is strictly append-only and is *never*
+    /// rebuilt from the undo stack: a rebuild would resurrect edits already
+    /// baked into a saved baseline (CR-1) and would drop edits evicted from
+    /// the bounded stack (WR-3). Appending the inverse keeps the invariant
+    /// that replaying the journal over the base file reproduces the buffer
+    /// exactly, whatever the undo stack still remembers.
+    fn journal_undo(&mut self, entry: &UndoEntry) {
+        self.journal_edit(entry.offset, entry.new_bytes.len() as u64, &entry.old_bytes);
     }
 
     /// Replays recorded journal edits into this doc in order (D-11 recovery), returning
@@ -955,7 +952,7 @@ mod tests {
     }
 
     #[test]
-    fn undo_rebuilds_journal_without_undone_edits() {
+    fn undo_appends_inverse_records_never_resurrecting_undone_edits() {
         let dir = TempDir::new();
         let jdir = TempDir::new();
         let path = dir.file("u.txt", b"base");
@@ -967,32 +964,152 @@ mod tests {
         doc.apply_edit(1..1, b"B", EditOrigin::Text, false).unwrap();
         assert_eq!(scan_journals(jdir.path())[0].records.len(), 2);
 
-        // Undo the second edit: the journal must be rebuilt with only the first.
+        // Undo the second edit: the journal stays append-only and gains the
+        // inverse record (replace the inserted byte with nothing); the undone
+        // edit is neutralized on replay, never resurrected.
         assert!(doc.undo());
         let sessions = scan_journals(jdir.path());
         assert_eq!(sessions.len(), 1);
         assert_eq!(
             sessions[0].records,
-            vec![JournalRecord {
-                offset: 0,
-                old_len: 0,
-                new_bytes: b"A".to_vec()
-            }],
-            "undone edits must not be resurrected by recovery"
+            vec![
+                JournalRecord {
+                    offset: 0,
+                    old_len: 0,
+                    new_bytes: b"A".to_vec()
+                },
+                JournalRecord {
+                    offset: 1,
+                    old_len: 0,
+                    new_bytes: b"B".to_vec()
+                },
+                JournalRecord {
+                    offset: 1,
+                    old_len: 1,
+                    new_bytes: Vec::new()
+                },
+            ],
+            "undo must append the inverse record, not rebuild the journal"
         );
 
-        // Redo re-journals the edit.
-        assert!(doc.redo());
-        assert_eq!(scan_journals(jdir.path())[0].records.len(), 2);
+        // Replay over the base file reproduces the post-undo buffer exactly.
+        let jdir2 = TempDir::new();
+        let opened2 = open_blocking(&path).unwrap();
+        let mut doc2 = Doc::new(opened2, 2, Box::new(|| {}));
+        attach_test_journal(&mut doc2, jdir2.path());
+        assert_eq!(doc2.replay_journal(&sessions[0].records), 3);
+        assert_eq!(
+            read_clamped(&doc2.buffer, 0, doc2.len() as usize).unwrap(),
+            b"Abase"
+        );
 
-        // Undo both edits: the first keeps a one-record journal, the second reaches
-        // clean and removes the journal entirely.
+        // Redo re-journals the edit (append-only keeps growing).
+        assert!(doc.redo());
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 4);
+
+        // Undo both edits: the first keeps a journal with the inverse records,
+        // the second reaches clean and removes the journal entirely.
         assert!(doc.undo());
-        assert_eq!(scan_journals(jdir.path())[0].records.len(), 1);
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 5);
         assert!(doc.undo());
         assert!(!doc.is_dirty());
         assert!(doc.journal.is_none());
         assert!(scan_journals(jdir.path()).is_empty());
+    }
+
+    #[test]
+    fn undo_after_save_crash_recovers_post_undo_content() {
+        // CR-1 regression: edit -> save -> undo -> crash -> replay. The saved
+        // edit is baked into the on-disk baseline; the undo writes an inverse
+        // record over that baseline, so recovery must reproduce the post-undo
+        // buffer and never re-apply (double-record) the saved edit.
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("cr.txt", b"hello world");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        doc.apply_edit(5..5, b" big", EditOrigin::Text, false)
+            .unwrap();
+        doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+        assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+        assert!(doc.journal.is_none(), "clean save deletes the journal");
+
+        // "I just saved, oh wait": undo the edit that is now on disk.
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"hello world"
+        );
+
+        // Crash: the fresh journal (inverse record over the saved baseline)
+        // survives; recovery replays it into a freshly opened doc.
+        let sessions = scan_journals(jdir.path());
+        assert_eq!(sessions.len(), 1);
+        let s = sessions.into_iter().next().unwrap();
+        assert_eq!(
+            s.records,
+            vec![JournalRecord {
+                offset: 5,
+                old_len: 4,
+                new_bytes: Vec::new()
+            }],
+            "the undo journals exactly the inverse of the saved edit"
+        );
+
+        let jdir2 = TempDir::new();
+        let opened2 = open_blocking(&path).unwrap();
+        let mut doc2 = Doc::new(opened2, 2, Box::new(|| {}));
+        attach_test_journal(&mut doc2, jdir2.path());
+        assert_eq!(doc2.replay_journal(&s.records), 1);
+        assert_eq!(
+            read_clamped(&doc2.buffer, 0, doc2.len() as usize).unwrap(),
+            b"hello world",
+            "recovered content must equal the post-undo buffer, not double-apply the saved edit"
+        );
+    }
+
+    #[test]
+    fn journal_survives_undo_stack_eviction() {
+        // WR-3 regression: the undo stack is bounded, the journal is not. Edits
+        // evicted from the stack must still appear in the journal, and an undo
+        // after eviction must not drop them (no rebuild from the stack).
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("ev.txt", b"0123456789");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+        // Bound the undo stack so the oldest edits get evicted.
+        doc.undo = UndoStack::with_limits(doc.buffer.version(), 2, usize::MAX);
+
+        for b in [b"0", b"1", b"2", b"3"] {
+            doc.apply_edit(0..0, b, EditOrigin::Text, false).unwrap();
+        }
+        assert_eq!(doc.undo.undo_len(), 2, "precondition: two entries evicted");
+        // All four edits are journaled even though the stack kept only two.
+        assert_eq!(scan_journals(jdir.path())[0].records.len(), 4);
+
+        // Undo appends the inverse; the evicted records must survive.
+        assert!(doc.undo());
+        let recs = scan_journals(jdir.path()).remove(0).records;
+        assert_eq!(recs.len(), 5);
+        assert_eq!(
+            recs[0].new_bytes, b"0",
+            "evicted oldest edit still journaled"
+        );
+
+        // Replay reproduces the post-undo buffer exactly.
+        let jdir2 = TempDir::new();
+        let opened2 = open_blocking(&path).unwrap();
+        let mut doc2 = Doc::new(opened2, 2, Box::new(|| {}));
+        attach_test_journal(&mut doc2, jdir2.path());
+        assert_eq!(doc2.replay_journal(&recs), 5);
+        assert_eq!(
+            read_clamped(&doc2.buffer, 0, doc2.len() as usize).unwrap(),
+            b"2100123456789"
+        );
     }
 
     #[test]
