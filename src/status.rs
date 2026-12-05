@@ -84,6 +84,15 @@ pub fn indexing_text(pct: u8) -> String {
     format!("Indexing {pct}%")
 }
 
+/// Status-bar label for a running save (D-04): "Saving N%".
+pub fn saving_pct_text(done: u64, total: u64) -> String {
+    let pct = done
+        .saturating_mul(100)
+        .checked_div(total)
+        .map_or(100, |p| p.min(100));
+    format!("Saving {pct}%")
+}
+
 pub fn notice_text(notice: Option<&'static str>) -> Option<String> {
     notice.map(str::to_owned)
 }
@@ -137,6 +146,7 @@ pub struct StatusCtx<'a> {
     pub eol: EolKind,
     pub indexing_pct: Option<u8>,
     pub copying_text: Option<&'a str>,
+    pub saving_text: Option<&'a str>,
     pub transient: Option<&'a TransientMsg>,
     pub bench: bool,
     pub startup_ms: Option<u64>,
@@ -145,6 +155,7 @@ pub struct StatusCtx<'a> {
 pub struct StatusAction {
     pub cancel_indexing: bool,
     pub cancel_copy: bool,
+    pub cancel_saving: bool,
 }
 
 fn small(text: impl Into<String>, color: egui::Color32) -> RichText {
@@ -160,6 +171,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
     let mut action = StatusAction {
         cancel_indexing: false,
         cancel_copy: false,
+        cancel_saving: false,
     };
 
     ui.horizontal_centered(|ui| {
@@ -207,7 +219,10 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     est_width: 42,
                 },
             ];
-            let right_reserve = if cx.indexing_pct.is_some() || cx.copying_text.is_some() {
+            let right_reserve = if cx.indexing_pct.is_some()
+                || cx.copying_text.is_some()
+                || cx.saving_text.is_some()
+            {
                 180.0
             } else if cx.bench {
                 160.0
@@ -233,7 +248,16 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 };
                 ui.label(small(s, theme::MUTED));
             }
-            if let Some(pct) = cx.indexing_pct {
+            if let Some(saving_lbl) = cx.saving_text {
+                if ui
+                    .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                    .on_hover_text("Cancel save (Esc)")
+                    .clicked()
+                {
+                    action.cancel_saving = true;
+                }
+                ui.label(small(saving_lbl, theme::MUTED));
+            } else if let Some(pct) = cx.indexing_pct {
                 if ui
                     .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
                     .on_hover_text("Cancel indexing (Esc)")
@@ -348,5 +372,13 @@ mod tests {
     #[test]
     fn indexing_label() {
         assert_eq!(indexing_text(42), "Indexing 42%");
+    }
+
+    #[test]
+    fn saving_label() {
+        assert_eq!(saving_pct_text(50, 200), "Saving 25%");
+        assert_eq!(saving_pct_text(0, 0), "Saving 100%");
+        assert_eq!(saving_pct_text(3, 3), "Saving 100%");
+        assert_eq!(saving_pct_text(1, 3), "Saving 33%");
     }
 }

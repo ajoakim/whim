@@ -84,6 +84,30 @@ pub fn open_dialog_worker(
     rx
 }
 
+/// Spawns `rfd::FileDialog::save_file()` on a background thread so the UI keeps
+/// repainting (D-06, SAVE-03; mirrors [`open_dialog_worker`]). `default_name`
+/// pre-fills the file-name box (e.g. the current doc's file name).
+pub fn save_dialog_worker(
+    ctx: egui::Context,
+    last_dir: Option<PathBuf>,
+    default_name: String,
+) -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(dir) = last_dir
+            && dir.is_dir()
+        {
+            dlg = dlg.set_directory(dir);
+        }
+        let picked = dlg.set_file_name(default_name).save_file();
+        if tx.send(picked).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
 /// Renders the modal copy-size confirmation / over-cap dialog. Returns `Some(CopyResult)`
 /// when the user makes a choice or presses Esc.
 pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<CopyResult> {

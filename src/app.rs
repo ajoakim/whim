@@ -3,11 +3,15 @@
 use crate::backend::BACKEND;
 use crate::bench::StartupClock;
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
-use crate::dialogs::{CopyDialog, CopyResult, confirm_copy_ui, open_dialog_worker};
-use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, ViewMode};
+use crate::dialogs::{
+    CopyDialog, CopyResult, confirm_copy_ui, open_dialog_worker, save_dialog_worker,
+};
+use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
 use crate::goto;
+use crate::journal::{JournalRecord, RecoveredSession, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
 use crate::open::{self, OpenResult};
+use crate::save::SaveMsg;
 use crate::selection::Selection;
 use crate::source::{EolKind, TextSource, read_clamped};
 use crate::status::{self, Status, StatusCtx, copy_size_text};
@@ -31,18 +35,32 @@ enum PendingClipboardOp {
     Paste(String),
 }
 
+/// Journaled edits waiting to be replayed into the document opened for a crash
+/// recovery (D-11). `base` is the file the records apply to; the replay fires when
+/// the open worker delivers a doc for that exact path.
+struct ReplayState {
+    records: Vec<JournalRecord>,
+    base: Option<PathBuf>,
+}
+
 pub struct WhimApp {
     doc: Option<Doc>,
     open_error: Option<String>,
     last_dir: Option<PathBuf>,
     pending_open: Option<Receiver<OpenResult>>,
     pending_dialog: Option<Receiver<Option<PathBuf>>>,
+    pending_save_dialog: Option<Receiver<Option<PathBuf>>>,
     open_gen: u64,
     copy_gen: u64,
     copying_label: Option<String>,
+    saving_label: Option<String>,
     copy_dialog: CopyDialog,
     pending_clip_op: Option<PendingClipboardOp>,
     active_cut_range: Option<std::ops::Range<u64>>,
+    /// Leftover recovery journals found at startup (D-11); the first one drives the
+    /// recovery banner.
+    recovery_sessions: Vec<RecoveredSession>,
+    pending_replay: Option<ReplayState>,
     status: Status,
     goto_visible: bool,
     goto_input: String,
@@ -70,12 +88,16 @@ impl WhimApp {
             last_dir: None,
             pending_open: None,
             pending_dialog: None,
+            pending_save_dialog: None,
             open_gen: 0,
             copy_gen: 0,
             copying_label: None,
+            saving_label: None,
             copy_dialog: CopyDialog::default(),
             pending_clip_op: None,
             active_cut_range: None,
+            recovery_sessions: Vec::new(),
+            pending_replay: None,
             status: Status::new(),
             goto_visible: false,
             goto_input: String::new(),
@@ -84,6 +106,15 @@ impl WhimApp {
             bench,
             show_about: false,
         };
+        // Crash recovery (D-11): leftover journals from a previous crash drive the
+        // startup recovery banner. Journals are removed on clean exit, so an empty
+        // list is the normal case.
+        if let Some(dir) = recovery_dir() {
+            app.recovery_sessions = scan_journals(&dir)
+                .into_iter()
+                .filter(|s| s.has_edits())
+                .collect();
+        }
         if let Some(path) = initial_path {
             app.request_open(&cc.egui_ctx, path);
         }
@@ -114,6 +145,113 @@ impl WhimApp {
         self.status.clear();
         self.open_gen = self.open_gen.wrapping_add(1);
         self.doc = Some(Doc::new_empty(self.open_gen));
+    }
+
+    /// File > Save / Ctrl+S (D-06): saves a backed dirty doc in place, or opens the
+    /// Save As dialog for "Untitled". No-ops for clean docs or during a save.
+    fn trigger_save(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if doc.save_in_progress() || !doc.is_dirty() {
+            return;
+        }
+        match doc.path.clone() {
+            Some(p) => self.begin_save_to(ctx, p),
+            None => self.trigger_save_as(ctx),
+        }
+    }
+
+    /// File > Save As... / Ctrl+Shift+S (D-06, SAVE-03): non-blocking native save
+    /// dialog on a background worker.
+    fn trigger_save_as(&mut self, ctx: &egui::Context) {
+        if self.pending_save_dialog.is_some() {
+            return;
+        }
+        let default_name = self
+            .doc
+            .as_ref()
+            .and_then(|d| {
+                d.path
+                    .as_ref()
+                    .map(|p| open::display_name(p))
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or_else(|| "untitled.txt".to_owned());
+        self.pending_save_dialog = Some(save_dialog_worker(
+            ctx.clone(),
+            self.last_dir.clone(),
+            default_name,
+        ));
+    }
+
+    /// Starts the cancellable background save of the current doc to `dest` (D-01,
+    /// D-04). Progress and cancellation surface in the status bar.
+    fn begin_save_to(&mut self, ctx: &egui::Context, dest: PathBuf) {
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.last_dir = Some(parent.to_path_buf());
+        }
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        if doc.save_in_progress() {
+            return;
+        }
+        let ctx_c = ctx.clone();
+        match doc.start_save(dest, Box::new(move || ctx_c.request_repaint())) {
+            Ok(()) => {
+                self.saving_label = Some("Saving\u{2026}".to_owned());
+            }
+            Err(e) => self.status.show_error(e),
+        }
+    }
+
+    /// Starts recovering one journal session (D-11): deletes the journal (it is being
+    /// consumed now), then either opens the base file and queues the edit replay, or
+    /// replays straight into a fresh "Untitled" doc.
+    fn start_recovery(&mut self, ctx: &egui::Context, session: RecoveredSession) {
+        let _ = std::fs::remove_file(&session.journal_path);
+        match session.base_path.clone() {
+            Some(base) if base.is_file() => {
+                // Identity note: warn (but still recover) when the base file changed
+                // since the edits were recorded.
+                if let Ok(meta) = std::fs::metadata(&base) {
+                    let unchanged = meta.len() == session.file_len
+                        && session
+                            .mtime
+                            .is_none_or(|m| meta.modified().is_ok_and(|t| t == m));
+                    if !unchanged {
+                        self.status.show(
+                            "Note: file changed since these edits were recorded",
+                            Some(NOTICE_TTL),
+                        );
+                        ctx.request_repaint_after(NOTICE_TTL);
+                    }
+                }
+                self.pending_replay = Some(ReplayState {
+                    records: session.records,
+                    base: Some(base.clone()),
+                });
+                self.request_open(ctx, base);
+            }
+            _ => {
+                // Untitled session, or the base file vanished: recover into Untitled.
+                let total = session.records.len();
+                self.new_empty_doc();
+                let applied = self
+                    .doc
+                    .as_mut()
+                    .map(|d| d.replay_journal(&session.records))
+                    .unwrap_or(0);
+                self.status.show(
+                    format!("Recovered {applied} of {total} unsaved edit(s) into Untitled"),
+                    Some(NOTICE_TTL),
+                );
+                ctx.request_repaint_after(NOTICE_TTL);
+            }
+        }
     }
 
     fn start_copy(
@@ -337,6 +475,16 @@ impl WhimApp {
             }
         }
 
+        // 1b. Native File > Save As dialog result (D-06, SAVE-03).
+        if let Some(rx) = &self.pending_save_dialog
+            && let Ok(picked) = rx.try_recv()
+        {
+            self.pending_save_dialog = None;
+            if let Some(path) = picked {
+                self.begin_save_to(ctx, path);
+            }
+        }
+
         // 2. Open worker result.
         if let Some(rx) = &self.pending_open
             && let Ok((generation, _path, result)) = rx.try_recv()
@@ -348,7 +496,7 @@ impl WhimApp {
                         self.open_error = None;
                         self.status.clear();
                         let ctx_c = ctx.clone();
-                        let doc = Doc::new(
+                        let mut doc = Doc::new(
                             opened,
                             generation,
                             Box::new(move || ctx_c.request_repaint()),
@@ -356,6 +504,18 @@ impl WhimApp {
                         if doc.wrap_auto_disabled {
                             self.status
                                 .show("Word wrap off for large files", Some(NOTICE_TTL));
+                            ctx.request_repaint_after(NOTICE_TTL);
+                        }
+                        // Crash recovery (D-11): replay journaled edits into the
+                        // freshly opened document when it matches the recovery base.
+                        if let Some(replay) = self.pending_replay.take()
+                            && replay.base.as_deref() == doc.path.as_deref()
+                        {
+                            let n = doc.replay_journal(&replay.records);
+                            self.status.show(
+                                format!("Recovered {n} unsaved edit(s) \u{2014} review and save"),
+                                Some(NOTICE_TTL),
+                            );
                             ctx.request_repaint_after(NOTICE_TTL);
                         }
                         self.doc = Some(doc);
@@ -420,6 +580,36 @@ impl WhimApp {
                 } else {
                     self.copying_label = None;
                     self.active_cut_range = None;
+                }
+            }
+
+            // 5. Save worker messages (D-04): throttled progress, then the terminal
+            // outcome (clean state + preserved undo on success).
+            let mut smsgs = Vec::new();
+            if let Some(job) = &doc.save_job {
+                while let Ok(m) = job.rx.try_recv() {
+                    smsgs.push(m);
+                }
+            }
+            for m in smsgs {
+                if let SaveMsg::Progress { done, total, .. } = &m {
+                    self.saving_label = Some(status::saving_pct_text(*done, *total));
+                    continue;
+                }
+                if let Some(outcome) = doc.handle_save_msg(m) {
+                    self.saving_label = None;
+                    match outcome {
+                        SaveOutcome::Saved => {
+                            self.status.show("Saved", Some(NOTICE_TTL));
+                            ctx.request_repaint_after(NOTICE_TTL);
+                        }
+                        SaveOutcome::SavedWithWarning(w) => self.status.show_error(w),
+                        SaveOutcome::Cancelled => {
+                            self.status.show("Save cancelled", Some(NOTICE_TTL));
+                            ctx.request_repaint_after(NOTICE_TTL);
+                        }
+                        SaveOutcome::Failed(e) => self.status.show_error(e),
+                    }
                 }
             }
         }
@@ -502,6 +692,7 @@ impl eframe::App for WhimApp {
         let quit_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
         let open_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
         let save_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
+        let save_as_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
         let undo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
         let redo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
         let redo_shift_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
@@ -523,6 +714,12 @@ impl eframe::App for WhimApp {
             self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
         }
         if self.doc.is_some() {
+            if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
+                self.trigger_save(&ctx);
+            }
+            if ui.input_mut(|i| i.consume_shortcut(&save_as_sc)) {
+                self.trigger_save_as(&ctx);
+            }
             if ui.input_mut(|i| i.consume_shortcut(&goto_sc)) {
                 self.goto_visible = true;
                 self.goto_just_opened = true;
@@ -569,14 +766,17 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Esc priority (D-12): Go-to box > copy dialog > About > cancel copy > cancel indexing.
+        // Esc priority (D-12): Go-to box > copy dialog > About > cancel save > cancel
+        // copy > cancel indexing.
         if !self.copy_dialog.shown() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.goto_visible {
                 self.goto_visible = false;
             } else if self.show_about {
                 self.show_about = false;
             } else if let Some(doc) = self.doc.as_mut() {
-                if doc.copy_job.is_some() {
+                if doc.save_job.is_some() {
+                    doc.cancel_save();
+                } else if doc.copy_job.is_some() {
                     doc.cancel_copy();
                     self.copying_label = None;
                 } else if doc.index_job.is_some() {
@@ -588,6 +788,7 @@ impl eframe::App for WhimApp {
         let new_text = ctx.format_shortcut(&new_sc);
         let open_text = ctx.format_shortcut(&open_sc);
         let save_text = ctx.format_shortcut(&save_sc);
+        let save_as_text = ctx.format_shortcut(&save_as_sc);
         let quit_text = ctx.format_shortcut(&quit_sc);
         let undo_text = ctx.format_shortcut(&undo_sc);
         let redo_text = ctx.format_shortcut(&redo_sc);
@@ -627,8 +828,31 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
-                        ui.add_enabled(false, egui::Button::new("Save").shortcut_text(save_text))
-                            .on_disabled_hover_text("Coming in Phase 4");
+                        let save_enabled = self
+                            .doc
+                            .as_ref()
+                            .is_some_and(|d| d.is_dirty() && !d.save_in_progress());
+                        if ui
+                            .add_enabled(
+                                save_enabled,
+                                egui::Button::new("Save").shortcut_text(save_text),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_save(&ctx);
+                            ui.close();
+                        }
+                        let save_as_enabled = self.doc.is_some();
+                        if ui
+                            .add_enabled(
+                                save_as_enabled,
+                                egui::Button::new("Save As...").shortcut_text(save_as_text),
+                            )
+                            .clicked()
+                        {
+                            self.trigger_save_as(&ctx);
+                            ui.close();
+                        }
                         ui.separator();
                         if ui
                             .add(egui::Button::new("Quit").shortcut_text(quit_text))
@@ -848,6 +1072,63 @@ impl eframe::App for WhimApp {
                 });
         }
 
+        // Recovery banner (D-11, SAVE-09): leftover journals from a crash offer
+        // Recover (replay edits, doc stays dirty) or Discard (delete the journal).
+        if let Some(session) = self.recovery_sessions.first() {
+            let banner_name = session
+                .base_path
+                .as_ref()
+                .map(|p| open::display_name(p))
+                .unwrap_or_else(|| "Untitled".to_owned());
+            let mut recover = false;
+            let mut discard = false;
+            egui::Panel::top("recovery_banner")
+                .exact_size(theme::BANNER_H)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::SECONDARY)
+                        .inner_margin(egui::Margin::symmetric(12, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.label(
+                            RichText::new(format!("Unsaved edits found for {banner_name}."))
+                                .size(12.0)
+                                .color(theme::TEXT),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Recover").size(12.0).color(theme::ACCENT),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            recover = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Discard").size(12.0).color(theme::MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            discard = true;
+                        }
+                    });
+                });
+            if discard {
+                let s = self.recovery_sessions.remove(0);
+                let _ = std::fs::remove_file(&s.journal_path);
+            } else if recover {
+                let s = self.recovery_sessions.remove(0);
+                self.start_recovery(&ctx, s);
+            }
+        }
+
         // Binary-file banner (24 pt, D-10, HEX-05): never auto-switches.
         let show_binary_banner = self
             .doc
@@ -964,6 +1245,7 @@ impl eframe::App for WhimApp {
                     eol,
                     indexing_pct,
                     copying_text: self.copying_label.as_deref(),
+                    saving_text: self.saving_label.as_deref(),
                     transient: self.status.transient.as_ref(),
                     bench: self.bench,
                     startup_ms: self.clock.startup_ms(),
@@ -979,6 +1261,9 @@ impl eframe::App for WhimApp {
             if status_action.cancel_copy {
                 doc.cancel_copy();
                 self.copying_label = None;
+            }
+            if status_action.cancel_saving {
+                doc.cancel_save();
             }
         }
 
@@ -1047,6 +1332,14 @@ impl eframe::App for WhimApp {
                 }
             });
 
+        // Edits collected while a save is in flight are dropped, not applied: the
+        // save re-bases the buffer onto the saved file on success, so post-snapshot
+        // edits could not survive it anyway (the save is cancellable via Esc).
+        if self.doc.as_ref().is_some_and(Doc::save_in_progress) {
+            text_edits.clear();
+            hex_edits.clear();
+        }
+
         if !text_edits.is_empty() {
             self.apply_text_intents(&ctx, text_edits);
         }
@@ -1070,6 +1363,17 @@ impl eframe::App for WhimApp {
         }
         if let Some(n) = font_notice {
             self.status.show(n, Some(NOTICE_TTL));
+            ctx.request_repaint_after(NOTICE_TTL);
+        }
+
+        // One-time notice when the recovery journal cap (D-12) stops appends.
+        if let Some(doc) = self.doc.as_mut()
+            && doc.take_journal_capped_notice()
+        {
+            self.status.show(
+                "Recovery journal is full; further edits won't be saved for recovery",
+                Some(NOTICE_TTL),
+            );
             ctx.request_repaint_after(NOTICE_TTL);
         }
 
