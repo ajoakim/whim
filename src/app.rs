@@ -8,7 +8,7 @@ use crate::dialogs::{
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, SaveOutcome, ViewMode};
 use crate::goto;
-use crate::journal::{JournalRecord, RecoveredSession, recovery_dir, scan_journals};
+use crate::journal::{RecoveredSession, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
 use crate::open::{self, OpenResult};
 use crate::save::SaveMsg;
@@ -35,14 +35,6 @@ enum PendingClipboardOp {
     Paste(String),
 }
 
-/// Journaled edits waiting to be replayed into the document opened for a crash
-/// recovery (D-11). `base` is the file the records apply to; the replay fires when
-/// the open worker delivers a doc for that exact path.
-struct ReplayState {
-    records: Vec<JournalRecord>,
-    base: Option<PathBuf>,
-}
-
 pub struct WhimApp {
     doc: Option<Doc>,
     open_error: Option<String>,
@@ -60,7 +52,11 @@ pub struct WhimApp {
     /// Leftover recovery journals found at startup (D-11); the first one drives the
     /// recovery banner.
     recovery_sessions: Vec<RecoveredSession>,
-    pending_replay: Option<ReplayState>,
+    /// A crash-recovery session (D-11) whose base file is being opened for replay:
+    /// the records replay into the opened doc, and the journal *file* is deleted
+    /// only after a full replay succeeds (WR-1). A mismatched or failed open
+    /// re-surfaces the session in the recovery banner instead of losing it.
+    pending_replay: Option<RecoveredSession>,
     status: Status,
     goto_visible: bool,
     goto_input: String,
@@ -208,11 +204,12 @@ impl WhimApp {
         }
     }
 
-    /// Starts recovering one journal session (D-11): deletes the journal (it is being
-    /// consumed now), then either opens the base file and queues the edit replay, or
-    /// replays straight into a fresh "Untitled" doc.
+    /// Starts recovering one journal session (D-11): opens the base file and queues
+    /// the edit replay, or replays straight into a fresh "Untitled" doc. The journal
+    /// file is kept until its records have been replayed successfully (WR-1): the
+    /// Untitled path deletes it here after a full replay; the base-file path deletes
+    /// it in the open-worker success branch once the replay completes.
     fn start_recovery(&mut self, ctx: &egui::Context, session: RecoveredSession) {
-        let _ = std::fs::remove_file(&session.journal_path);
         match session.base_path.clone() {
             Some(base) if base.is_file() => {
                 // Identity note: warn (but still recover) when the base file changed
@@ -230,10 +227,7 @@ impl WhimApp {
                         ctx.request_repaint_after(NOTICE_TTL);
                     }
                 }
-                self.pending_replay = Some(ReplayState {
-                    records: session.records,
-                    base: Some(base.clone()),
-                });
+                self.pending_replay = Some(session);
                 self.request_open(ctx, base);
             }
             _ => {
@@ -245,6 +239,11 @@ impl WhimApp {
                     .as_mut()
                     .map(|d| d.replay_journal(&session.records))
                     .unwrap_or(0);
+                if applied == total {
+                    // Full replay: the journal has served its purpose (WR-1). A
+                    // partial replay keeps the file on disk as a manual fallback.
+                    let _ = std::fs::remove_file(&session.journal_path);
+                }
                 self.status.show(
                     format!("Recovered {applied} of {total} unsaved edit(s) into Untitled"),
                     Some(NOTICE_TTL),
@@ -508,19 +507,39 @@ impl WhimApp {
                         }
                         // Crash recovery (D-11): replay journaled edits into the
                         // freshly opened document when it matches the recovery base.
-                        if let Some(replay) = self.pending_replay.take()
-                            && replay.base.as_deref() == doc.path.as_deref()
-                        {
-                            let n = doc.replay_journal(&replay.records);
-                            self.status.show(
-                                format!("Recovered {n} unsaved edit(s) \u{2014} review and save"),
-                                Some(NOTICE_TTL),
-                            );
-                            ctx.request_repaint_after(NOTICE_TTL);
+                        // WR-1: the journal file is deleted only after every record
+                        // applied; a partial replay keeps it as a manual fallback;
+                        // a path mismatch re-surfaces the session in the banner.
+                        if let Some(session) = self.pending_replay.take() {
+                            if session.base_path.as_deref() == doc.path.as_deref() {
+                                let total = session.records.len();
+                                let n = doc.replay_journal(&session.records);
+                                self.status.show(
+                                    format!(
+                                        "Recovered {n} of {total} unsaved edit(s) \u{2014} review and save"
+                                    ),
+                                    Some(NOTICE_TTL),
+                                );
+                                ctx.request_repaint_after(NOTICE_TTL);
+                                if n == total {
+                                    let _ = std::fs::remove_file(&session.journal_path);
+                                }
+                            } else {
+                                self.recovery_sessions.push(session);
+                            }
                         }
+                        // WR-5: assigning a new doc drops the old one's save job
+                        // without its Cancelled message ever being drained, so the
+                        // "Saving …" label must be cleared here.
+                        self.saving_label = None;
                         self.doc = Some(doc);
                     }
                     Err(e) => {
+                        // WR-1: an open failure must not strand a pending replay —
+                        // put the session back so the banner offers it again.
+                        if let Some(session) = self.pending_replay.take() {
+                            self.recovery_sessions.push(session);
+                        }
                         if self.doc.is_some() {
                             self.status.show_error(e.short_message());
                         } else {
