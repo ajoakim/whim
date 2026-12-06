@@ -21,7 +21,7 @@ tech-stack:
     - "Chunked decode at decoder-safe boundaries plus a checkpoint map, rather than a long-lived Decoder"
     - "Checkpoint every 1 KiB of decoded text; encode one segment per checkpoint, not one character at a time"
     - "Deferred boundary matches are trimmed from the first unprocessed offset; a match that exceeds MAX_DEFERRED_BYTES stops the scan"
-    - "Windows that do not decode exactly are dropped and mapping restarts at the next raw boundary, never through replacement characters"
+    - "A window that does not decode exactly flushes its valid prefix, retries past the bad bytes, and never maps through replacement characters"
     - "std::sync::mpsc worker: batches of 512, progress every 16 chunks or 250 ms, notify after every send"
 
 key-files:
@@ -37,7 +37,7 @@ key-decisions:
   - "Each raw window is decoded independently after backing up to a character/code-unit boundary. All supported codecs are stateless (UTF-16 surrogate pairs are kept whole by the boundary check), so no decoder state is carried between windows; this makes window reads independent and testable."
   - "Mapping uses (decoded, raw) checkpoints recorded by re-encoding one 1 KiB decoded segment per checkpoint. Latin-1 uses one byte per char even for undefined C1 bytes; other codecs use encoding_rs::encode."
   - "If a boundary match cannot complete before safe_end, scanning defers it and trims only up to the first unprocessed offset. A deferred match is capped at MAX_DEFERRED_BYTES (8 MiB + 64 KiB); exceeding it stops the scan with SearchMsg::Error instead of retaining the file."
-  - "A window that cannot decode exactly is never searched or mapped; it is counted in undecodable_windows and mapping restarts at the next raw boundary. Replacement characters cannot shift later offsets."
+  - "A window that does not decode exactly is never mapped through replacement characters: its exact prefix is flushed, bad bytes are retried past, and the valid suffix resumes behind a context sentinel. undecodable_windows records retries."
   - "Configured overlap is raised to at least one literal pattern or 64 KiB for regex, and chunk requests are raised to at least 4 bytes, so zero overlap and sub-character windows remain correct."
   - "Result cap counts every match but calls on_match and map_range only for the first max_results; truncated becomes true once the cap is reached. Replace All will pass usize::MAX."
   - "SearchJob does not join on Drop: dropping cancels cooperatively so the UI thread never blocks on a huge scan."
@@ -46,14 +46,14 @@ requirements-completed: [SRCH-01, SRCH-05]
 duration: ~60min (across executor sessions)
 completed: 2026-12-06
 status: complete
-commits: 3
+commits: 4
 plan_head_before: 4f301f5
-plan_head_after: c57d09b
+plan_head_after: 1af49cc
 ---
 
 # Phase 6 Plan 01: Streaming Search Engine Summary
 
-**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. Window seams keep regex/word context, undecodable bytes trigger a bounded retry rather than wrong offsets, and oversized regex matches stop safely. 37 search tests and the full 282-unit/16-integration suite pass; clippy and fmt are clean.**
+**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. Window seams keep regex/word context, undecodable bytes preserve valid text on both sides while never mapping bad bytes, and oversized regex matches stop safely. 38 search tests and the full 283-unit/16-integration suite pass; clippy and fmt are clean.**
 
 ## Performance
 
@@ -96,6 +96,8 @@ plan_head_after: c57d09b
 3. **Audit fixes: seam left context, character-boundary safe_end, invalid-window retry** —
    `c57d09b` (fix)
    - `src/search.rs` plus seam/reset/same-window-invalid regressions
+4. **Audit fixes: exact-prefix recovery and pre-reset flush around bad bytes** — `1af49cc` (fix)
+   - `src/search.rs` plus mid-window invalid-before/after regressions
 
 Task 1's regex dependency and `pub mod search;` were already present in the working tree and are
 included in the first commit. The plan summary itself is committed separately as planning metadata.
@@ -104,8 +106,8 @@ included in the first commit. The plan summary itself is committed separately as
 
 | Check | Result |
 |-------|--------|
-| `cargo test -p whim --lib search::` | **37 passed**, 0 failed |
-| `cargo test --workspace` | **282 unit + 16 integration + 23 xtask**, 0 failed |
+| `cargo test -p whim --lib search::` | **38 passed**, 0 failed |
+| `cargo test --workspace` | **283 unit + 16 integration + 23 xtask**, 0 failed |
 | `cargo clippy -p whim --all-targets -- -D warnings` | clean |
 | `cargo fmt --check` | clean |
 | MemSource read bound | passes (`bytes_read <= len + overlap * windows`) |
@@ -205,14 +207,28 @@ for 06-06 UAT.
   `invalid_prefix_retries_and_finds_a_later_same_window_match`; 37 search tests, full suite green.
   Commit `c57d09b`.
 
+### 9. [Third audit] Adaptive retry skipped valid prefix; reset could lose buffered matches
+
+- **Found during:** third independent audit.
+- **Issue:** retrying an invalid window from `raw_start + step` discarded valid text before the bad
+  byte, and the reset path could clear matches already accumulated in the valid prefix.
+- **Fix:** `exact_prefix` probes near the end, then halves and binary-searches for the longest
+  exact prefix before the bad byte. That prefix is appended and searched; immediately before a
+  reset, `emit_buffer_matches` flushes every pending match up to the buffer end. Only then does the
+  exponential retry skip the bad run and resume valid text. The reset sentinel keeps anchors honest.
+- **Verification:** `invalid_middle_keeps_valid_prefix_before_recovery` finds a match at offset 100
+  before a bad byte at 4096 and a match after it; 38 search tests, full suite green. Commit
+  `1af49cc`.
+
 ## Known Limitations
 
 - A regex match larger than 8 MiB + 64 KiB stops the scan with a visible `SearchMsg::Error`; results
   streamed before it remain valid. This is deliberate: the alternative is retaining an unbounded
   match. Replace All's `usize::MAX` cap inherits the limit.
-- Undecodable bytes are never mapped approximately. The scanner retries forward with exponentially
-  growing byte skips, so matches after a bad run are still found; a few valid bytes before the
-  recovery point may be skipped, and `undecodable_windows` records retries.
+- Undecodable bytes are never mapped approximately. The scanner keeps the longest exact prefix,
+  flushes matches before a reset, then retries past the bad run so text on both sides is searched;
+  `undecodable_windows` records retries, but the count is not yet surfaced through `SearchMsg`
+  (planned for the 06-03 panel).
 - Mapping windows are 1 KiB of decoded text; each stored match re-encodes at most that interval.
   No match is mapped through an inexact window.
 - The 200 MB sparse progress/cancel smoke and all UI-facing behavior are deferred to 06-03/06-06.
@@ -232,9 +248,9 @@ for 06-06 UAT.
 ## Self-Check: PASSED
 
 - Files verified: `src/search.rs`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`
-- Commits verified: `087358d` (engine), `ad6fc48` and `c57d09b` (audit fixes)
-- `cargo test -p whim --lib search::`: 37 passed
-- `cargo test --workspace`: 282 unit + 16 integration + 23 xtask passed
+- Commits verified: `087358d` (engine), `ad6fc48`, `c57d09b` and `1af49cc` (audit fixes)
+- `cargo test -p whim --lib search::`: 38 passed
+- `cargo test --workspace`: 283 unit + 16 integration + 23 xtask passed
 - `cargo clippy -p whim --all-targets -- -D warnings`: clean
 - `cargo fmt --check`: clean
 
