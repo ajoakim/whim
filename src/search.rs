@@ -42,6 +42,10 @@ pub const MAX_RESULTS: usize = 50_000;
 const BATCH_MAX: usize = 512;
 const PROGRESS_CHUNKS: u32 = 16;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
+/// Non-word, non-newline context placed before text resumed after an
+/// undecodable window, so `\b`, `^` and `\A` do not treat the reset as a file
+/// or line start. Search always starts after this sentinel.
+const RESET_CONTEXT: &str = "\u{FFFD}";
 
 /// Case, whole-word and regex toggles from the search panel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -217,9 +221,11 @@ impl CompiledQuery {
 /// Raw window and decoded-overlap sizes for one scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScanConfig {
-    /// Raw bytes requested per window (clamped to 1..=8 MiB).
+    /// Raw bytes requested per window. Internally clamped to 4 B..=8 MiB so a
+    /// window never starts or ends inside a code point.
     pub chunk_bytes: usize,
-    /// Decoded bytes kept between windows (clamped to <=64 KiB).
+    /// Minimum decoded overlap kept between windows (clamped to <=64 KiB).
+    /// The scanner raises it to one literal pattern or 64 KiB for regex.
     pub overlap_bytes: usize,
     /// The file starts with a BOM for its encoding; the BOM is not searchable.
     pub has_bom: bool,
@@ -427,6 +433,8 @@ fn scan_impl(
     let mut checkpoints: Vec<(u64, u64)> = vec![(0, bom)];
     let mut next_start = 0u64;
     let mut deferred = false;
+    let invalid_step_base = if encoding.is_utf16() { 2 } else { 1 };
+    let mut invalid_step = invalid_step_base;
 
     while raw_pos < total {
         if cancel.load(Ordering::Relaxed) {
@@ -460,17 +468,32 @@ fn scan_impl(
         if !exact {
             // Never map through undecodable bytes: a replacement character can
             // re-encode to a different length and shift every later offset.
-            // Drop the window and restart mapping at the next raw boundary.
+            // Retry from a little further in the window with an exponentially
+            // growing skip, so valid text after the bad run is still searched
+            // without rereading one byte at a time forever.
             out.undecodable_windows += 1;
+            out.scanned = out.scanned.max(raw_pos);
+            let mut step = invalid_step.min(raw.len());
+            if encoding.is_utf16() && !last && step % 2 == 1 {
+                step = step.saturating_sub(1).max(1);
+            }
+            raw_pos = raw_start + step as u64;
+            invalid_step = invalid_step.saturating_mul(2).min(config.chunk_bytes);
+
+            // A sentinel supplies left context so `\b`/`^`/`\A` cannot treat
+            // the resumed text as the start of the file.
             buffer.clear();
+            buffer.push_str(RESET_CONTEXT);
             buffer_start = 0;
             checkpoints.clear();
-            checkpoints.push((0, raw_pos));
-            next_start = 0;
+            let resumed = RESET_CONTEXT.len() as u64;
+            checkpoints.push((resumed, raw_pos));
+            next_start = resumed;
             deferred = false;
-            on_progress(raw_pos, total, out.matches, out.truncated);
+            on_progress(out.scanned.max(raw_pos), total, out.matches, out.truncated);
             continue;
         }
+        invalid_step = invalid_step_base;
 
         // A pending regex match that already fills the deferred budget cannot
         // be completed without retaining an unbounded amount of text.
@@ -494,7 +517,10 @@ fn scan_impl(
         let safe_end = if last {
             buffer_end
         } else {
-            buffer_end.saturating_sub(overlap as u64)
+            // Never start a regex at a mid-character byte offset: floor the
+            // overlap boundary to a UTF-8 boundary.
+            let local = previous_char_boundary(&buffer, buffer.len().saturating_sub(overlap));
+            buffer_start + local as u64
         };
 
         deferred = false;
@@ -561,18 +587,20 @@ fn scan_impl(
         }
 
         if !last && safe_end > buffer_start {
-            // Keep from the first unprocessed position, so a deferred match's
-            // start survives even when it lies before the overlap tail.
-            trim_buffer(&mut buffer, &mut buffer_start, &mut checkpoints, next_start);
+            // Keep from the first unprocessed position, plus one decoded char
+            // of left context for `\b`, `^`, `\A` and friends. A deferred
+            // match's start also survives even when it lies before the tail.
+            let keep_from = trim_point_with_context(&buffer, buffer_start, next_start);
+            trim_buffer(&mut buffer, &mut buffer_start, &mut checkpoints, keep_from);
             if next_start < buffer_start {
                 next_start = buffer_start;
             }
         }
 
-        on_progress(raw_pos, total, out.matches, out.truncated);
+        on_progress(out.scanned.max(raw_pos), total, out.matches, out.truncated);
     }
 
-    out.scanned = raw_pos;
+    out.scanned = out.scanned.max(raw_pos);
     Ok(out)
 }
 
@@ -867,6 +895,28 @@ fn map_decoded(
     let checkpoint_local = usize::try_from(checkpoint_decoded - buffer_start).ok()?;
     let text = buffer.get(checkpoint_local..local)?;
     checkpoint_raw.checked_add(encoded_len(encoding, text) as u64)
+}
+
+/// Floors `at` to a UTF-8 character boundary.
+fn previous_char_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while at > 0 && !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Returns the offset to trim to so the char immediately before `at` is kept
+/// for regex/word-boundary context. `buffer_start` is the buffer's decoded base.
+fn trim_point_with_context(buffer: &str, buffer_start: u64, at: u64) -> u64 {
+    let local = usize::try_from(at.saturating_sub(buffer_start))
+        .unwrap_or(0)
+        .min(buffer.len());
+    if local == 0 {
+        return buffer_start;
+    }
+    let previous = previous_char_boundary(buffer, local - 1);
+    buffer_start + previous as u64
 }
 
 /// Advances one char boundary, returning `at` at the end of the buffer.
@@ -1530,6 +1580,128 @@ mod tests {
         assert_eq!(out.stored, 0);
         assert!(out.scanned < out.total);
         assert!(out.scanned <= (MAX_DEFERRED_BYTES + 1024 * 1024) as u64);
+    }
+
+    #[test]
+    fn seam_keeps_context_for_whole_word_and_start_anchor() {
+        let mut data = vec![b'a'; 1024];
+        data.extend_from_slice(b"cat needle");
+        data.extend(std::iter::repeat_n(b'x', 70_000));
+        let source = MemSource::new(data);
+        let cancel = AtomicBool::new(false);
+
+        let whole = query(
+            "cat",
+            SearchOptions {
+                case_sensitive: true,
+                whole_word: true,
+                ..SearchOptions::default()
+            },
+        );
+        let out = scan(
+            &source,
+            Encoding::Utf8,
+            &whole,
+            ScanConfig::for_tests(66_560, 1),
+            100,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.matches, 0, "seam must not create a word boundary");
+
+        let anchor = query(
+            "^cat",
+            SearchOptions {
+                regex: true,
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+        );
+        let out = scan(
+            &source,
+            Encoding::Utf8,
+            &anchor,
+            ScanConfig::for_tests(66_560, 1),
+            100,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.matches, 0, "seam must not create a start anchor");
+    }
+
+    #[test]
+    fn reset_after_invalid_window_keeps_anchor_context() {
+        let mut data = vec![0x81, 0x20, 0x81, 0x20];
+        data.extend_from_slice(b"cat");
+        let source = MemSource::new(data.clone());
+        let cancel = AtomicBool::new(false);
+
+        let whole = query(
+            "cat",
+            SearchOptions {
+                case_sensitive: true,
+                whole_word: true,
+                ..SearchOptions::default()
+            },
+        );
+        let mut found = Vec::new();
+        let out = scan(
+            &source,
+            Encoding::ShiftJis,
+            &whole,
+            ScanConfig::for_tests(4, 1),
+            100,
+            &cancel,
+            &mut |m, text| found.push((m.start, m.end, text.to_owned())),
+        )
+        .unwrap();
+        assert!(out.undecodable_windows > 0);
+        assert_eq!(out.matches, 1);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].2, "cat");
+        assert_raw_slice(&data, Encoding::ShiftJis, found[0].0, found[0].1, "cat");
+
+        let anchor = query(
+            "^cat",
+            SearchOptions {
+                regex: true,
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+        );
+        let out = scan(
+            &source,
+            Encoding::ShiftJis,
+            &anchor,
+            ScanConfig::for_tests(4, 1),
+            100,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(out.matches, 0, "reset must not create a start anchor");
+    }
+
+    #[test]
+    fn invalid_prefix_retries_and_finds_a_later_same_window_match() {
+        let mut data = vec![0x81, 0x20];
+        data.extend(std::iter::repeat_n(b'a', 100));
+        data.extend_from_slice(b"target");
+        let (out, matches) = collect(&data, Encoding::ShiftJis, "target", 4096, 16, 100, false);
+        assert!(out.undecodable_windows > 0);
+        assert_eq!(out.matches, 1);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].2, "target");
+        assert_raw_slice(
+            &data,
+            Encoding::ShiftJis,
+            matches[0].0,
+            matches[0].1,
+            "target",
+        );
+        assert_eq!(out.scanned, data.len() as u64);
     }
 
     #[test]
