@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: executing
-stopped_at: Completed 06-01-PLAN.md (search engine; 283 unit + 16 integration tests green)
-last_updated: "2026-12-06T08:31:13.000Z"
+stopped_at: Completed 06-02-PLAN.md (streaming replace transaction; 311 unit + 16 integration tests green)
+last_updated: "2026-12-06T00:00:00.000Z"
 last_activity: 2026-12-06
 progress:
   total_phases: 8
   completed_phases: 5
   total_plans: 34
-  completed_plans: 29
-  percent: 85
+  completed_plans: 30
+  percent: 88
 ---
 
 # Project State
@@ -26,9 +26,9 @@ See: .planning/PROJECT.md (updated 2026-10-31)
 ## Current Position
 
 Phase: 6 (Search, Replace & Tail) — EXECUTING
-Plan: 1 of 6
-Status: 06-01 search engine complete; replace/UI/tail plans pending
-Last activity: 2026-12-06 — Phase 6 plan 01 (search engine) complete
+Plan: 2 of 6
+Status: 06-01 search engine and 06-02 replace transaction complete; UI/tail plans pending
+Last activity: 2026-12-06 — Phase 6 plan 02 (streaming replace transaction) complete
 
 Progress: [█████████░] 85%
 
@@ -36,7 +36,7 @@ Progress: [█████████░] 85%
 
 **Velocity:**
 
-- Total plans completed: 29
+- Total plans completed: 30
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -45,7 +45,7 @@ Progress: [█████████░] 85%
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 5 | 3 | 4 | - |
-| 6 | 1 | 6 | - |
+| 6 | 2 | 6 | - |
 
 **Recent Trend:**
 
@@ -75,10 +75,10 @@ Recent decisions affecting current work:
 - [Phase 5]: 05-04: idle RSS 70.4/72.3 MB is 0.6-3.3% over the 70 MB budget, documented as driver drift; size 6.40 MB and startup 241.9 ms pass.
 - [Phase 6]: 06-01 search decodes each raw window at a decoder-safe boundary instead of carrying encoder state; a 1 KiB checkpoint map plus re-encoding maps matches to exact file bytes for UTF-8, UTF-16 and legacy codecs.
 - [Phase 6]: 06-01 trims only to the first unprocessed offset while a boundary match is deferred; this keeps long regex matches alive without retaining the whole file.
+- [Phase 6]: 06-02 Replace All reads every old span once before mutating, applies spans high-to-low, normalizes the undo group to document order, and commits the whole transaction as one group (with batch endpoint versions/selection).
 
 ### Pending Todos
 
-- 06-02: grouped undo + streaming Replace All planner and job
 - 06-03: bottom search panel and app wiring
 - 06-04: find next/previous and replace UI
 - 06-05: tail mode
@@ -100,5 +100,5 @@ Recent decisions affecting current work:
 ## Session Continuity
 
 Last session: 2026-12-06T08:31:13.000Z
-Stopped at: Completed 06-01-PLAN.md (search engine; 283 unit + 16 integration tests green)
+Stopped at: Completed 06-02-PLAN.md (streaming replace transaction; 311 unit + 16 integration tests green)
 Resume file: .planning/phases/06-search-replace-tail/06-02-PLAN.md

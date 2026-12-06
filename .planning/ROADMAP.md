@@ -140,7 +140,7 @@ Plans:
 
 Plans:
 - [x] 06-01-PLAN.md — Search engine: regex dep, literal/regex query compile with case/whole-word, chunked scanner with cancel/progress/result cap, encoding-aware offset map
-- [ ] 06-02-PLAN.md — Replace transaction: grouped undo, streaming replace planner with `$1` expansion, one-undo batch apply, cancellable replace job
+- [x] 06-02-PLAN.md — Replace transaction: grouped undo, streaming replace planner with `$1` expansion, one-undo batch apply, cancellable replace job
 - [ ] 06-03-PLAN.md — Bottom search panel: per-tab state, streaming results, virtualized clickable list, app wiring, Ctrl+H remap
 - [ ] 06-04-PLAN.md — Navigation & replace UI: F3/Shift+F3 wrap, replace-current, Replace All wiring, result offset maintenance
 - [ ] 06-05-PLAN.md — Tail mode: per-tab 250 ms follow, bounded append, Follow chip, read-only gating, truncation handoff to Phase 5
@@ -179,7 +179,7 @@ Plans:
 **Execution Order:**
 Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Phase 7 depends only on Phase 2 and may slip without blocking others)
 
-**Phase 6 Status**: 🔄 Executing (06-01 complete; 5 plans remaining)
+**Phase 6 Status**: 🔄 Executing (06-01 and 06-02 complete; 4 plans remaining)
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -188,6 +188,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
 | 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete   | 2026-12-05 |
-| 6. Search, Replace & Tail | 1/6 | Executing | - |
+| 6. Search, Replace & Tail | 2/6 | Executing | - |
 | 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
 | 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |
