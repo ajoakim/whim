@@ -10,7 +10,7 @@ requires:
     provides: PieceTable snapshot/version contract consumed by search workers (integration in 06-03)
 provides:
   - SearchOptions, SearchError, CompiledQuery (literal memmem fast path + Rust regex, case/whole-word)
-  - Streaming scan over TextSource with 4 MiB windows, 64 KiB decoded overlap, cooperative cancel, result cap
+  - Streaming scan over TextSource with 4 MiB windows, 64 KiB decoded overlap, bounded deferred matches, cooperative cancel, result cap
   - Encoding-aware exact file-offset mapping for UTF-8, UTF-16 LE/BE and legacy codecs
   - SearchMsg/SearchJob/spawn_search worker API with 512-match batches and 16-chunk/250 ms progress
 affects: [06-02 replace, 06-03 panel, 06-04 navigation, 06-05 tail, 06-06 verification, 07-markdown marking]
@@ -19,8 +19,9 @@ tech-stack:
   added: [regex 1.13 (std/perf/unicode, no C/Oniguruma)]
   patterns:
     - "Chunked decode at decoder-safe boundaries plus a checkpoint map, rather than a long-lived Decoder"
-    - "Checkpoint every 1 KiB of decoded text; map a match by re-encoding at most one interval"
-    - "Deferred boundary matches are trimmed from the first unprocessed offset, never from safe_end - overlap"
+    - "Checkpoint every 1 KiB of decoded text; encode one segment per checkpoint, not one character at a time"
+    - "Deferred boundary matches are trimmed from the first unprocessed offset; a match that exceeds MAX_DEFERRED_BYTES stops the scan"
+    - "Windows that do not decode exactly are dropped and mapping restarts at the next raw boundary, never through replacement characters"
     - "std::sync::mpsc worker: batches of 512, progress every 16 chunks or 250 ms, notify after every send"
 
 key-files:
@@ -34,23 +35,25 @@ key-files:
 key-decisions:
   - "Literal case-sensitive non-whole-word queries use a boxed memchr::memmem::Finder; every other query uses regex::Regex over decoded UTF-8. Boxing keeps the matcher enum small."
   - "Each raw window is decoded independently after backing up to a character/code-unit boundary. All supported codecs are stateless (UTF-16 surrogate pairs are kept whole by the boundary check), so no decoder state is carried between windows; this makes window reads independent and testable."
-  - "Mapping uses (decoded, raw) checkpoints recorded by re-encoding each decoded character. Latin-1 uses one byte per char even for undefined C1 bytes; other codecs use encoding_rs::encode."
-  - "If a boundary match cannot complete before safe_end, scanning defers it and trims only up to the first unprocessed offset. A no-match window advances the scan position to safe_end so memory stays bounded on huge files."
-  - "Result cap counts every match but calls on_match only for the first max_results; truncated becomes true when a later match is found. Replace All will pass usize::MAX."
+  - "Mapping uses (decoded, raw) checkpoints recorded by re-encoding one 1 KiB decoded segment per checkpoint. Latin-1 uses one byte per char even for undefined C1 bytes; other codecs use encoding_rs::encode."
+  - "If a boundary match cannot complete before safe_end, scanning defers it and trims only up to the first unprocessed offset. A deferred match is capped at MAX_DEFERRED_BYTES (8 MiB + 64 KiB); exceeding it stops the scan with SearchMsg::Error instead of retaining the file."
+  - "A window that cannot decode exactly is never searched or mapped; it is counted in undecodable_windows and mapping restarts at the next raw boundary. Replacement characters cannot shift later offsets."
+  - "Configured overlap is raised to at least one literal pattern or 64 KiB for regex, and chunk requests are raised to at least 4 bytes, so zero overlap and sub-character windows remain correct."
+  - "Result cap counts every match but calls on_match and map_range only for the first max_results; truncated becomes true once the cap is reached. Replace All will pass usize::MAX."
   - "SearchJob does not join on Drop: dropping cancels cooperatively so the UI thread never blocks on a huge scan."
 
 requirements-completed: [SRCH-01, SRCH-05]
 duration: ~60min (across executor sessions)
 completed: 2026-12-06
 status: complete
-commits: 1
+commits: 2
 plan_head_before: 4f301f5
-plan_head_after: 087358d
+plan_head_after: ad6fc48
 ---
 
 # Phase 6 Plan 01: Streaming Search Engine Summary
 
-**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. 26 search tests and the full 271-unit/16-integration suite pass; clippy and fmt are clean.**
+**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. Undecodable windows and oversized regex matches are bounded rather than approximated. 34 search tests and the full 279-unit/16-integration suite pass; clippy and fmt are clean.**
 
 ## Performance
 
@@ -67,34 +70,39 @@ plan_head_after: 087358d
 - `scan` streams raw windows through `TextSource::read_range`, keeps a decoded overlap tail, and
   reports boundary-spanning matches exactly once. Cancellation is checked at every window.
 - `spawn_search` batches up to 512 matches, emits progress every 16 windows or 250 ms, and ends
-  with `Done`, `Cancelled` or `Error`; the worker test verifies two batches and the final counts.
+  with `Done`, `Cancelled` or `Error`; tests cover batches, progress values, truncation,
+  cancellation, read errors, and an oversized-match error.
 - Encoding offsets are exact: UTF-16 LE/BE with BOM, a UTF-16BE surrogate-pair emoji, Shift-JIS
   across 12-byte windows, GBK, Latin-1 after 0x80, invalid Latin-1 bytes, and a skipped UTF-8 BOM
   are all asserted by decoding `raw[start..end]` back to the matched text.
-- The MemSource byte counter proves positional reads stay proportional to file length plus overlap,
-  never a whole-file load. A regex match longer than the overlap is retained across many windows
-  and found once at EOF.
-- `ScanOutcome` reports `scanned`, `total`, `matches`, `stored`, `truncated`, `cancelled`, and
-  `unmapped` (mapping failures are skipped, never panics).
+- The MemSource byte counter and a per-read recording source prove positional reads stay at or
+  below the requested window size, never a whole-file load. A 100 KiB regex match longer than the
+  64 KiB overlap is retained across many 8 KiB windows and found once at EOF; a match larger than
+  the deferred cap stops the scan instead of growing without bound.
+- `ScanOutcome` reports `scanned`, `total`, `matches`, `stored`, `truncated`, `cancelled`,
+  `unmapped`, `oversized`, and `undecodable_windows` (failures are skipped, never panics).
 
 ## Task Commits
 
 1. **Tasks 2-4: query model, chunked scanner, encoding map, worker API** — `087358d` (feat)
    - `src/search.rs` (new), `Cargo.toml` (regex), `Cargo.lock`, `src/lib.rs` (module registration)
+2. **Audit fixes: bounded memory, exact-only windows, segment checkpoints, cap short-circuit** —
+   `ad6fc48` (fix)
+   - `src/search.rs` plus worker/config-edge regressions
 
 Task 1's regex dependency and `pub mod search;` were already present in the working tree and are
-included in this commit. The plan summary itself is committed separately as planning metadata.
+included in the first commit. The plan summary itself is committed separately as planning metadata.
 
 ## Verification
 
 | Check | Result |
 |-------|--------|
-| `cargo test -p whim --lib search::` | **26 passed**, 0 failed |
-| `cargo test --workspace` | **271 unit + 16 integration + 23 xtask**, 0 failed |
+| `cargo test -p whim --lib search::` | **34 passed**, 0 failed |
+| `cargo test --workspace` | **279 unit + 16 integration + 23 xtask**, 0 failed |
 | `cargo clippy -p whim --all-targets -- -D warnings` | clean |
 | `cargo fmt --check` | clean |
 | MemSource read bound | passes (`bytes_read <= len + overlap * windows`) |
-| Worker channel | 512+88 batches then `Done { matches: 600, stored: 600, truncated: false }` |
+| Worker channel | 512+88 batches then `Done`; progress, truncation, cancellation, read error and oversized error covered |
 
 The plan's manual 200 MB sparse-file smoke is **not run by this automated executor**; the byte
 bound and worker tests are automated proxies. The 200 MB progress/cancel smoke remains recorded
@@ -132,8 +140,8 @@ for 06-06 UAT.
   ended after it; trimming to `safe_end - overlap` could also drop it when the match was longer
   than the overlap.
 - **Fix:** the scanner tracks a `deferred` flag. A deferred match keeps the trim point at the first
-  unprocessed offset; otherwise the scan position advances to `safe_end`. A new long-regex test
-  (`a+` over 200 bytes with 16-byte windows and overlap 1) prevents regression.
+  unprocessed offset; otherwise the scan position advances to `safe_end`. A long-regex test
+  (`a+` over 100 KiB with 8 KiB windows and overlap 1) prevents regression.
 - **Verification:** `regex_match_longer_than_overlap_survives_many_windows` plus all encoding tests.
 
 ### 4. [Test fixture] Shift-JIS plan sample contained two matches
@@ -154,14 +162,35 @@ for 06-06 UAT.
 - **Issue:** the working tree briefly had `egui_system_font_provider = ... default-parameters = false`.
 - **Fix:** restored `default-features = false`; the committed diff contains only the regex dependency.
 
+### 7. [Audit fixes] Bounded memory, exact-only mapping, cap short-circuit
+
+- **Found during:** first independent audit.
+- **Issue:** a `.*`-style regex over a huge file could grow the decoded buffer without bound; legacy
+  checkpointing called the encoder per character; undecodable windows could re-encode replacement
+  characters to different lengths and shift later offsets; the cap still mapped matches it did not
+  store; zero overlap and sub-character chunk requests could break boundary guarantees.
+- **Fix:**
+  - `MAX_DEFERRED_BYTES` (8 MiB + 64 KiB) stops a scan with `SearchMsg::Error` rather than retaining
+    an unbounded match.
+  - Windows that fail exact length round-trip decoding are dropped, counted in
+    `undecodable_windows`, and mapping restarts at the next raw boundary.
+  - Checkpoints encode one 1 KiB segment at a time, not one character at a time.
+  - The stored cap is checked before `map_range`/`on_match`; past-cap matches only increment counts.
+  - Effective overlap is at least one literal pattern (or 64 KiB for regex); effective windows are
+    at least 4 bytes and even for UTF-16.
+- **Verification:** 34 search tests, including invalid Shift-JIS reset, oversized stop, zero-overlap,
+  sub-character UTF-16 window, per-read bound, worker cancellation/error/truncation/progress; full
+  suite green. Commit `ad6fc48`.
+
 ## Known Limitations
 
-- A pathological regex match longer than the 64 KiB overlap holds its decoded start in memory until
-  the match completes. This is bounded by the match length, not the file, but a single match
-  spanning a multi-GB file would retain that span. Replace All's `usize::MAX` cap inherits this.
+- A regex match larger than 8 MiB + 64 KiB stops the scan with a visible `SearchMsg::Error`; results
+  streamed before it remain valid. This is deliberate: the alternative is retaining an unbounded
+  match. Replace All's `usize::MAX` cap inherits the limit.
+- Windows containing undecodable bytes are skipped rather than searched approximately; matches that
+  begin or end inside such a window are not reported. `undecodable_windows` records the count.
 - Mapping windows are 1 KiB of decoded text; each stored match re-encodes at most that interval.
-- Legacy bytes that fail strict round-trip decoding are decoded best-effort and may be skipped as
-  `unmapped` rather than produce a wrong range.
+  No match is mapped through an inexact window.
 - The 200 MB sparse progress/cancel smoke and all UI-facing behavior are deferred to 06-03/06-06.
 
 ## Next Phase Readiness
@@ -179,9 +208,9 @@ for 06-06 UAT.
 ## Self-Check: PASSED
 
 - Files verified: `src/search.rs`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`
-- Commit verified: `087358d` contains all four production files
-- `cargo test -p whim --lib search::`: 26 passed
-- `cargo test --workspace`: 271 unit + 16 integration + 23 xtask passed
+- Commits verified: `087358d` (engine) and `ad6fc48` (audit fixes)
+- `cargo test -p whim --lib search::`: 34 passed
+- `cargo test --workspace`: 279 unit + 16 integration + 23 xtask passed
 - `cargo clippy -p whim --all-targets -- -D warnings`: clean
 - `cargo fmt --check`: clean
 
