@@ -531,6 +531,14 @@ impl PieceTable {
         self.version = self.version.wrapping_add(1);
     }
 
+    /// Appends `bytes` at the end of the buffer (tail mode / batch replace helper).
+    /// Returns the length before the append.
+    pub fn append_bytes(&mut self, bytes: &[u8]) -> u64 {
+        let old_len = self.root.len();
+        self.insert(old_len, bytes);
+        old_len
+    }
+
     /// Deletes `range` (clamped to `self.len()`).
     pub fn delete(&mut self, range: Range<u64>) {
         let len = self.root.len();

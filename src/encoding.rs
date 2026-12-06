@@ -108,6 +108,40 @@ impl Encoding {
     pub fn is_8bit(self) -> bool {
         !self.is_utf16() && self != Self::Utf8
     }
+
+    /// Encodes text without a BOM in this codec. UTF-16 is written code-unit by
+    /// code-unit because `encoding_rs` exposes decoders, not encoders, for it.
+    /// Legacy encoders use their normal replacement behavior for unmappable
+    /// characters; [`encode_text_checked`](Self::encode_text_checked) reports
+    /// that case for callers that must refuse it.
+    pub fn encode_text(self, text: &str) -> Vec<u8> {
+        self.encode_text_checked(text).0
+    }
+
+    /// Like [`encode_text`](Self::encode_text), but reports whether a legacy
+    /// encoder had to replace unrepresentable characters. UTF-8 and UTF-16 are
+    /// always lossless.
+    pub fn encode_text_checked(self, text: &str) -> (Vec<u8>, bool) {
+        match self {
+            Self::Utf8 => (text.as_bytes().to_vec(), false),
+            Self::Utf16Le => (
+                text.encode_utf16()
+                    .flat_map(|unit| unit.to_le_bytes())
+                    .collect(),
+                false,
+            ),
+            Self::Utf16Be => (
+                text.encode_utf16()
+                    .flat_map(|unit| unit.to_be_bytes())
+                    .collect(),
+                false,
+            ),
+            _ => {
+                let (bytes, _used, had_errors) = self.encoding_rs().encode(text);
+                (bytes.into_owned(), had_errors)
+            }
+        }
+    }
 }
 
 /// How confident [`detect`] is in its answer.
@@ -520,6 +554,26 @@ mod tests {
         assert!(Encoding::Utf16Le.is_utf16() && Encoding::Utf16Be.is_utf16());
         assert!(!Encoding::Utf8.is_utf16());
         assert!(Encoding::ShiftJis.is_8bit());
+    }
+
+    #[test]
+    fn encode_text_utf16_uses_code_units_without_bom() {
+        assert_eq!(
+            Encoding::Utf16Le.encode_text("日本"),
+            vec![0xE5, 0x65, 0x2C, 0x67]
+        );
+        assert_eq!(
+            Encoding::Utf16Be.encode_text("日本"),
+            vec![0x65, 0xE5, 0x67, 0x2C]
+        );
+        assert_eq!(
+            Encoding::Utf16Le.encode_text("😀"),
+            vec![0x3D, 0xD8, 0x00, 0xDE],
+            "surrogate pair is two little-endian code units"
+        );
+        let (bytes, had_errors) = Encoding::ShiftJis.encode_text_checked("😀");
+        assert!(had_errors, "Shift-JIS cannot represent the emoji");
+        assert!(!bytes.is_empty(), "encoder still returns replacement bytes");
     }
 
     #[test]

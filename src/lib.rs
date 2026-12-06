@@ -20,6 +20,7 @@ pub mod journal;
 pub mod lineindex;
 pub mod open;
 pub mod piecetable;
+pub mod replace;
 pub mod save;
 pub mod scroll;
 pub mod search;

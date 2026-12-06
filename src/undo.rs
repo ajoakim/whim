@@ -34,9 +34,57 @@ impl UndoEntry {
     }
 }
 
+/// One undo stack slot: either a normal edit or a transaction group.
+///
+/// Groups are stored in ascending document order. Each entry's offset is the
+/// offset at its point in the forward replay; undo applies inverses in reverse
+/// order and redo re-applies them in forward order. Batch replace normalizes
+/// the transaction's endpoint version/selection onto the first and last entry.
+#[derive(Clone, Debug)]
+pub enum UndoItem {
+    Single(UndoEntry),
+    Group(Vec<UndoEntry>),
+}
+
+impl UndoItem {
+    /// Bytes retained by this slot, including every group member.
+    pub fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Single(entry) => entry.retained_bytes(),
+            Self::Group(entries) => entries.iter().map(UndoEntry::retained_bytes).sum(),
+        }
+    }
+
+    /// A group occupies exactly one undo/redo slot, like a single edit.
+    pub fn len(&self) -> usize {
+        1
+    }
+
+    /// A stack slot is never empty; empty groups are ignored by `push_group`.
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    /// Version before the first edit in this slot, used for clean-state checks.
+    pub fn version_before(&self) -> Option<u64> {
+        match self {
+            Self::Single(entry) => Some(entry.version_before),
+            Self::Group(entries) => entries.first().map(|entry| entry.version_before),
+        }
+    }
+
+    /// Version after the last edit in this slot, used for redo clean-state checks.
+    pub fn version_after(&self) -> Option<u64> {
+        match self {
+            Self::Single(entry) => Some(entry.version_after),
+            Self::Group(entries) => entries.last().map(|entry| entry.version_after),
+        }
+    }
+}
+
 pub struct UndoStack {
-    undo: VecDeque<UndoEntry>,
-    redo: Vec<UndoEntry>,
+    undo: VecDeque<UndoItem>,
+    redo: Vec<UndoItem>,
     retained_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -103,11 +151,9 @@ impl UndoStack {
     /// Records a new edit, clearing redo history, coalescing rapid single-char typing when
     /// eligible, and evicting oldest entries to stay within both entry and byte caps.
     pub fn push(&mut self, entry: UndoEntry) {
-        for r in self.redo.drain(..) {
-            self.retained_bytes = self.retained_bytes.saturating_sub(r.retained_bytes());
-        }
+        self.clear_redo();
 
-        if let Some(top) = self.undo.back_mut()
+        if let Some(UndoItem::Single(top)) = self.undo.back_mut()
             && can_coalesce(top, &entry)
         {
             if entry.old_bytes.is_empty() {
@@ -130,22 +176,40 @@ impl UndoStack {
         }
 
         self.retained_bytes += entry.retained_bytes();
-        self.undo.push_back(entry);
+        self.undo.push_back(UndoItem::Single(entry));
+        self.evict_if_needed();
+    }
+
+    /// Records a whole transaction as one undo slot. Empty groups are ignored and
+    /// groups never coalesce with neighbouring typing.
+    pub fn push_group(&mut self, entries: Vec<UndoEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.clear_redo();
+        self.retained_bytes += entries.iter().map(UndoEntry::retained_bytes).sum::<usize>();
+        self.undo.push_back(UndoItem::Group(entries));
         self.evict_if_needed();
     }
 
     /// Pops the top undo entry and moves it to the redo stack, returning a clone to apply.
-    pub fn pop_undo(&mut self) -> Option<UndoEntry> {
-        let entry = self.undo.pop_back()?;
-        self.redo.push(entry.clone());
-        Some(entry)
+    pub fn pop_undo(&mut self) -> Option<UndoItem> {
+        let item = self.undo.pop_back()?;
+        self.redo.push(item.clone());
+        Some(item)
     }
 
     /// Pops the top redo entry and moves it back to the undo stack, returning a clone to apply.
-    pub fn pop_redo(&mut self) -> Option<UndoEntry> {
-        let entry = self.redo.pop()?;
-        self.undo.push_back(entry.clone());
-        Some(entry)
+    pub fn pop_redo(&mut self) -> Option<UndoItem> {
+        let item = self.redo.pop()?;
+        self.undo.push_back(item.clone());
+        Some(item)
+    }
+
+    fn clear_redo(&mut self) {
+        for item in self.redo.drain(..) {
+            self.retained_bytes = self.retained_bytes.saturating_sub(item.retained_bytes());
+        }
     }
 
     fn evict_if_needed(&mut self) {
@@ -156,7 +220,7 @@ impl UndoStack {
                 self.retained_bytes = self.retained_bytes.saturating_sub(old.retained_bytes());
                 // If we evicted the entry that transitioned away from clean_version,
                 // undoing can no longer reach clean_version.
-                if self.clean_version == Some(old.version_before) {
+                if old.version_before() == self.clean_version {
                     self.clean_version = None;
                 }
             } else {
@@ -243,12 +307,18 @@ mod tests {
         assert!(st.can_undo());
         assert!(!st.can_redo());
 
-        let u = st.pop_undo().unwrap();
+        let u = match st.pop_undo().unwrap() {
+            UndoItem::Single(entry) => entry,
+            UndoItem::Group(_) => panic!("expected single entry"),
+        };
         assert_eq!(u.version_before, 0);
         assert!(!st.is_dirty(u.version_before));
         assert!(st.can_redo());
 
-        let r = st.pop_redo().unwrap();
+        let r = match st.pop_redo().unwrap() {
+            UndoItem::Single(entry) => entry,
+            UndoItem::Group(_) => panic!("expected single entry"),
+        };
         assert_eq!(r.version_after, 1);
         assert!(st.is_dirty(r.version_after));
     }
@@ -322,5 +392,43 @@ mod tests {
         }
         assert!(st_b.retained_bytes() <= 30);
         assert_eq!(st_b.undo_len(), 3);
+    }
+
+    #[test]
+    fn group_is_one_slot_and_keeps_every_entry() {
+        let mut st = UndoStack::new(0);
+        let t0 = Instant::now();
+        st.push_group(vec![
+            mk_insert(0, b"a", 0, 1, t0, false),
+            mk_insert(1, b"b", 1, 2, t0, false),
+        ]);
+        assert_eq!(st.undo_len(), 1);
+        assert_eq!(st.redo_len(), 0);
+        assert_eq!(st.retained_bytes(), 2);
+        match st.pop_undo().unwrap() {
+            UndoItem::Group(entries) => {
+                assert_eq!(entries.len(), 2);
+                assert_eq!(entries[0].version_before, 0);
+                assert_eq!(entries[1].version_after, 2);
+            }
+            UndoItem::Single(_) => panic!("expected group"),
+        }
+        assert_eq!(st.redo_len(), 1);
+        assert_eq!(st.undo_len(), 0);
+        assert!(matches!(st.pop_redo().unwrap(), UndoItem::Group(_)));
+        assert_eq!(st.undo_len(), 1);
+    }
+
+    #[test]
+    fn oversized_group_is_not_split_by_eviction() {
+        let mut st = UndoStack::with_limits(0, 10, 4);
+        let t0 = Instant::now();
+        st.push(mk_insert(0, b"old", 0, 1, t0, false));
+        st.push_group(vec![
+            mk_insert(1, b"wide", 1, 2, t0, false),
+            mk_insert(2, b"group", 2, 3, t0, false),
+        ]);
+        assert_eq!(st.undo_len(), 1, "the oversized group stays as one item");
+        assert!(matches!(st.pop_undo().unwrap(), UndoItem::Group(_)));
     }
 }

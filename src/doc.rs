@@ -11,10 +11,12 @@ use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
 use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
 use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
+use crate::replace::{ReplaceJob, ReplaceMsg, ReplacePlan, ReplaceSpan, spawn_replace_plan};
 use crate::save::{SaveJob, SaveMsg, SavePlan, spawn_save};
+use crate::search::{CompiledQuery, ScanConfig};
 use crate::selection::Selection;
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
-use crate::undo::{EditOrigin, UndoEntry, UndoStack};
+use crate::undo::{EditOrigin, UndoEntry, UndoItem, UndoStack};
 use crate::view::hexview::HexView;
 use crate::view::textview::TextView;
 use std::ops::Range;
@@ -65,6 +67,14 @@ pub enum SaveOutcome {
     Failed(String),
 }
 
+/// Result of committing a Replace All plan as one undo transaction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReplaceSummary {
+    pub count: u64,
+    pub first_offset: Option<u64>,
+    pub byte_delta: i128,
+}
+
 /// A conversion requested through [`Doc::start_convert`]; applied when the
 /// streaming save finishes (ENC-02, ENC-03).
 #[derive(Clone, Copy, Debug)]
@@ -84,6 +94,7 @@ pub struct Doc {
     pub index_job: Option<IndexJob>,
     pub copy_job: Option<CopyJob>,
     pub save_job: Option<SaveJob>,
+    pub replace_job: Option<ReplaceJob>,
     pub text_view: TextView,
     pub hex_view: HexView,
     pub mode: ViewMode,
@@ -101,6 +112,8 @@ pub struct Doc {
     pub eol: EolKind,
     pub notice: Option<&'static str>,
     pub frozen: bool,
+    /// Read-only follow mode (implemented in 06-05); Replace All is disabled.
+    pub tail: bool,
     pub wrap_auto_disabled: bool,
     pub generation: u64,
     /// Recovery journal for unsaved edits (D-09..D-12); created lazily on the first
@@ -123,6 +136,14 @@ pub struct Doc {
     /// Status-bar progress label for this doc's save/conversion ("Saving …").
     /// Per-tab since 05-02: every tab keeps its own progress state.
     pub saving_label: Option<String>,
+    /// Replace All progress as `(scanned, total, matches)`.
+    pub replace_progress: Option<(u64, u64, u64)>,
+    /// Per-tab status label while a Replace All plan is being built.
+    pub replace_saving_label: Option<String>,
+    /// Buffer version snapshotted when Replace All started; a plan is discarded
+    /// if the document changed before its terminal message.
+    replace_start_version: Option<u64>,
+    replace_gen: u64,
     /// Status-bar progress label for this doc's copy worker ("Copying …").
     pub copying_label: Option<String>,
     /// Pending "Convert & Save as …" offer shown as a status-bar accent button
@@ -166,6 +187,7 @@ impl Doc {
             index_job: None,
             copy_job: None,
             save_job: None,
+            replace_job: None,
             text_view: TextView::new(),
             hex_view: HexView::new(),
             mode: ViewMode::Text,
@@ -179,6 +201,7 @@ impl Doc {
             eol: EolKind::Lf,
             notice: None,
             frozen: false,
+            tail: false,
             wrap_auto_disabled: false,
             generation,
             journal: None,
@@ -189,6 +212,10 @@ impl Doc {
             pending_convert: None,
             save_gen: 0,
             saving_label: None,
+            replace_progress: None,
+            replace_saving_label: None,
+            replace_start_version: None,
+            replace_gen: 0,
             copying_label: None,
             convert_offer: None,
             convert_target: None,
@@ -246,6 +273,7 @@ impl Doc {
             index_job,
             copy_job: None,
             save_job: None,
+            replace_job: None,
             text_view,
             hex_view: HexView::new(),
             mode: ViewMode::Text,
@@ -259,6 +287,7 @@ impl Doc {
             eol: opened.eol,
             notice: None,
             frozen: false,
+            tail: false,
             wrap_auto_disabled,
             generation,
             journal: None,
@@ -269,6 +298,10 @@ impl Doc {
             pending_convert: None,
             save_gen: 0,
             saving_label: None,
+            replace_progress: None,
+            replace_saving_label: None,
+            replace_start_version: None,
+            replace_gen: 0,
             copying_label: None,
             convert_offer: None,
             convert_target: None,
@@ -319,13 +352,7 @@ impl Doc {
     /// visible replacement glyph and round-trips unchanged (ENC-06). Alignment is only
     /// guaranteed for whole-code-unit edits.
     pub fn encode_input(&self, text: &str) -> Vec<u8> {
-        match self.encoding {
-            Encoding::Utf8 => text.as_bytes().to_vec(),
-            enc => {
-                let (cow, _used, _had_errors) = enc.encoding_rs().encode(text);
-                cow.into_owned()
-            }
-        }
+        self.encoding.encode_text(text)
     }
 
     /// Counts newlines in `bytes` (which sits at file offset `offset`) under
@@ -344,11 +371,31 @@ impl Doc {
         coalescable: bool,
     ) -> Result<(), SourceError> {
         let len = self.buffer.len();
-        let start = range.start.min(len);
-        let end = range.end.min(len);
+        let mut start = range.start.min(len);
+        let mut end = range.end.min(len);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
         if start == end && insert.is_empty() {
             return Ok(());
         }
+        let entry = self.apply_edit_entry(start..end, insert, origin, coalescable)?;
+        self.undo.push(entry);
+        Ok(())
+    }
+
+    /// Performs the edit and returns its undo entry without pushing it. Batch
+    /// replace collects entries and pushes them as one transaction.
+    fn apply_edit_entry(
+        &mut self,
+        range: Range<u64>,
+        insert: &[u8],
+        origin: EditOrigin,
+        coalescable: bool,
+    ) -> Result<UndoEntry, SourceError> {
+        let len = self.buffer.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
 
         let del_len = end - start;
         let old_bytes = if del_len > 0 {
@@ -359,6 +406,25 @@ impl Doc {
         } else {
             Vec::new()
         };
+        self.apply_edit_entry_with_old(start..end, insert, origin, coalescable, old_bytes)
+    }
+
+    /// Edit entry with old bytes already read by the caller. Batch replace uses
+    /// this so every span is read exactly once before the transaction mutates
+    /// the buffer; a read failure therefore cannot leave a partial Replace All.
+    fn apply_edit_entry_with_old(
+        &mut self,
+        range: Range<u64>,
+        insert: &[u8],
+        origin: EditOrigin,
+        coalescable: bool,
+        old_bytes: Vec<u8>,
+    ) -> Result<UndoEntry, SourceError> {
+        let len = self.buffer.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        let del_len = end - start;
+        debug_assert_eq!(old_bytes.len() as u64, del_len);
         let old_nl = self.nl_count(&old_bytes, start);
         let new_nl = self.nl_count(insert, start);
 
@@ -373,7 +439,7 @@ impl Doc {
         let sel_after = Selection::caret(new_caret);
         self.sel = sel_after;
 
-        self.undo.push(UndoEntry {
+        let entry = UndoEntry {
             offset: start,
             old_bytes,
             new_bytes: insert.to_vec(),
@@ -384,9 +450,140 @@ impl Doc {
             version_after,
             coalescable,
             timestamp: Instant::now(),
-        });
+        };
         self.journal_edit(start, del_len, insert);
-        Ok(())
+        Ok(entry)
+    }
+
+    /// Replaces exactly one span through the normal apply-edit path (journal,
+    /// line index, selection and one undo entry). Returns the byte delta.
+    pub fn replace_current(
+        &mut self,
+        range: Range<u64>,
+        bytes: &[u8],
+    ) -> Result<i128, SourceError> {
+        let len = self.buffer.len();
+        let mut start = range.start.min(len);
+        let mut end = range.end.min(len);
+        if start > end {
+            std::mem::swap(&mut start, &mut end);
+        }
+        let old_len = end - start;
+        self.apply_edit(start..end, bytes, EditOrigin::Text, false)?;
+        Ok(bytes.len() as i128 - old_len as i128)
+    }
+
+    /// Applies every replacement in one transaction. Spans are applied from the
+    /// highest offset down, so later edits never shift an earlier span. The
+    /// resulting entries are normalized back into document order (with higher
+    /// offsets shifted by lower replacements) and pushed as one undo group; one
+    /// Ctrl+Z therefore restores the whole Replace All.
+    pub fn apply_replace_plan(
+        &mut self,
+        plan: &ReplacePlan,
+    ) -> Result<ReplaceSummary, SourceError> {
+        if plan.is_empty() {
+            return Ok(ReplaceSummary::default());
+        }
+
+        let len = self.buffer.len();
+        let mut ordered: Vec<&ReplaceSpan> = plan.spans.iter().collect();
+        ordered.sort_by_key(|span| (span.range.start, span.range.end));
+
+        let mut previous_end = 0u64;
+        let mut have_previous = false;
+        for span in &ordered {
+            if span.range.start > span.range.end || span.range.start > len || span.range.end > len {
+                return Err(SourceError::Changed);
+            }
+            if have_previous && span.range.start < previous_end {
+                return Err(SourceError::Changed);
+            }
+            previous_end = previous_end.max(span.range.end);
+            have_previous = true;
+        }
+
+        // Read every old span once before mutating anything. If one read fails
+        // (for example, a stale source), Replace All is refused atomically
+        // instead of leaving earlier spans replaced without an undo group. The
+        // same bytes are then moved into the undo entries, so no span is read
+        // or allocated twice.
+        let old_bytes: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|span| {
+                let old_len = span.range.end - span.range.start;
+                if old_len == 0 {
+                    Ok(Vec::new())
+                } else {
+                    let cap = usize::try_from(old_len).map_err(|_| SourceError::Changed)?;
+                    read_clamped(&self.buffer, span.range.start, cap)
+                }
+            })
+            .collect::<Result<_, SourceError>>()?;
+
+        let first_offset = ordered.first().map(|span| span.range.start);
+        let first_len = ordered.first().map_or(0, |span| span.bytes.len() as u64);
+        let mut entries: Vec<UndoEntry> = Vec::with_capacity(ordered.len());
+        let mut byte_delta = 0i128;
+
+        for (span, old) in ordered.iter().zip(old_bytes).rev() {
+            if span.range.start == span.range.end && span.bytes.is_empty() {
+                continue;
+            }
+            let entry = self.apply_edit_entry_with_old(
+                span.range.clone(),
+                &span.bytes,
+                EditOrigin::Text,
+                false,
+                old,
+            )?;
+            byte_delta += entry.new_bytes.len() as i128 - entry.old_bytes.len() as i128;
+            entries.push(entry);
+        }
+
+        if entries.is_empty() {
+            return Ok(ReplaceSummary::default());
+        }
+
+        if let Some(offset) = first_offset {
+            self.sel = Selection {
+                anchor: offset,
+                head: offset.saturating_add(first_len),
+            };
+            self.sel.clamp(self.buffer.len());
+        }
+
+        // `entries` currently follows application order (highest span first).
+        // A group is stored in ascending document order so undo can walk it in
+        // reverse and redo in forward order. A higher entry's offset has to be
+        // moved by the cumulative length delta of lower spans, because those
+        // spans will be applied before it on redo.
+        let pre_selection = entries[0].sel_before;
+        let pre_version = entries[0].version_before;
+        let post_version = entries[entries.len() - 1].version_after;
+        let post_selection = self.sel;
+        entries.reverse();
+        let mut shift = 0i128;
+        for entry in &mut entries {
+            entry.offset = (entry.offset as i128 + shift).max(0) as u64;
+            shift += entry.new_bytes.len() as i128 - entry.old_bytes.len() as i128;
+        }
+        if let Some(first) = entries.first_mut() {
+            first.version_before = pre_version;
+            first.sel_before = pre_selection;
+        }
+        if let Some(last) = entries.last_mut() {
+            last.version_after = post_version;
+            last.sel_after = post_selection;
+        }
+
+        let count = entries.len() as u64;
+        self.undo.push_group(entries);
+        Ok(ReplaceSummary {
+            count,
+            first_offset,
+            byte_delta,
+        })
     }
 
     /// Fixed-length 1-byte overwrite for hex view (HEX-02, D-09).
@@ -432,9 +629,17 @@ impl Doc {
 
     /// Undoes the most recent edit across either text or hex view (HEX-04, D-10).
     pub fn undo(&mut self) -> bool {
-        let Some(entry) = self.undo.pop_undo() else {
+        let Some(item) = self.undo.pop_undo() else {
             return false;
         };
+        match item {
+            UndoItem::Single(entry) => self.undo_single(&entry),
+            UndoItem::Group(entries) => self.undo_group(&entries),
+        }
+        true
+    }
+
+    fn undo_single(&mut self, entry: &UndoEntry) {
         let new_len = entry.new_bytes.len() as u64;
         let old_len = entry.old_bytes.len() as u64;
         let new_nl = self.nl_count(&entry.new_bytes, entry.offset);
@@ -456,18 +661,25 @@ impl Doc {
             self.undo.mark_clean(self.buffer.version());
             self.journal = None;
         } else {
-            self.journal_undo(&entry);
+            self.journal_undo(entry);
         }
         self.sel = entry.sel_before;
         self.sel.clamp(self.buffer.len());
-        true
     }
 
     /// Redoes the most recently undone edit across either text or hex view (HEX-04, D-10).
     pub fn redo(&mut self) -> bool {
-        let Some(entry) = self.undo.pop_redo() else {
+        let Some(item) = self.undo.pop_redo() else {
             return false;
         };
+        match item {
+            UndoItem::Single(entry) => self.redo_single(&entry),
+            UndoItem::Group(entries) => self.redo_group(&entries),
+        }
+        true
+    }
+
+    fn redo_single(&mut self, entry: &UndoEntry) {
         let old_len = entry.old_bytes.len() as u64;
         let new_len = entry.new_bytes.len() as u64;
         let old_nl = self.nl_count(&entry.old_bytes, entry.offset);
@@ -491,7 +703,76 @@ impl Doc {
         }
         self.sel = entry.sel_after;
         self.sel.clamp(self.buffer.len());
-        true
+    }
+
+    /// Undoes a transaction by applying inverses in reverse document order.
+    /// Entry zero carries the transaction's pre-version and pre-selection;
+    /// batch replace normalizes those endpoints onto the first/last entry.
+    fn undo_group(&mut self, entries: &[UndoEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        for entry in entries.iter().rev() {
+            self.undo_entry_inverse(entry);
+        }
+        if !self.undo.is_dirty(entries[0].version_before) {
+            self.undo.mark_clean(self.buffer.version());
+            self.journal = None;
+        } else {
+            // Journal inverses in the order they were applied.
+            for entry in entries.iter().rev() {
+                self.journal_undo(entry);
+            }
+        }
+        self.sel = entries[0].sel_before;
+        self.sel.clamp(self.buffer.len());
+    }
+
+    /// Redoes a transaction by re-applying entries in forward document order.
+    /// The last entry carries the transaction's post-version and post-selection.
+    fn redo_group(&mut self, entries: &[UndoEntry]) {
+        if entries.is_empty() {
+            return;
+        }
+        for entry in entries {
+            self.redo_entry_forward(entry);
+        }
+        if !self.undo.is_dirty(entries[entries.len() - 1].version_after) {
+            self.undo.mark_clean(self.buffer.version());
+            self.journal = None;
+        } else {
+            for entry in entries {
+                self.journal_edit(entry.offset, entry.old_bytes.len() as u64, &entry.new_bytes);
+            }
+        }
+        self.sel = entries[entries.len() - 1].sel_after;
+        self.sel.clamp(self.buffer.len());
+    }
+
+    fn undo_entry_inverse(&mut self, entry: &UndoEntry) {
+        let new_len = entry.new_bytes.len() as u64;
+        let old_len = entry.old_bytes.len() as u64;
+        let new_nl = self.nl_count(&entry.new_bytes, entry.offset);
+        let old_nl = self.nl_count(&entry.old_bytes, entry.offset);
+        self.buffer.replace(
+            entry.offset..entry.offset.saturating_add(new_len),
+            &entry.old_bytes,
+        );
+        self.index
+            .apply_edit(entry.offset, new_len, new_nl, old_len, old_nl);
+    }
+
+    fn redo_entry_forward(&mut self, entry: &UndoEntry) {
+        let old_len = entry.old_bytes.len() as u64;
+        let new_len = entry.new_bytes.len() as u64;
+        let old_nl = self.nl_count(&entry.old_bytes, entry.offset);
+        let new_nl = self.nl_count(&entry.new_bytes, entry.offset);
+        self.buffer.replace(
+            entry.offset..entry.offset.saturating_add(old_len),
+            &entry.new_bytes,
+        );
+        self.index
+            .apply_edit(entry.offset, old_len, old_nl, new_len, new_nl);
     }
 
     pub fn cancel_index(&mut self) {
@@ -639,6 +920,9 @@ impl Doc {
         dest: PathBuf,
         notify: Box<dyn Fn() + Send>,
     ) -> Result<(), String> {
+        if self.replace_running() {
+            return Err("a Replace All is already in progress".to_owned());
+        }
         if self.save_job.is_some() {
             return Err("a save is already in progress".to_owned());
         }
@@ -677,6 +961,9 @@ impl Doc {
         eol: Option<EolKind>,
         notify: Box<dyn Fn() + Send>,
     ) -> Result<(), String> {
+        if self.replace_running() {
+            return Err("a Replace All is already in progress".to_owned());
+        }
         let Some(path) = self.path.clone() else {
             return Err("this document has no file to convert".to_owned());
         };
@@ -912,6 +1199,10 @@ impl Doc {
     ) {
         self.cancel_index();
         self.cancel_copy();
+        if let Some(job) = self.replace_job.take() {
+            job.cancel();
+        }
+        self.finish_replace_job();
         // A reload discards in-flight edits: cancel any save and drop the journal
         // (the reloaded content is the new baseline, so there is nothing to recover).
         if let Some(job) = self.save_job.take() {
@@ -1032,6 +1323,130 @@ impl Doc {
                 None
             }
         }
+    }
+
+    /// True while a Replace All planner is running for this document.
+    pub fn replace_running(&self) -> bool {
+        self.replace_job.is_some()
+    }
+
+    /// Starts a cancellable Replace All planner over a snapshot. The plan is
+    /// applied only when [`Doc::handle_replace_msg`] receives `Done`; until then
+    /// the buffer is untouched. The snapshot's version is remembered so a plan
+    /// built against a document that changed on the UI thread is discarded.
+    pub fn start_replace_all(
+        &mut self,
+        query: CompiledQuery,
+        replacement: String,
+        notify: Box<dyn Fn() + Send + 'static>,
+    ) -> Result<(), String> {
+        if self.tail {
+            return Err("Replace All is disabled while tailing".to_owned());
+        }
+        if self.save_job.is_some() {
+            return Err("a save is already in progress".to_owned());
+        }
+        if self.replace_job.is_some() {
+            return Err("a Replace All is already in progress".to_owned());
+        }
+
+        let snapshot = self.buffer.snapshot();
+        let version = self.buffer.version();
+        self.replace_gen = self.replace_gen.wrapping_add(1);
+        let generation = self.replace_gen;
+        let config = ScanConfig::default().with_bom(self.has_bom);
+        self.replace_start_version = Some(version);
+        self.replace_progress = Some((0, self.buffer.len(), 0));
+        self.replace_saving_label = Some("Replacing…".to_owned());
+        self.replace_job = Some(spawn_replace_plan(
+            generation,
+            std::sync::Arc::new(snapshot),
+            self.encoding,
+            self.has_bom,
+            query,
+            replacement,
+            config,
+            notify,
+        ));
+        Ok(())
+    }
+
+    /// Requests cancellation. The label/progress stay until the worker's
+    /// terminal message arrives; cancellation before commit changes no bytes.
+    pub fn cancel_replace_all(&mut self) {
+        if let Some(job) = self.replace_job.as_ref() {
+            job.cancel();
+        }
+    }
+
+    /// Handles one replace-worker message. Progress and cancellation return
+    /// `None`; a completed plan returns its summary (or a clear error). Plans
+    /// from a stale snapshot are refused without applying anything.
+    pub fn handle_replace_msg(
+        &mut self,
+        msg: ReplaceMsg,
+    ) -> Option<Result<ReplaceSummary, String>> {
+        let active_gen = self.replace_job.as_ref().map(|job| job.generation)?;
+        if msg.generation() != active_gen {
+            return None;
+        }
+
+        match msg {
+            ReplaceMsg::Progress {
+                scanned,
+                total,
+                matches,
+                ..
+            } => {
+                self.replace_progress = Some((scanned, total, matches));
+                self.replace_saving_label =
+                    Some(scanned.saturating_mul(100).checked_div(total).map_or_else(
+                        || "Replacing…".to_owned(),
+                        |pct| format!("Replacing {pct}%"),
+                    ));
+                None
+            }
+            ReplaceMsg::Done { plan, .. } => {
+                if self
+                    .replace_job
+                    .as_ref()
+                    .is_some_and(|job| job.is_cancelled())
+                {
+                    self.finish_replace_job();
+                    return None;
+                }
+                if self.tail {
+                    self.finish_replace_job();
+                    return Some(Err("Replace All is disabled while tailing".to_owned()));
+                }
+                let start_version = self.replace_start_version.take();
+                self.finish_replace_job();
+                if start_version != Some(self.buffer.version()) {
+                    return Some(Err(
+                        "Document changed during Replace All; results discarded".to_owned(),
+                    ));
+                }
+                Some(
+                    self.apply_replace_plan(&plan)
+                        .map_err(|error| format!("Replace All failed: {error}")),
+                )
+            }
+            ReplaceMsg::Cancelled { .. } => {
+                self.finish_replace_job();
+                None
+            }
+            ReplaceMsg::Error { message, .. } => {
+                self.finish_replace_job();
+                Some(Err(message))
+            }
+        }
+    }
+
+    fn finish_replace_job(&mut self) {
+        self.replace_job = None;
+        self.replace_progress = None;
+        self.replace_saving_label = None;
+        self.replace_start_version = None;
     }
 
     /// Toggles between Text and Hex modes while preserving the current byte position (D-09).
@@ -1674,15 +2089,16 @@ mod tests {
     #[test]
     fn encode_input_utf16_le_routes_through_active_codec() {
         // encode_input must delegate to the doc's active codec rather than taking the
-        // UTF-8 fast path: its output equals what `Encoding::Utf16Le`'s encoder
-        // produces for the same text. (Byte-exact UTF-16 output is asserted in the
-        // copy-worker decode test, which feeds literal UTF-16LE bytes.)
+        // UTF-8 fast path. encoding_rs has no UTF-16 encoder, so the codec writes
+        // code units directly.
         let mut doc = Doc::new_empty(1);
         doc.encoding = Encoding::Utf16Le;
         let sample = "日本語 abc";
         let encoded = doc.encode_input(sample);
-        let (expected, _used, _err) = Encoding::Utf16Le.encoding_rs().encode(sample);
-        assert_eq!(encoded, expected.into_owned());
+        let expected = vec![
+            0xE5, 0x65, 0x2C, 0x67, 0x9E, 0x8A, 0x20, 0x00, 0x61, 0x00, 0x62, 0x00, 0x63, 0x00,
+        ];
+        assert_eq!(encoded, expected);
     }
 
     #[test]
@@ -1868,5 +2284,524 @@ mod tests {
         let mut doc = Doc::new(opened, 1, Box::new(|| {}));
         doc.journal_broken = true;
         assert!(doc.adopt_external(Box::new(|| {})).is_err());
+    }
+
+    // ---- 06-02: Replace All transaction and lifecycle ----
+
+    fn replace_plan(spans: Vec<(Range<u64>, &[u8])>) -> ReplacePlan {
+        ReplacePlan {
+            total_matches: spans.len() as u64,
+            spans: spans
+                .into_iter()
+                .map(|(range, bytes)| ReplaceSpan {
+                    range,
+                    bytes: bytes.to_vec(),
+                })
+                .collect(),
+            scanned: 0,
+        }
+    }
+
+    fn seeded_doc(bytes: &[u8]) -> Doc {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.apply_edit(0..0, bytes, EditOrigin::Text, false)
+            .unwrap();
+        doc.undo.clear(doc.buffer.version());
+        doc
+    }
+
+    #[test]
+    fn replace_plan_is_one_undo_transaction_and_redo_reapplies() {
+        let mut doc = seeded_doc(b"aXbXc");
+        let start_version = doc.buffer.version();
+        let plan = replace_plan(vec![(1..2, b"Y"), (3..4, b"Y")]);
+
+        let summary = doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.first_offset, Some(1));
+        assert_eq!(summary.byte_delta, 0);
+        assert_eq!(read_clamped(&doc.buffer, 0, 5).unwrap(), b"aYbYc");
+        assert!(doc.is_dirty());
+        assert_eq!(doc.undo.undo_len(), 1, "Replace All occupies one undo slot");
+
+        assert!(doc.undo());
+        assert_eq!(read_clamped(&doc.buffer, 0, 5).unwrap(), b"aXbXc");
+        assert!(!doc.is_dirty(), "one undo returns to the clean baseline");
+        assert_eq!(doc.undo.redo_len(), 1);
+
+        assert!(doc.redo());
+        assert_eq!(read_clamped(&doc.buffer, 0, 5).unwrap(), b"aYbYc");
+        assert!(doc.is_dirty());
+        assert_ne!(doc.buffer.version(), start_version);
+    }
+
+    #[test]
+    fn replace_plan_changing_lengths_keeps_offsets_and_index_correct() {
+        let mut doc = seeded_doc(b"foo\nbar\n");
+        let plan = replace_plan(vec![(0..3, b"longer\nline")]);
+        let summary = doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(summary.byte_delta, 8);
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"longer\nline\nbar\n"
+        );
+        assert_eq!(doc.index.line_of(&doc.buffer, doc.len() - 1).unwrap().0, 2);
+
+        // Two spans with a length-changing earlier replacement: applying the
+        // later span first keeps its original offset valid.
+        let mut doc = seeded_doc(b"foo foo");
+        let plan = replace_plan(vec![(0..3, b"much-longer"), (4..7, b"x")]);
+        let summary = doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(summary.count, 2);
+        assert_eq!(summary.byte_delta, 6);
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"much-longer x"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo foo"
+        );
+        assert!(doc.redo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"much-longer x"
+        );
+    }
+
+    #[test]
+    fn replace_current_returns_delta_and_uses_one_undo_entry() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        assert_eq!(doc.replace_current(0..0, b"ab").unwrap(), 2);
+        assert_eq!(doc.replace_current(0..1, b"XYZ").unwrap(), 2);
+        assert_eq!(read_clamped(&doc.buffer, 0, 4).unwrap(), b"XYZb");
+        assert_eq!(doc.undo.undo_len(), 2);
+        assert!(doc.undo());
+        assert_eq!(read_clamped(&doc.buffer, 0, 4).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn replace_plan_journals_each_span_and_replays_after_crash() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("rr.txt", b"foo foo");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        let plan = replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]);
+        doc.apply_replace_plan(&plan).unwrap();
+        let records = {
+            let mut journal = doc.journal.take().unwrap();
+            journal.keep();
+            drop(journal);
+            let sessions = scan_journals(jdir.path());
+            assert_eq!(sessions.len(), 1);
+            sessions[0].records.clone()
+        };
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].offset, 4, "spans are journaled high-to-low");
+        assert_eq!(records[1].offset, 0);
+
+        let jdir2 = TempDir::new();
+        let opened2 = open_blocking(&path).unwrap();
+        let mut recovered = Doc::new(opened2, 2, Box::new(|| {}));
+        attach_test_journal(&mut recovered, jdir2.path());
+        assert_eq!(recovered.replay_journal(&records), 2);
+        assert_eq!(
+            read_clamped(&recovered.buffer, 0, recovered.len() as usize).unwrap(),
+            b"bar bar"
+        );
+    }
+
+    #[test]
+    fn replace_all_worker_applies_done_and_cancel_is_byte_identical() {
+        let dir = TempDir::new();
+        let path = dir.file("live.txt", b"foo foo");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let msg = {
+                let job = doc.replace_job.as_ref().expect("replace job");
+                job.rx.recv_timeout(Duration::from_millis(100))
+            };
+            match msg {
+                Ok(ReplaceMsg::Progress { .. }) => {}
+                Ok(ReplaceMsg::Done { plan, .. }) => {
+                    let summary = doc
+                        .handle_replace_msg(ReplaceMsg::Done {
+                            generation: doc.replace_job.as_ref().unwrap().generation,
+                            plan,
+                        })
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(summary.count, 2);
+                    break;
+                }
+                Ok(other) => panic!("unexpected replace message: {other:?}"),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => panic!("replace worker disconnected"),
+            }
+            assert!(Instant::now() < deadline, "replace worker timed out");
+        }
+        assert_eq!(read_clamped(&doc.buffer, 0, 7).unwrap(), b"bar bar");
+        assert_eq!(doc.undo.undo_len(), 1);
+        assert!(doc.undo());
+        assert_eq!(read_clamped(&doc.buffer, 0, 7).unwrap(), b"foo foo");
+
+        // Cancelled before commit changes no bytes.
+        doc.start_replace_all(
+            CompiledQuery::new(
+                "foo",
+                crate::search::SearchOptions {
+                    case_sensitive: true,
+                    whole_word: false,
+                    regex: false,
+                },
+            )
+            .unwrap(),
+            "nope".to_owned(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        doc.cancel_replace_all();
+        assert!(
+            doc.handle_replace_msg(ReplaceMsg::Cancelled { generation })
+                .is_none()
+        );
+        assert_eq!(read_clamped(&doc.buffer, 0, 7).unwrap(), b"foo foo");
+        assert!(doc.replace_saving_label.is_none());
+        assert!(doc.replace_progress.is_none());
+    }
+
+    #[test]
+    fn replace_done_is_refused_after_document_changed() {
+        let mut doc = seeded_doc(b"foo foo");
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        doc.apply_edit(0..0, b"changed ", EditOrigin::Text, false)
+            .unwrap();
+        let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+        let result = doc.handle_replace_msg(ReplaceMsg::Done {
+            generation,
+            plan: replace_plan(vec![(0..3, b"bar")]),
+        });
+        assert!(matches!(result, Some(Err(ref message)) if message.contains("changed")));
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
+        assert!(!doc.replace_running());
+    }
+
+    #[test]
+    fn replace_progress_updates_tuple_and_tail_is_disabled() {
+        let mut doc = seeded_doc(b"foo");
+        doc.tail = true;
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+                .unwrap_err()
+                .contains("tail")
+        );
+
+        doc.tail = false;
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        assert!(
+            doc.handle_replace_msg(ReplaceMsg::Progress {
+                generation,
+                scanned: 1,
+                total: 2,
+                matches: 1,
+            })
+            .is_none()
+        );
+        assert_eq!(doc.replace_progress, Some((1, 2, 1)));
+        assert_eq!(doc.replace_saving_label.as_deref(), Some("Replacing 50%"));
+    }
+
+    #[test]
+    fn replace_plan_counts_three_and_accepts_unordered_spans() {
+        let mut doc = seeded_doc(b"foo foo foo");
+        let plan = replace_plan(vec![(8..11, b"bar"), (0..3, b"bar"), (4..7, b"bar")]);
+        let summary = doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(summary.count, 3);
+        assert_eq!(summary.first_offset, Some(0));
+        assert_eq!(summary.byte_delta, 0);
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"bar bar bar"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo foo foo"
+        );
+    }
+
+    #[test]
+    fn cancelled_done_does_not_apply_a_plan() {
+        let mut doc = seeded_doc(b"foo");
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        doc.cancel_replace_all();
+        let result = doc.handle_replace_msg(ReplaceMsg::Done {
+            generation,
+            plan: replace_plan(vec![(0..3, b"bar")]),
+        });
+        assert!(result.is_none());
+        assert_eq!(read_clamped(&doc.buffer, 0, 3).unwrap(), b"foo");
+        assert!(!doc.replace_running());
+    }
+
+    #[test]
+    fn group_undo_after_length_changes_journals_inverses_and_replays() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("grp.txt", b"foo foo");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+
+        // Leave the document dirty before Replace All so undoing the group does
+        // not return to the clean baseline (and must retain inverse records).
+        doc.apply_edit(doc.len()..doc.len(), b"!", EditOrigin::Text, false)
+            .unwrap();
+        let plan = replace_plan(vec![(0..3, b"longer"), (4..7, b"x")]);
+        doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"longer x!"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo foo!"
+        );
+        assert!(doc.is_dirty());
+
+        let records = scan_journals(jdir.path())[0].records.clone();
+        assert_eq!(records.len(), 5, "append, two spans, two inverses");
+        let jdir2 = TempDir::new();
+        let opened2 = open_blocking(&path).unwrap();
+        let mut recovered = Doc::new(opened2, 2, Box::new(|| {}));
+        attach_test_journal(&mut recovered, jdir2.path());
+        assert_eq!(recovered.replay_journal(&records), 5);
+        assert_eq!(
+            read_clamped(&recovered.buffer, 0, recovered.len() as usize).unwrap(),
+            b"foo foo!"
+        );
+    }
+
+    struct FailAfter {
+        data: Vec<u8>,
+        reads: std::sync::atomic::AtomicU64,
+        fail_after: u64,
+    }
+
+    impl TextSource for FailAfter {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            let n = self
+                .reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n >= self.fail_after {
+                return Err(SourceError::Changed);
+            }
+            let end = start + buf.len() as u64;
+            if end > self.len() {
+                return Err(SourceError::Changed);
+            }
+            buf.copy_from_slice(&self.data[start as usize..end as usize]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn replace_preflight_prevents_partial_application_on_read_failure() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        let source = std::sync::Arc::new(FailAfter {
+            data: b"foo foo".to_vec(),
+            reads: std::sync::atomic::AtomicU64::new(0),
+            fail_after: 1,
+        });
+        doc.buffer = PieceTable::from_source(source);
+        doc.undo.clear(doc.buffer.version());
+        let version = doc.buffer.version();
+        let plan = replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]);
+        assert!(doc.apply_replace_plan(&plan).is_err());
+        assert_eq!(doc.buffer.version(), version);
+        assert_eq!(doc.undo.undo_len(), 0);
+    }
+
+    #[test]
+    fn zero_width_replace_all_applies_and_undoes() {
+        let mut doc = seeded_doc(b"foo\nbar");
+        let query = CompiledQuery::new(
+            "(?m)^",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: true,
+            },
+        )
+        .unwrap();
+        let plan = crate::replace::build_replace_plan(
+            &doc.buffer,
+            Encoding::Utf8,
+            false,
+            &query,
+            "> ",
+            ScanConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(plan.spans.len(), 2);
+        assert_eq!(plan.spans[0].range, 0..0);
+        assert_eq!(plan.spans[1].range, 4..4);
+        doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"> foo\n> bar"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo\nbar"
+        );
+    }
+
+    #[test]
+    fn utf16_replace_all_keeps_document_bytes_and_undoes() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.encoding = Encoding::Utf16Le;
+        let seed = Encoding::Utf16Le.encode_text("foo 日本");
+        doc.apply_edit(0..0, &seed, EditOrigin::Text, false)
+            .unwrap();
+        doc.undo.clear(doc.buffer.version());
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        let plan = crate::replace::build_replace_plan(
+            &doc.buffer,
+            Encoding::Utf16Le,
+            false,
+            &query,
+            "日本",
+            ScanConfig::default(),
+            &std::sync::atomic::AtomicBool::new(false),
+            &mut |_, _, _| {},
+        )
+        .unwrap();
+        assert_eq!(plan.spans.len(), 1);
+        doc.apply_replace_plan(&plan).unwrap();
+        let expected = [0xE5, 0x65, 0x2C, 0x67, 0x20, 0x00, 0xE5, 0x65, 0x2C, 0x67];
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            expected
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            seed
+        );
+    }
+
+    #[test]
+    fn tail_toggled_while_running_discards_done() {
+        let mut doc = seeded_doc(b"foo");
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        doc.tail = true;
+        let result = doc.handle_replace_msg(ReplaceMsg::Done {
+            generation,
+            plan: replace_plan(vec![(0..3, b"bar")]),
+        });
+        assert!(matches!(result, Some(Err(ref message)) if message.contains("tail")));
+        assert_eq!(read_clamped(&doc.buffer, 0, 3).unwrap(), b"foo");
+        assert!(!doc.replace_running());
     }
 }

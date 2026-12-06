@@ -385,7 +385,7 @@ pub fn scan(
     on_match: &mut dyn FnMut(SearchMatch, &str),
 ) -> Result<ScanOutcome, SourceError> {
     let mut noop = |_scanned: u64, _total: u64, _matches: u64, _truncated: bool| {};
-    scan_impl(
+    scan_with_progress(
         source,
         encoding,
         query,
@@ -394,6 +394,31 @@ pub fn scan(
         cancel,
         on_match,
         &mut noop,
+    )
+}
+
+/// Like [`scan`], but reports `(scanned, total, matches, truncated)` after every
+/// window. The callback may set `cancel` to stop at the next window boundary.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_with_progress(
+    source: &dyn TextSource,
+    encoding: Encoding,
+    query: &CompiledQuery,
+    config: ScanConfig,
+    max_results: usize,
+    cancel: &AtomicBool,
+    on_match: &mut dyn FnMut(SearchMatch, &str),
+    on_progress: &mut dyn FnMut(u64, u64, u64, bool),
+) -> Result<ScanOutcome, SourceError> {
+    scan_impl(
+        source,
+        encoding,
+        query,
+        config,
+        max_results,
+        cancel,
+        on_match,
+        on_progress,
     )
 }
 
