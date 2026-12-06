@@ -32,6 +32,8 @@ pub const DEFAULT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 /// Hard cap on the decoded overlap kept between windows.
 pub const MAX_OVERLAP_BYTES: usize = 64 * 1024;
+/// Hard cap on decoded text retained while one regex match crosses windows.
+pub const MAX_DEFERRED_BYTES: usize = MAX_CHUNK_BYTES + MAX_OVERLAP_BYTES;
 /// Decoded bytes between two offset checkpoints.
 pub const CHECKPOINT_BYTES: usize = 1024;
 /// Default stored-result cap used by the UI (SRCH-03 support).
@@ -252,7 +254,9 @@ impl ScanConfig {
 
     fn normalized(self) -> Self {
         Self {
-            chunk_bytes: self.chunk_bytes.clamp(1, MAX_CHUNK_BYTES),
+            // Four bytes is the longest UTF-8/legacy code point; smaller windows
+            // could split a character and make the next window start mid-unit.
+            chunk_bytes: self.chunk_bytes.clamp(4, MAX_CHUNK_BYTES),
             overlap_bytes: self.overlap_bytes.min(MAX_OVERLAP_BYTES),
             has_bom: self.has_bom,
         }
@@ -283,6 +287,12 @@ pub struct ScanOutcome {
     pub cancelled: bool,
     /// Matches that could not be mapped back to file offsets and were skipped.
     pub unmapped: u64,
+    /// True when scanning stopped because one regex match exceeded
+    /// [`MAX_DEFERRED_BYTES`] and could not be retained safely.
+    pub oversized: bool,
+    /// Raw windows dropped because they contained bytes that did not decode
+    /// exactly; matches inside those windows are not reported.
+    pub undecodable_windows: u64,
 }
 
 /// One message from a search worker to the UI.
@@ -319,8 +329,8 @@ pub enum SearchMsg {
 /// without joining the UI thread.
 pub struct SearchJob {
     pub generation: u64,
-    cancel: Arc<AtomicBool>,
-    rx: Receiver<SearchMsg>,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Receiver<SearchMsg>,
     handle: JoinHandle<()>,
 }
 
@@ -398,10 +408,13 @@ fn scan_impl(
     } else {
         0
     };
-    // Regex matches can be arbitrarily long; overlap is capped at 64 KiB.
-    let overlap = config
-        .overlap_bytes
-        .min(query.max_match_hint().unwrap_or(MAX_OVERLAP_BYTES));
+    // A literal must keep at least one full pattern of overlap; regex matches
+    // get the full 64 KiB so ordinary multi-window matches are not deferred.
+    let min_overlap = query
+        .max_match_hint()
+        .unwrap_or(MAX_OVERLAP_BYTES)
+        .min(MAX_OVERLAP_BYTES);
+    let overlap = config.overlap_bytes.max(min_overlap);
 
     let mut out = ScanOutcome {
         total,
@@ -413,6 +426,7 @@ fn scan_impl(
     // (decoded byte offset, raw file offset) at a decoder-safe boundary.
     let mut checkpoints: Vec<(u64, u64)> = vec![(0, bom)];
     let mut next_start = 0u64;
+    let mut deferred = false;
 
     while raw_pos < total {
         if cancel.load(Ordering::Relaxed) {
@@ -431,13 +445,37 @@ fn scan_impl(
                 want = (remaining as usize).min(2);
             }
         }
-        let raw = read_clamped(source, raw_pos, want)?;
+        let raw_start = raw_pos;
+        let raw = read_clamped(source, raw_start, want)?;
         if raw.is_empty() {
             break;
         }
-        let last = raw_pos + raw.len() as u64 >= total;
-        let (text, consumed) = decode_window(encoding, &raw, last);
+        let last = raw_start + raw.len() as u64 >= total;
+        let (text, consumed, exact) = decode_window(encoding, &raw, last);
         if consumed == 0 {
+            break;
+        }
+        raw_pos += consumed as u64;
+
+        if !exact {
+            // Never map through undecodable bytes: a replacement character can
+            // re-encode to a different length and shift every later offset.
+            // Drop the window and restart mapping at the next raw boundary.
+            out.undecodable_windows += 1;
+            buffer.clear();
+            buffer_start = 0;
+            checkpoints.clear();
+            checkpoints.push((0, raw_pos));
+            next_start = 0;
+            deferred = false;
+            on_progress(raw_pos, total, out.matches, out.truncated);
+            continue;
+        }
+
+        // A pending regex match that already fills the deferred budget cannot
+        // be completed without retaining an unbounded amount of text.
+        if deferred && buffer.len() + text.len() > MAX_DEFERRED_BYTES {
+            out.oversized = true;
             break;
         }
 
@@ -446,12 +484,11 @@ fn scan_impl(
             &mut checkpoints,
             &text,
             encoding,
-            raw_pos,
+            raw_start,
             chunk_decoded_start,
             consumed,
         );
         buffer.push_str(&text);
-        raw_pos += consumed as u64;
 
         let buffer_end = buffer_start + buffer.len() as u64;
         let safe_end = if last {
@@ -460,7 +497,7 @@ fn scan_impl(
             buffer_end.saturating_sub(overlap as u64)
         };
 
-        let mut deferred = false;
+        deferred = false;
         if safe_end > next_start {
             let from_global = next_start.max(buffer_start);
             let mut local = usize::try_from(from_global - buffer_start).unwrap_or(0);
@@ -483,16 +520,18 @@ fn scan_impl(
                 }
 
                 out.matches += 1;
-                match map_range(encoding, total, buffer_start, &buffer, &checkpoints, s, e) {
-                    Some((start, end)) => {
-                        if out.stored < max_results as u64 {
+                if out.stored >= max_results as u64 {
+                    // Count matches past the cap without paying for offset
+                    // mapping or retaining the matched text.
+                    out.truncated = true;
+                } else {
+                    match map_range(encoding, total, buffer_start, &buffer, &checkpoints, s, e) {
+                        Some((start, end)) => {
                             on_match(SearchMatch { start, end }, &buffer[s..e]);
                             out.stored += 1;
-                        } else {
-                            out.truncated = true;
                         }
+                        None => out.unmapped += 1,
                     }
-                    None => out.unmapped += 1,
                 }
 
                 next_start = abs_e;
@@ -514,6 +553,11 @@ fn scan_impl(
         // it stays at the first unprocessed match start.
         if !deferred && next_start < safe_end {
             next_start = safe_end;
+        }
+
+        if deferred && buffer.len() >= MAX_DEFERRED_BYTES {
+            out.oversized = true;
+            break;
         }
 
         if !last && safe_end > buffer_start {
@@ -619,6 +663,17 @@ pub fn spawn_search(
                     matches: outcome.matches,
                 },
             ),
+            Ok(outcome) if outcome.oversized => send(
+                &tx,
+                notify.as_ref(),
+                SearchMsg::Error {
+                    generation,
+                    message: format!(
+                        "search stopped: a single match exceeds the {} MiB buffer limit",
+                        MAX_DEFERRED_BYTES / (1024 * 1024)
+                    ),
+                },
+            ),
             Ok(outcome) => send(
                 &tx,
                 notify.as_ref(),
@@ -665,14 +720,16 @@ fn bom_len(encoding: Encoding) -> u64 {
 /// Decodes one raw window, backing up to a character boundary when possible so
 /// the next window starts on a complete character. The returned count is the
 /// raw bytes consumed; it may be smaller than `raw.len()`.
-fn decode_window(encoding: Encoding, raw: &[u8], last: bool) -> (String, usize) {
+fn decode_window(encoding: Encoding, raw: &[u8], last: bool) -> (String, usize, bool) {
     let desired = raw.len();
     if desired == 0 {
-        return (String::new(), 0);
+        return (String::new(), 0, true);
     }
     if last {
-        let (text, _) = encoding.encoding_rs().decode_without_bom_handling(raw);
-        return (text.into_owned(), desired);
+        let (text, had_errors) = encoding.encoding_rs().decode_without_bom_handling(raw);
+        let text = text.into_owned();
+        let exact = !had_errors && encoded_len(encoding, &text) == desired;
+        return (text, desired, exact);
     }
 
     // A UTF-16 chunk must end on a code-unit boundary.
@@ -682,15 +739,15 @@ fn decode_window(encoding: Encoding, raw: &[u8], last: bool) -> (String, usize) 
             continue;
         }
         if let Some(text) = decode_exact(encoding, &raw[..end]) {
-            return (text, end);
+            return (text, end, true);
         }
     }
 
-    // Invalid or truncated data: decode best-effort and advance by the whole
-    // window. The next window starts after it; mapping may be approximate only
-    // for content that was already undecodable.
+    // Invalid or truncated data: decode best-effort so the caller can count and
+    // drop the window, then resume at the next raw boundary. Never map through
+    // it, because replacement characters can re-encode to a different length.
     let (text, _) = encoding.encoding_rs().decode_without_bom_handling(raw);
-    (text.into_owned(), desired)
+    (text.into_owned(), desired, false)
 }
 
 /// Decodes `raw` only if it is complete and round-trips to the same byte length.
@@ -716,25 +773,12 @@ fn encoded_len(encoding: Encoding, text: &str) -> usize {
     }
 }
 
-/// Encoded byte length of one decoded character.
-fn encoded_char_len(encoding: Encoding, c: char) -> usize {
-    match encoding {
-        Encoding::Utf8 => c.len_utf8(),
-        Encoding::Utf16Le | Encoding::Utf16Be => c.len_utf16() * 2,
-        Encoding::Latin1 => 1,
-        _ => {
-            let mut buf = [0u8; 4];
-            encoding
-                .encoding_rs()
-                .encode(c.encode_utf8(&mut buf))
-                .0
-                .len()
-        }
-    }
-}
-
 /// Appends checkpoints for one decoded chunk. `raw_start` and
 /// `chunk_decoded_start` are absolute file/decoded offsets.
+///
+/// Checkpoint raw offsets are computed by encoding one 1 KiB decoded segment at
+/// a time, not one character at a time: a multi-GB legacy file would otherwise
+/// make billions of encoder calls while searching.
 fn append_checkpoints(
     checkpoints: &mut Vec<(u64, u64)>,
     text: &str,
@@ -746,15 +790,17 @@ fn append_checkpoints(
     if text.is_empty() {
         return;
     }
-    let mut decoded = 0u64;
+    let mut last_decoded = 0usize;
+    let mut last_local = 0usize;
     let mut raw = 0u64;
-    let mut last_checkpoint = 0u64;
-    for c in text.chars() {
-        decoded += c.len_utf8() as u64;
-        raw += encoded_char_len(encoding, c) as u64;
-        if decoded - last_checkpoint >= CHECKPOINT_BYTES as u64 {
-            checkpoints.push((chunk_decoded_start + decoded, raw_start + raw));
-            last_checkpoint = decoded;
+    for (index, c) in text.char_indices() {
+        let decoded = index + c.len_utf8();
+        if decoded - last_decoded >= CHECKPOINT_BYTES {
+            let segment = &text[last_local..decoded];
+            raw += encoded_len(encoding, segment) as u64;
+            checkpoints.push((chunk_decoded_start + decoded as u64, raw_start + raw));
+            last_decoded = decoded;
+            last_local = decoded;
         }
     }
     let end_decoded = chunk_decoded_start + text.len() as u64;
@@ -1075,6 +1121,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_overlap_is_raised_for_boundary_matches() {
+        let (out, matches) = collect(b"xxNEEDLEyy", Encoding::Utf8, "NEEDLE", 4, 0, 100, false);
+        assert_eq!(out.matches, 1);
+        assert_eq!(matches.len(), 1);
+        assert_eq!((matches[0].0, matches[0].1), (2, 8));
+    }
+
+    #[test]
+    fn sub_character_chunk_requests_are_raised_to_a_safe_window() {
+        let mut data = vec![0xFF, 0xFE];
+        data.extend_from_slice(&encode_with(Encoding::Utf16Le, "あ日本語"));
+        let (out, matches) = collect(&data, Encoding::Utf16Le, "日本", 1, 0, 100, true);
+        assert_eq!(out.matches, 1);
+        assert_eq!(matches.len(), 1);
+        assert_raw_slice(&data, Encoding::Utf16Le, matches[0].0, matches[0].1, "日本");
+    }
+
+    #[test]
     fn overlapping_windows_do_not_duplicate_matches() {
         let data = b"needle--needle--needle--needle";
         let (out, matches) = collect(data, Encoding::Utf8, "needle", 16, 8, 100, false);
@@ -1156,7 +1220,7 @@ mod tests {
 
     #[test]
     fn regex_match_longer_than_overlap_survives_many_windows() {
-        let source = MemSource::new(vec![b'a'; 200]);
+        let source = MemSource::new(vec![b'a'; 100 * 1024]);
         let q = query(
             "a+",
             SearchOptions {
@@ -1171,14 +1235,14 @@ mod tests {
             &source,
             Encoding::Utf8,
             &q,
-            ScanConfig::for_tests(16, 1),
+            ScanConfig::for_tests(8 * 1024, 1),
             10,
             &cancel,
             &mut |m, text| found.push((m.start, m.end, text.len())),
         )
         .unwrap();
         assert_eq!(out.matches, 1);
-        assert_eq!(found, vec![(0, 200, 200)]);
+        assert_eq!(found, vec![(0, 100 * 1024, 100 * 1024)]);
     }
 
     #[test]
@@ -1197,6 +1261,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = 0usize;
         let mut batches = 0usize;
+        let mut saw_progress = false;
         let mut done = None;
         while Instant::now() < deadline {
             match job.try_recv() {
@@ -1208,7 +1273,17 @@ mod tests {
                     received += matches.len();
                     batches += 1;
                 }
-                Ok(SearchMsg::Progress { generation, .. }) => assert_eq!(generation, 9),
+                Ok(SearchMsg::Progress {
+                    generation,
+                    scanned,
+                    total,
+                    ..
+                }) => {
+                    assert_eq!(generation, 9);
+                    assert!(scanned <= total);
+                    assert_eq!(total, 1200);
+                    saw_progress = true;
+                }
                 Ok(SearchMsg::Done {
                     generation,
                     matches,
@@ -1229,6 +1304,246 @@ mod tests {
         assert_eq!(done, Some((9, 600, 600, false)));
         assert_eq!(received, 600);
         assert_eq!(batches, 2, "512 + 88 matches in two batches");
+        assert!(saw_progress, "worker must report progress");
+    }
+
+    #[test]
+    fn worker_reports_truncated_done() {
+        let source = Arc::new(MemSource::new(b"a ".repeat(600)));
+        let job = spawn_search(
+            10,
+            source,
+            Encoding::Utf8,
+            literal("a"),
+            10,
+            ScanConfig::for_tests(64, 8),
+            Box::new(|| {}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = 0usize;
+        let mut done = None;
+        while Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(SearchMsg::Batch { matches, .. }) => received += matches.len(),
+                Ok(SearchMsg::Done {
+                    matches,
+                    stored,
+                    truncated,
+                    ..
+                }) => {
+                    done = Some((matches, stored, truncated));
+                    break;
+                }
+                Ok(SearchMsg::Progress { .. }) => {}
+                Ok(SearchMsg::Cancelled { .. }) | Ok(SearchMsg::Error { .. }) => {
+                    panic!("worker failed")
+                }
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+
+        assert_eq!(done, Some((600, 10, true)));
+        assert_eq!(received, 10);
+    }
+
+    struct SlowSource(Vec<u8>);
+
+    impl TextSource for SlowSource {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            std::thread::sleep(Duration::from_millis(20));
+            let end = start + buf.len() as u64;
+            if end > self.len() {
+                return Err(SourceError::Changed);
+            }
+            buf.copy_from_slice(&self.0[start as usize..end as usize]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn worker_reports_cancellation() {
+        let job = spawn_search(
+            11,
+            Arc::new(SlowSource(vec![b'a'; 1024])),
+            Encoding::Utf8,
+            literal("a"),
+            1000,
+            ScanConfig::for_tests(32, 8),
+            Box::new(|| {}),
+        );
+        job.cancel();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut cancelled = None;
+        while Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(SearchMsg::Cancelled { matches, .. }) => {
+                    cancelled = Some(matches);
+                    break;
+                }
+                Ok(SearchMsg::Batch { .. }) | Ok(SearchMsg::Progress { .. }) => {}
+                Ok(SearchMsg::Done { .. }) | Ok(SearchMsg::Error { .. }) => {
+                    panic!("worker did not cancel")
+                }
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        assert_eq!(cancelled, Some(0));
+    }
+
+    struct FailingSource;
+
+    impl TextSource for FailingSource {
+        fn len(&self) -> u64 {
+            100
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, _start: u64, _buf: &mut [u8]) -> Result<(), SourceError> {
+            Err(SourceError::Changed)
+        }
+    }
+
+    #[test]
+    fn worker_reports_read_error() {
+        let job = spawn_search(
+            12,
+            Arc::new(FailingSource),
+            Encoding::Utf8,
+            literal("a"),
+            10,
+            ScanConfig::default(),
+            Box::new(|| {}),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut error = None;
+        while Instant::now() < deadline {
+            match job.try_recv() {
+                Ok(SearchMsg::Error { message, .. }) => {
+                    error = Some(message);
+                    break;
+                }
+                Ok(SearchMsg::Batch { .. } | SearchMsg::Progress { .. }) => {}
+                Ok(SearchMsg::Done { .. } | SearchMsg::Cancelled { .. }) => {
+                    panic!("worker did not report the read error")
+                }
+                Err(TryRecvError::Empty) => std::thread::sleep(Duration::from_millis(1)),
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+        assert!(error.is_some_and(|m| !m.is_empty()));
+    }
+
+    struct RecordingSource {
+        data: Vec<u8>,
+        max_read: AtomicU64,
+        reads: AtomicU64,
+    }
+
+    impl TextSource for RecordingSource {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            let end = start + buf.len() as u64;
+            if end > self.len() {
+                return Err(SourceError::Changed);
+            }
+            buf.copy_from_slice(&self.data[start as usize..end as usize]);
+            self.max_read.fetch_max(buf.len() as u64, Ordering::Relaxed);
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reads_are_positional_and_bounded_by_chunk() {
+        let source = RecordingSource {
+            data: vec![b'a'; 1000],
+            max_read: AtomicU64::new(0),
+            reads: AtomicU64::new(0),
+        };
+        let q = literal("a");
+        let cancel = AtomicBool::new(false);
+        scan(
+            &source,
+            Encoding::Utf8,
+            &q,
+            ScanConfig::for_tests(32, 8),
+            1000,
+            &cancel,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert!(source.reads.load(Ordering::Relaxed) > 1);
+        assert!(
+            source.max_read.load(Ordering::Relaxed) <= 32,
+            "a read exceeded the configured chunk"
+        );
+    }
+
+    #[test]
+    fn oversized_regex_match_stops_scan_without_growing_forever() {
+        let source = MemSource::new(vec![b'a'; MAX_DEFERRED_BYTES + 2 * 1024 * 1024]);
+        let q = query(
+            "a+",
+            SearchOptions {
+                regex: true,
+                case_sensitive: true,
+                ..SearchOptions::default()
+            },
+        );
+        let cancel = AtomicBool::new(false);
+        let mut matched = 0u64;
+        let out = scan(
+            &source,
+            Encoding::Utf8,
+            &q,
+            ScanConfig::for_tests(1024 * 1024, 1),
+            MAX_RESULTS,
+            &cancel,
+            &mut |_, _| matched += 1,
+        )
+        .unwrap();
+        assert!(out.oversized);
+        assert_eq!(matched, 0);
+        assert_eq!(out.stored, 0);
+        assert!(out.scanned < out.total);
+        assert!(out.scanned <= (MAX_DEFERRED_BYTES + 1024 * 1024) as u64);
+    }
+
+    #[test]
+    fn invalid_shift_jis_window_is_skipped_without_offset_drift() {
+        let mut data = b"\x81 ".to_vec();
+        data.extend_from_slice(&encode_with(Encoding::ShiftJis, "日本語 "));
+        data.extend_from_slice(b"target");
+        let (out, matches) = collect(&data, Encoding::ShiftJis, "target", 4, 8, 100, false);
+        assert!(out.undecodable_windows > 0);
+        assert_eq!(out.matches, 1);
+        assert_eq!(matches.len(), 1);
+        let (start, end, matched) = &matches[0];
+        assert_eq!(matched, "target");
+        assert_raw_slice(&data, Encoding::ShiftJis, *start, *end, "target");
     }
 
     #[test]
