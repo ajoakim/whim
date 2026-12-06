@@ -50,11 +50,11 @@ Requirements for initial release. Each maps to roadmap phases.
 
 ### Search (SRCH)
 
-- [ ] **SRCH-01**: User can find text (plain or regex, case/whole-word options) in files of any size, with progress and cancel
+- [x] **SRCH-01**: User can find text (plain or regex, case/whole-word options) in files of any size, with progress and cancel
 - [ ] **SRCH-02**: User can find next/previous match from the cursor
 - [ ] **SRCH-03**: User sees all matches streaming into a clickable results list while the search runs
 - [ ] **SRCH-04**: User can replace the current match and replace all (replace-all streams on huge files and is one undo step)
-- [ ] **SRCH-05**: Search works correctly in the file's encoding (including UTF-16 and legacy encodings)
+- [x] **SRCH-05**: Search works correctly in the file's encoding (including UTF-16 and legacy encodings)
 
 ### Hex (HEX)
 
@@ -216,6 +216,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 **Coverage:**
 - v1 requirements: 62 total
 - Mapped to phases: 62
+- Phase 6 plans: 6 created
 - Unmapped: 0 ✓
 
 ---

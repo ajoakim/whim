@@ -135,8 +135,16 @@ Plans:
   3. User can find next/previous from the cursor, and matches are correct in the file's encoding including UTF-16 and legacy encodings and across chunk boundaries
   4. User can replace the current match or replace all; replace-all streams on huge files and is one undo step
   5. User can turn on tail mode and see new lines appear and auto-scroll as the file grows
-**Plans**: TBD
+**Plans**: 6 plans
 **UI hint**: yes
+
+Plans:
+- [x] 06-01-PLAN.md — Search engine: regex dep, literal/regex query compile with case/whole-word, chunked scanner with cancel/progress/result cap, encoding-aware offset map
+- [ ] 06-02-PLAN.md — Replace transaction: grouped undo, streaming replace planner with `$1` expansion, one-undo batch apply, cancellable replace job
+- [ ] 06-03-PLAN.md — Bottom search panel: per-tab state, streaming results, virtualized clickable list, app wiring, Ctrl+H remap
+- [ ] 06-04-PLAN.md — Navigation & replace UI: F3/Shift+F3 wrap, replace-current, Replace All wiring, result offset maintenance
+- [ ] 06-05-PLAN.md — Tail mode: per-tab 250 ms follow, bounded append, Follow chip, read-only gating, truncation handoff to Phase 5
+- [ ] 06-06-PLAN.md — Verification & UAT: cross-module integration suite, manual checklist, footprint measurement, 06-VERIFICATION.md
 
 ### Phase 7: Syntax Highlighting & Markdown
 **Goal**: User gets colored code and a safe rendered Markdown view without any cost on huge files
@@ -171,6 +179,8 @@ Plans:
 **Execution Order:**
 Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Phase 7 depends only on Phase 2 and may slip without blocking others)
 
+**Phase 6 Status**: 🔄 Executing (06-01 complete; 5 plans remaining)
+
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
 | 1. Toolkit & Footprint Gate | 5/5 | Complete    | 2026-11-01 |
@@ -178,6 +188,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
 | 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete   | 2026-12-05 |
-| 6. Search, Replace & Tail | 0/TBD | Not started | - |
+| 6. Search, Replace & Tail | 1/6 | Executing | - |
 | 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
 | 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |

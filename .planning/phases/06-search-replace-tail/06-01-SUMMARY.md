@@ -46,14 +46,14 @@ requirements-completed: [SRCH-01, SRCH-05]
 duration: ~60min (across executor sessions)
 completed: 2026-12-06
 status: complete
-commits: 2
+commits: 3
 plan_head_before: 4f301f5
-plan_head_after: ad6fc48
+plan_head_after: c57d09b
 ---
 
 # Phase 6 Plan 01: Streaming Search Engine Summary
 
-**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. Undecodable windows and oversized regex matches are bounded rather than approximated. 34 search tests and the full 279-unit/16-integration suite pass; clippy and fmt are clean.**
+**A cancellable, chunked search engine now compiles literal and Rust-regex queries, streams matches from any `TextSource`, caps stored results at 50,000 while counting all matches, and maps results back to exact file bytes for UTF-8, UTF-16 LE/BE, Shift-JIS, GBK and Latin-1. Window seams keep regex/word context, undecodable bytes trigger a bounded retry rather than wrong offsets, and oversized regex matches stop safely. 37 search tests and the full 282-unit/16-integration suite pass; clippy and fmt are clean.**
 
 ## Performance
 
@@ -79,6 +79,10 @@ plan_head_after: ad6fc48
   below the requested window size, never a whole-file load. A 100 KiB regex match longer than the
   64 KiB overlap is retained across many 8 KiB windows and found once at EOF; a match larger than
   the deferred cap stops the scan instead of growing without bound.
+- Window seams retain one decoded character of left context, so whole-word and `^`/`\A` anchors are
+  not evaluated as if every trimmed window were a new file. Undecodable windows reset behind a
+  non-word sentinel and retry with exponential byte skips, preserving valid matches later in the
+  same read.
 - `ScanOutcome` reports `scanned`, `total`, `matches`, `stored`, `truncated`, `cancelled`,
   `unmapped`, `oversized`, and `undecodable_windows` (failures are skipped, never panics).
 
@@ -89,6 +93,9 @@ plan_head_after: ad6fc48
 2. **Audit fixes: bounded memory, exact-only windows, segment checkpoints, cap short-circuit** —
    `ad6fc48` (fix)
    - `src/search.rs` plus worker/config-edge regressions
+3. **Audit fixes: seam left context, character-boundary safe_end, invalid-window retry** —
+   `c57d09b` (fix)
+   - `src/search.rs` plus seam/reset/same-window-invalid regressions
 
 Task 1's regex dependency and `pub mod search;` were already present in the working tree and are
 included in the first commit. The plan summary itself is committed separately as planning metadata.
@@ -97,8 +104,8 @@ included in the first commit. The plan summary itself is committed separately as
 
 | Check | Result |
 |-------|--------|
-| `cargo test -p whim --lib search::` | **34 passed**, 0 failed |
-| `cargo test --workspace` | **279 unit + 16 integration + 23 xtask**, 0 failed |
+| `cargo test -p whim --lib search::` | **37 passed**, 0 failed |
+| `cargo test --workspace` | **282 unit + 16 integration + 23 xtask**, 0 failed |
 | `cargo clippy -p whim --all-targets -- -D warnings` | clean |
 | `cargo fmt --check` | clean |
 | MemSource read bound | passes (`bytes_read <= len + overlap * windows`) |
@@ -178,17 +185,34 @@ for 06-06 UAT.
   - The stored cap is checked before `map_range`/`on_match`; past-cap matches only increment counts.
   - Effective overlap is at least one literal pattern (or 64 KiB for regex); effective windows are
     at least 4 bytes and even for UTF-16.
-- **Verification:** 34 search tests, including invalid Shift-JIS reset, oversized stop, zero-overlap,
-  sub-character UTF-16 window, per-read bound, worker cancellation/error/truncation/progress; full
-  suite green. Commit `ad6fc48`.
+- **Verification:** 34 search tests after the first pass, including invalid Shift-JIS reset,
+  oversized stop, zero-overlap, sub-character UTF-16 window, per-read bound, worker
+  cancellation/error/truncation/progress; full suite green. Commit `ad6fc48`.
+
+### 8. [Second audit] Window seams lost left context; invalid bytes dropped valid text
+
+- **Found during:** second independent audit.
+- **Issue:** trimming could start the buffer exactly at `next_start`, so `\b`/`^` evaluated against an
+  artificial start and whole-word searches could false-match at a chunk seam. `safe_end` could also
+  land mid-character. Separately, one undecodable byte discarded an entire 4 MiB window, losing
+  valid matches later in it, and post-invalid resets looked like file starts.
+- **Fix:** retain one decoded character before every resumed scan; floor `safe_end` to a character
+  boundary; prepend a non-word, non-newline sentinel after an undecodable window and search after
+  it; retry the same raw region with exponentially growing 1/2-byte steps so valid text after the
+  bad run is still scanned. `scanned` remains monotonic across retries.
+- **Verification:** `seam_keeps_context_for_whole_word_and_start_anchor`,
+  `reset_after_invalid_window_keeps_anchor_context`,
+  `invalid_prefix_retries_and_finds_a_later_same_window_match`; 37 search tests, full suite green.
+  Commit `c57d09b`.
 
 ## Known Limitations
 
 - A regex match larger than 8 MiB + 64 KiB stops the scan with a visible `SearchMsg::Error`; results
   streamed before it remain valid. This is deliberate: the alternative is retaining an unbounded
   match. Replace All's `usize::MAX` cap inherits the limit.
-- Windows containing undecodable bytes are skipped rather than searched approximately; matches that
-  begin or end inside such a window are not reported. `undecodable_windows` records the count.
+- Undecodable bytes are never mapped approximately. The scanner retries forward with exponentially
+  growing byte skips, so matches after a bad run are still found; a few valid bytes before the
+  recovery point may be skipped, and `undecodable_windows` records retries.
 - Mapping windows are 1 KiB of decoded text; each stored match re-encodes at most that interval.
   No match is mapped through an inexact window.
 - The 200 MB sparse progress/cancel smoke and all UI-facing behavior are deferred to 06-03/06-06.
@@ -208,9 +232,9 @@ for 06-06 UAT.
 ## Self-Check: PASSED
 
 - Files verified: `src/search.rs`, `Cargo.toml`, `Cargo.lock`, `src/lib.rs`
-- Commits verified: `087358d` (engine) and `ad6fc48` (audit fixes)
-- `cargo test -p whim --lib search::`: 34 passed
-- `cargo test --workspace`: 279 unit + 16 integration + 23 xtask passed
+- Commits verified: `087358d` (engine), `ad6fc48` and `c57d09b` (audit fixes)
+- `cargo test -p whim --lib search::`: 37 passed
+- `cargo test --workspace`: 282 unit + 16 integration + 23 xtask passed
 - `cargo clippy -p whim --all-targets -- -D warnings`: clean
 - `cargo fmt --check`: clean
 
