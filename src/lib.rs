@@ -22,6 +22,7 @@ pub mod open;
 pub mod piecetable;
 pub mod save;
 pub mod scroll;
+pub mod search;
 pub mod selection;
 pub mod source;
 pub mod status;
