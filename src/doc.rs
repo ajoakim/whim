@@ -2804,4 +2804,48 @@ mod tests {
         assert_eq!(read_clamped(&doc.buffer, 0, 3).unwrap(), b"foo");
         assert!(!doc.replace_running());
     }
+
+    #[test]
+    fn three_length_changing_spans_undo_and_redo_in_offset_order() {
+        let mut doc = seeded_doc(b"aXbXcXd");
+        let plan = replace_plan(vec![(5..6, b""), (1..2, b"LONG"), (3..4, b"Y")]);
+        let summary = doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(summary.count, 3);
+        assert_eq!(summary.byte_delta, 2);
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"aLONGbYcd"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"aXbXcXd"
+        );
+        assert!(doc.redo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"aLONGbYcd"
+        );
+    }
+
+    #[test]
+    fn zero_width_insert_combines_with_length_changing_spans() {
+        let mut doc = seeded_doc(b"foo bar");
+        let plan = replace_plan(vec![(0..0, b">> "), (0..3, b"LONG"), (4..7, b"X")]);
+        doc.apply_replace_plan(&plan).unwrap();
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b">> LONG X"
+        );
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo bar"
+        );
+        assert!(doc.redo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b">> LONG X"
+        );
+    }
 }

@@ -591,6 +591,24 @@ mod tests {
         .unwrap();
         assert_eq!(plan.spans.len(), 2);
         assert!(plan.spans.iter().all(|span| span.bytes.is_empty()));
+
+        let source = MemSource::new(b"foo\nbar\nbaz".to_vec());
+        let plan = build(
+            &source,
+            Encoding::Utf8,
+            false,
+            &query("(?m)^", true),
+            "> ",
+            ScanConfig::for_tests(8, 8),
+        )
+        .unwrap();
+        assert_eq!(
+            plan.spans
+                .iter()
+                .map(|span| span.range.clone())
+                .collect::<Vec<_>>(),
+            vec![0..0, 4..4, 8..8]
+        );
     }
 
     #[test]
