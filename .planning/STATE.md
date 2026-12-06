@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: executing
-stopped_at: Completed 05-04-PLAN.md (automated verification; manual UAT pending)
-last_updated: "2026-12-05T19:20:47.702Z"
-last_activity: 2026-12-05
+stopped_at: Completed 06-01-PLAN.md (search engine; 271 unit + 16 integration tests green)
+last_updated: "2026-12-06T08:31:13.000Z"
+last_activity: 2026-12-06
 progress:
   total_phases: 8
   completed_phases: 5
   total_plans: 34
-  completed_plans: 28
-  percent: 82
+  completed_plans: 29
+  percent: 85
 ---
 
 # Project State
@@ -21,22 +21,22 @@ progress:
 See: .planning/PROJECT.md (updated 2026-10-31)
 
 **Core value:** Any file, of any size, opens instantly and can be viewed and edited without the app ever loading the whole file into memory.
-**Current focus:** Phase 5 — Encoding, Tabs & File-Change Safety
+**Current focus:** Phase 6 — Search, Replace & Tail
 
 ## Current Position
 
-Phase: 5 (Encoding, Tabs & File-Change Safety) — EXECUTING
-Plan: 4 of 4
-Status: Automated verification complete; manual UAT pending
-Last activity: 2026-12-05 — Phase 5 plan 04 (verification) complete
+Phase: 6 (Search, Replace & Tail) — EXECUTING
+Plan: 1 of 6
+Status: 06-01 search engine complete; replace/UI/tail plans pending
+Last activity: 2026-12-06 — Phase 6 plan 01 (search engine) complete
 
-Progress: [████████░░] 82%
+Progress: [█████████░] 85%
 
 ## Performance Metrics
 
 **Velocity:**
 
-- Total plans completed: 27
+- Total plans completed: 29
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -45,6 +45,7 @@ Progress: [████████░░] 82%
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 5 | 3 | 4 | - |
+| 6 | 1 | 6 | - |
 
 **Recent Trend:**
 
@@ -72,10 +73,16 @@ Recent decisions affecting current work:
 - [Phase 5]: 05-04: tab flows validated at the per-document layer (Tab is private in app.rs); app strip/close/dialog remain covered by 05-02 unit tests + manual UAT.
 - [Phase 5]: 05-04: manual GUI UAT recorded as SKIP (automated agent) with automated proxies PASS; Phase 5 sign-off pending human UAT.
 - [Phase 5]: 05-04: idle RSS 70.4/72.3 MB is 0.6-3.3% over the 70 MB budget, documented as driver drift; size 6.40 MB and startup 241.9 ms pass.
+- [Phase 6]: 06-01 search decodes each raw window at a decoder-safe boundary instead of carrying encoder state; a 1 KiB checkpoint map plus re-encoding maps matches to exact file bytes for UTF-8, UTF-16 and legacy codecs.
+- [Phase 6]: 06-01 trims only to the first unprocessed offset while a boundary match is deferred; this keeps long regex matches alive without retaining the whole file.
 
 ### Pending Todos
 
-None yet.
+- 06-02: grouped undo + streaming Replace All planner and job
+- 06-03: bottom search panel and app wiring
+- 06-04: find next/previous and replace UI
+- 06-05: tail mode
+- 06-06: cross-module verification, footprint/UAT
 
 ### Blockers/Concerns
 
@@ -92,6 +99,6 @@ None yet.
 
 ## Session Continuity
 
-Last session: 2026-12-05T19:20:47.692Z
-Stopped at: Completed 05-04-PLAN.md (automated verification; manual UAT pending)
-Resume file: None
+Last session: 2026-12-06T08:31:13.000Z
+Stopped at: Completed 06-01-PLAN.md (search engine; 271 unit + 16 integration tests green)
+Resume file: .planning/phases/06-search-replace-tail/06-02-PLAN.md
