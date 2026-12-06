@@ -53,7 +53,7 @@ Requirements for initial release. Each maps to roadmap phases.
 - [x] **SRCH-01**: User can find text (plain or regex, case/whole-word options) in files of any size, with progress and cancel
 - [ ] **SRCH-02**: User can find next/previous match from the cursor
 - [ ] **SRCH-03**: User sees all matches streaming into a clickable results list while the search runs
-- [x] **SRCH-04**: User can replace the current match and replace all (replace-all streams on huge files and is one undo step)
+- [ ] **SRCH-04**: User can replace the current match and replace all (replace-all streams on huge files and is one undo step) — engine complete in 06-02; UI wiring in 06-04
 - [x] **SRCH-05**: Search works correctly in the file's encoding (including UTF-16 and legacy encodings)
 
 ### Hex (HEX)
@@ -193,7 +193,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SRCH-01 | Phase 6 | Complete |
 | SRCH-02 | Phase 6 | Pending |
 | SRCH-03 | Phase 6 | Pending |
-| SRCH-04 | Phase 6 | Complete |
+| SRCH-04 | Phase 6 | Engine complete (UI pending 06-04) |
 | SRCH-05 | Phase 6 | Complete |
 | OPEN-08 | Phase 6 | Pending |
 | VIEW-01 | Phase 7 | Pending |
@@ -221,4 +221,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-10-31*
-*Last updated: 2026-10-31 after roadmap creation*
+*Last updated: 2026-12-06 after Phase 6 plan 06-02*

@@ -85,6 +85,19 @@ Any file, of any size, opens instantly and can be viewed and edited without the 
 | Idle RAM = settled working set, budget 70 MB (was 60) | Isolation diagnostic: the 92.8 MB figure was a ~7 s startup transient; whim settles at 57.5-58.6 MB and bare eframe at 64 MB, so the floor is toolkit + GPU driver (user decision 2026-10-31) | Adopted |
 | egui/eframe (glow) go/no-go (Phase 1 gate) | Windows: 5.0 MB, 272 ms, 59.6 MB settled pass. macOS CI runner: settled idle RSS 102.7 MB exceeds 70 MB, so the literal rule gives NO-GO; see 01-GATE.md | ✓ GO (2026-11-01): comparable per-OS metric shows whim within 70 MB on Windows (59.9 MB) and macOS (37.6 MB phys_footprint), ~3 MB over bare eframe; egui/glow locked |
 
+## Milestones
+
+| Milestone | Goal | Status |
+|-----------|------|--------|
+| Phase 1 | Toolkit & Footprint Gate | ✅ Complete (2026-11-01) |
+| Phase 2 | Core Storage & Read-Only Viewers | ✅ Complete (2026-11-20) |
+| Phase 3 | Editing, Undo & Hex Overwrite | ✅ Complete (2026-11-20) |
+| Phase 4 | Safe Save & Recovery | ✅ Complete (2026-12-05) |
+| Phase 5 | Encoding, Tabs & File-Change Safety | ✅ Complete (2026-12-05) |
+| Phase 6 | Search, Replace & Tail | 🔄 In Progress |
+| Phase 7 | Syntax Highlighting & Markdown | ⏳ Pending |
+| Phase 8 | OS Integration, Preferences & Release | ⏳ Pending |
+
 ## Evolution
 
 This document evolves at phase transitions and milestone boundaries.

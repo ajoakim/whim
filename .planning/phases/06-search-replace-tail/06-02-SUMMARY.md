@@ -47,18 +47,19 @@ key-decisions:
   - "The worker sends Progress then Done/Cancelled/Error; cancellation during the final progress callback is rechecked before returning a plan. No plan is applied on Cancelled or Error."
   - "ReplaceError::Scan was added beyond the plan's Cancelled/Source/Encoding variants for oversized matches and rejected overlapping spans; Doc rejects invalid/out-of-range plans with SourceError::Changed."
 
-requirements-completed: [SRCH-04, SRCH-05]
+requirements-completed: [SRCH-05]
+requirements-partial: [SRCH-04]
 duration: ~2h (implementation, audits, verification)
 completed: 2026-12-06
 status: complete
-commits: 1
+commits: 2
 plan_head_before: bb9aeb5
-plan_head_after: cd71235
+plan_head_after: 4cc4dc8
 ---
 
 # Phase 6 Plan 02: Streaming Replace Transaction Summary
 
-**Replace All now streams a plan over any TextSource, expands regex captures and document-encoded replacement text, applies every span as exactly one undo transaction, and can be cancelled before commit without changing a byte. Replace-current uses the same apply-edit path. 311 unit tests, 16 integration tests and 23 xtask tests pass; clippy and fmt are clean.**
+**Replace All now streams a plan over any TextSource, expands regex captures and document-encoded replacement text, applies every span as exactly one undo transaction, and can be cancelled before commit without changing a byte. Replace-current uses the same apply-edit path. 313 unit tests, 16 integration tests and 23 xtask tests pass; clippy and fmt are clean.**
 
 ## Performance
 
@@ -82,6 +83,9 @@ plan_head_after: cd71235
 1. **Tasks 1-4: grouped undo, streaming planner, batch apply, replace lifecycle** — `cd71235` (feat)
    - `src/undo.rs`, `src/replace.rs` (new), `src/doc.rs`, `src/piecetable.rs`, `src/search.rs`, `src/encoding.rs`, `src/lib.rs`
 
+2. **Multi-span normalization regression tests** — `4cc4dc8` (test)
+   - `src/doc.rs`, `src/replace.rs`
+
 Planning metadata (this summary, STATE, ROADMAP, REQUIREMENTS) is committed separately.
 
 ## Verification
@@ -89,11 +93,11 @@ Planning metadata (this summary, STATE, ROADMAP, REQUIREMENTS) is committed sepa
 | Check | Result |
 |-------|--------|
 | `cargo test -p whim --lib replace::` | **11 passed**, 0 failed |
-| `cargo test -p whim --lib doc::` | **40 passed**, 0 failed |
+| `cargo test -p whim --lib doc::` | **42 passed**, 0 failed |
 | `cargo test -p whim --lib undo::` | **5 passed**, 0 failed |
 | `cargo test -p whim --lib encoding::` | **14 passed**, 0 failed |
 | `cargo test -p whim --lib search::` | **38 passed**, 0 failed |
-| `cargo test --workspace` | **311 unit + 16 integration + 23 xtask**, 0 failed |
+| `cargo test --workspace` | **313 unit + 16 integration + 23 xtask**, 0 failed |
 | `cargo clippy -p whim --all-targets -- -D warnings` | clean |
 | `cargo fmt --check` | clean |
 
@@ -101,6 +105,7 @@ Coverage highlights:
 - Literal and regex-capture plans, UTF-16LE and Shift-JIS replacement bytes, forced small chunks, zero-width `(?m)^` plans and empty replacements.
 - Cancel mid-scan and cancel during final progress; both return `Cancelled` and no plan.
 - One undo/redo for a two-span transaction; length-changing spans keep offsets and line indexing correct.
+- Three length-changing spans and a zero-width insertion combined with length-changing spans undo/redo in offset order; zero-width matches at forced chunk boundaries plan once each.
 - Three unordered spans apply safely; out-of-order input is sorted.
 - Replace-current delta and undo; group undo that does not reach clean keeps append-only inverse journal records and replays exactly.
 - Stale `Done` after a buffer edit is refused; `Cancelled`/cancelled `Done` leave bytes untouched; tail toggled during the job refuses commit.
@@ -158,8 +163,8 @@ The 20 GB Replace All smoke and interactive UI are **not run** by this automated
 ## Self-Check: PASSED
 
 - Files verified: `src/undo.rs`, `src/replace.rs`, `src/doc.rs`, `src/piecetable.rs`, `src/search.rs`, `src/encoding.rs`, `src/lib.rs`
-- Commits verified: `cd71235` (feature)
-- `cargo test --workspace`: 311 unit + 16 integration + 23 xtask passed
+- Commits verified: `cd71235` (feature), `4cc4dc8` (multi-span tests)
+- `cargo test --workspace`: 313 unit + 16 integration + 23 xtask passed
 - `cargo clippy -p whim --all-targets -- -D warnings`: clean
 - `cargo fmt --check`: clean
 
