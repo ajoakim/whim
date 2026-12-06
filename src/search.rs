@@ -296,8 +296,9 @@ pub struct ScanOutcome {
     /// True when scanning stopped because one regex match exceeded
     /// [`MAX_DEFERRED_BYTES`] and could not be retained safely.
     pub oversized: bool,
-    /// Raw windows dropped because they contained bytes that did not decode
-    /// exactly; matches inside those windows are not reported.
+    /// Raw windows that failed exact decoding and triggered a retry. The valid
+    /// prefix is flushed and text after the bad bytes is searched from the next
+    /// safe boundary; the bad bytes themselves are never matched or mapped.
     pub undecodable_windows: u64,
 }
 
@@ -468,11 +469,29 @@ fn scan_impl(
         if !exact {
             // Never map through undecodable bytes: a replacement character can
             // re-encode to a different length and shift every later offset.
-            // Retry from a little further in the window with an exponentially
+            // First flush matches in the valid prefix already accumulated, then
+            // retry from a little further in the window with an exponentially
             // growing skip, so valid text after the bad run is still searched
             // without rereading one byte at a time forever.
             out.undecodable_windows += 1;
             out.scanned = out.scanned.max(raw_pos);
+            if !buffer.is_empty() {
+                let flush_end = buffer_start + buffer.len() as u64;
+                let _ = emit_buffer_matches(
+                    query,
+                    encoding,
+                    total,
+                    max_results,
+                    &buffer,
+                    buffer_start,
+                    &checkpoints,
+                    &mut next_start,
+                    flush_end,
+                    &mut out,
+                    on_match,
+                );
+            }
+
             let mut step = invalid_step.min(raw.len());
             if encoding.is_utf16() && !last && step % 2 == 1 {
                 step = step.saturating_sub(1).max(1);
@@ -523,56 +542,19 @@ fn scan_impl(
             buffer_start + local as u64
         };
 
-        deferred = false;
-        if safe_end > next_start {
-            let from_global = next_start.max(buffer_start);
-            let mut local = usize::try_from(from_global - buffer_start).unwrap_or(0);
-            if local > buffer.len() {
-                local = buffer.len();
-            }
-            while let Some((s, e)) = query.find_at(&buffer, local) {
-                let abs_s = buffer_start + s as u64;
-                let abs_e = buffer_start + e as u64;
-                if abs_e > safe_end {
-                    // The match may continue into the next window: defer it and
-                    // keep its start (and everything from `next_start`) below.
-                    deferred = true;
-                    break;
-                }
-                if abs_s < next_start {
-                    // Defensive: never emit twice.
-                    local = e.max(local + 1);
-                    continue;
-                }
-
-                out.matches += 1;
-                if out.stored >= max_results as u64 {
-                    // Count matches past the cap without paying for offset
-                    // mapping or retaining the matched text.
-                    out.truncated = true;
-                } else {
-                    match map_range(encoding, total, buffer_start, &buffer, &checkpoints, s, e) {
-                        Some((start, end)) => {
-                            on_match(SearchMatch { start, end }, &buffer[s..e]);
-                            out.stored += 1;
-                        }
-                        None => out.unmapped += 1,
-                    }
-                }
-
-                next_start = abs_e;
-                if s == e {
-                    let next = next_char_boundary(&buffer, e);
-                    if next == e && e >= buffer.len() {
-                        break;
-                    }
-                    local = next;
-                    next_start = buffer_start + next as u64;
-                } else {
-                    local = e;
-                }
-            }
-        }
+        deferred = emit_buffer_matches(
+            query,
+            encoding,
+            total,
+            max_results,
+            &buffer,
+            buffer_start,
+            &checkpoints,
+            &mut next_start,
+            safe_end,
+            &mut out,
+            on_match,
+        );
 
         // With no deferred boundary match, everything before `safe_end` has
         // been fully examined, so the scan position can move there. Otherwise
@@ -602,6 +584,74 @@ fn scan_impl(
 
     out.scanned = out.scanned.max(raw_pos);
     Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_buffer_matches(
+    query: &CompiledQuery,
+    encoding: Encoding,
+    total: u64,
+    max_results: usize,
+    buffer: &str,
+    buffer_start: u64,
+    checkpoints: &[(u64, u64)],
+    next_start: &mut u64,
+    safe_end: u64,
+    out: &mut ScanOutcome,
+    on_match: &mut dyn FnMut(SearchMatch, &str),
+) -> bool {
+    if safe_end <= *next_start {
+        return false;
+    }
+    let mut deferred = false;
+    let from_global = (*next_start).max(buffer_start);
+    let mut local = usize::try_from(from_global - buffer_start).unwrap_or(0);
+    if local > buffer.len() {
+        local = buffer.len();
+    }
+    while let Some((s, e)) = query.find_at(buffer, local) {
+        let abs_s = buffer_start + s as u64;
+        let abs_e = buffer_start + e as u64;
+        if abs_e > safe_end {
+            // The match may continue into the next window: defer it and keep
+            // its start (and everything from `next_start`) for the next call.
+            deferred = true;
+            break;
+        }
+        if abs_s < *next_start {
+            // Defensive: never emit twice.
+            local = e.max(local + 1);
+            continue;
+        }
+
+        out.matches += 1;
+        if out.stored >= max_results as u64 {
+            // Count matches past the cap without paying for offset mapping or
+            // retaining the matched text.
+            out.truncated = true;
+        } else {
+            match map_range(encoding, total, buffer_start, buffer, checkpoints, s, e) {
+                Some((start, end)) => {
+                    on_match(SearchMatch { start, end }, &buffer[s..e]);
+                    out.stored += 1;
+                }
+                None => out.unmapped += 1,
+            }
+        }
+
+        *next_start = abs_e;
+        if s == e {
+            let next = next_char_boundary(buffer, e);
+            if next == e && e >= buffer.len() {
+                break;
+            }
+            local = next;
+            *next_start = buffer_start + next as u64;
+        } else {
+            local = e;
+        }
+    }
+    deferred
 }
 
 /// Spawns a cancellable search worker.
@@ -756,26 +806,86 @@ fn decode_window(encoding: Encoding, raw: &[u8], last: bool) -> (String, usize, 
     if last {
         let (text, had_errors) = encoding.encoding_rs().decode_without_bom_handling(raw);
         let text = text.into_owned();
-        let exact = !had_errors && encoded_len(encoding, &text) == desired;
-        return (text, desired, exact);
+        if !had_errors && encoded_len(encoding, &text) == desired {
+            return (text, desired, true);
+        }
+        if let Some((text, end)) = exact_prefix(encoding, raw) {
+            return (text, end, true);
+        }
+        return (text, desired, false);
     }
 
-    // A UTF-16 chunk must end on a code-unit boundary.
+    if let Some((text, end)) = exact_prefix(encoding, raw) {
+        return (text, end, true);
+    }
+
+    // Invalid or truncated data: decode best-effort so the caller can count and
+    // retry after the bad run. Never map through it, because replacement
+    // characters can re-encode to a different length.
+    let (text, _) = encoding.encoding_rs().decode_without_bom_handling(raw);
+    (text.into_owned(), desired, false)
+}
+
+/// Finds the longest prefix of `raw` that decodes exactly.
+///
+/// The last eight bytes are checked first (the common partial-codepoint case).
+/// If a bad byte is deeper in the window, halving probes find an exact prefix
+/// and a binary search refines it, so valid text before the bad byte is not
+/// thrown away.
+fn exact_prefix(encoding: Encoding, raw: &[u8]) -> Option<(String, usize)> {
+    let desired = raw.len();
     let floor = desired.saturating_sub(8).max(1);
     for end in (floor..=desired).rev() {
         if encoding.is_utf16() && end % 2 != 0 {
             continue;
         }
         if let Some(text) = decode_exact(encoding, &raw[..end]) {
-            return (text, end, true);
+            return Some((text, end));
         }
     }
+    if desired <= 8 {
+        return None;
+    }
 
-    // Invalid or truncated data: decode best-effort so the caller can count and
-    // drop the window, then resume at the next raw boundary. Never map through
-    // it, because replacement characters can re-encode to a different length.
-    let (text, _) = encoding.encoding_rs().decode_without_bom_handling(raw);
-    (text.into_owned(), desired, false)
+    let mut high = desired;
+    let mut probe = desired / 2;
+    let mut exact: Option<(String, usize)> = None;
+    while probe > 0 {
+        let end = if encoding.is_utf16() && !probe.is_multiple_of(2) {
+            probe.saturating_sub(1)
+        } else {
+            probe
+        };
+        if end == 0 {
+            break;
+        }
+        if let Some(text) = decode_exact(encoding, &raw[..end]) {
+            exact = Some((text, end));
+            break;
+        }
+        high = end;
+        probe /= 2;
+    }
+
+    let (mut text, mut low) = exact?;
+    // Refine between the last exact prefix and the first known failure so a
+    // bad byte at an arbitrary offset does not discard most of the window.
+    while high > low + 1 {
+        let mut mid = low + (high - low) / 2;
+        if encoding.is_utf16() && !mid.is_multiple_of(2) {
+            mid = mid.saturating_sub(1);
+        }
+        if mid <= low || mid >= high {
+            break;
+        }
+        if let Some(candidate) = decode_exact(encoding, &raw[..mid]) {
+            text = candidate;
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    Some((text, low))
 }
 
 /// Decodes `raw` only if it is complete and round-trips to the same byte length.
@@ -1702,6 +1812,26 @@ mod tests {
             "target",
         );
         assert_eq!(out.scanned, data.len() as u64);
+    }
+
+    #[test]
+    fn invalid_middle_keeps_valid_prefix_before_recovery() {
+        let mut data = vec![b'a'; 4096];
+        data[100..106].copy_from_slice(b"needle");
+        data.extend_from_slice(&[0x81, 0x20]);
+        data.extend_from_slice(b"target");
+        let (out, matches) = collect(&data, Encoding::ShiftJis, "needle", 8192, 16, 100, false);
+        assert!(out.undecodable_windows > 0);
+        assert_eq!(out.matches, 1);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].2, "needle");
+        assert_raw_slice(
+            &data,
+            Encoding::ShiftJis,
+            matches[0].0,
+            matches[0].1,
+            "needle",
+        );
     }
 
     #[test]
