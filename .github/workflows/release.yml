@@ -34,7 +34,7 @@ jobs:
         with:
           toolchain: 1.99.0
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features syntax
       - name: Package
         shell: pwsh
         run: |
@@ -70,7 +70,7 @@ jobs:
       - name: Linux deps
         run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features syntax
       - name: Package
         shell: bash
         run: |
@@ -105,7 +105,7 @@ jobs:
         with:
           toolchain: 1.99.0
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features syntax
       - name: Bundle
         shell: bash
         run: |

@@ -10,8 +10,8 @@ edited **without the whole file ever being loaded into memory**.
 > automated evidence, Phase 7 ships behind the `syntax` feature, and Phase 8 is partial (see
 > [Known gaps](#known-gaps)). The manual GUI sign-off for the encoding/tabs (Phase 5) and
 > search/replace (Phase 6) flows is still pending. The tag workflow builds Windows, Linux and macOS
-> v0.1.0 assets as a draft release. Syntax highlighting is implemented but sits behind the
-> non-default `syntax` feature, so the v0.1.0 binaries do not include it.
+> v0.1.0 assets as a draft release, built with the `syntax` feature, so highlighting is included.
+> A plain local `cargo build --release` omits it; use `--features syntax` to match the release.
 > See [What works today](#what-works-today) and [Known gaps](#known-gaps).
 
 ## Goals
@@ -38,7 +38,7 @@ edited **without the whole file ever being loaded into memory**.
 | Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
-| Syntax highlighting | Implemented for the visible area only, with Markdown-fence highlighting, and disabled on very large files or long lines with a status notice. It is **behind the non-default `syntax` feature**, so the v0.1.0 binaries do not include it |
+| Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is compiled behind the `syntax` feature, which the release binaries enable; a plain `cargo build --release` omits it |
 | Distribution | The `v0.1.0` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
 
 ## Measured footprint
@@ -48,22 +48,21 @@ Sizes are stripped release binaries; MB/MiB = 1,048,576 bytes. Full method and p
 
 | Metric | Latest result | Budget / note |
 |--------|---------------|---------------|
-| Linux release binary | **14.16 MiB** (14,852,272 B) | v0.1.0 asset, default features; 15 MiB hard CI gate, 0.84 MiB headroom |
-| Windows release binary | **11.08 MiB** (11,081,744 B) | v0.1.0 asset, default features; 15 MiB hard CI gate |
-| Default + `syntax` build | **14.92 MiB** (15,642,960 B) Linux, **11.80 MiB** Windows | Not in the v0.1.0 assets; 15 MiB hard `syntax-size` gate, 0.08 MiB headroom on Linux |
+| Linux release binary | **14.92 MiB** (15,644,320 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate, 84,320 B headroom |
+| Windows release binary | **11.81 MiB** (12,379,648 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate |
 | Warm startup median | **292.5 ms** | Phase 6 local measurement; 300 ms gate, ~200 ms project target |
 | Idle footprint | **70.1 MB** settled working set | 70 MB budget; 0.1 MB over in the Phase 6 run |
 | Idle CPU | **0.00 %** | < 1 % |
 
 A 20 GiB sparse file adds no measurable working set because file access is positional and bounded.
 The optional no-Parquet core build measured 9.92 MiB in the Plan 1 probe and is reported separately.
-The release binaries include Parquet and the Phase 6–8 features; the older 12.59 MiB Linux row in
-[docs/measurements.md](docs/measurements.md) predates them.
+The release binaries include Parquet, the Phase 6–8 features and syntax highlighting; the older
+12.59 MiB Linux row in [docs/measurements.md](docs/measurements.md) predates them.
 
 ## Known gaps
 
-- Syntax highlighting is not in the v0.1.0 binaries: it is compiled behind the non-default `syntax`
-  feature. Custom `.sublime-syntax` definitions are not supported yet either.
+- Custom `.sublime-syntax` definitions are not supported yet, and highlighting is off for very
+  large files or very long lines by design.
 - Byte-preserving **Re-interpret as** encoding switching. Convert & Save rewrites the file; the
   saved default encoding is written but is not yet read by the open pipeline.
 - Theme, editor-font and zoom preferences, and the recent-files menu (paths are persisted but nothing
@@ -84,7 +83,8 @@ installed automatically.
 cargo build --release
 ```
 
-The `syntax` feature adds viewport highlighting (about +0.3 MiB on Linux):
+Highlighting is behind the `syntax` feature: the release binaries enable it, a plain build omits it.
+Build it locally with (about +0.8 MiB on Linux):
 
 ```sh
 cargo build --release --features syntax
@@ -152,7 +152,7 @@ variants; results are tracked in [docs/measurements.md](docs/measurements.md).
 5. **Encodings, tabs & file-change safety** — automated work complete (2026-12-05); manual GUI UAT
    pending.
 6. **Search, replace & tail mode** — complete (2026-12-07); manual GUI UAT pending.
-7. **Syntax highlighting & Markdown view** — complete behind the `syntax` feature: viewport
+7. **Syntax highlighting & Markdown view** — complete and included in the release builds: viewport
    highlighting, Markdown fences and search marking; custom syntax definitions pending.
 8. **OS integration, preferences & release** — CLI, single instance, Windows/Linux associations,
    session restore and the tag release workflow shipped; theme/font/zoom, recent files, macOS
