@@ -447,10 +447,12 @@ mod platform {
     use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile};
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+        GetNamedPipeServerProcessId,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
@@ -671,6 +673,20 @@ mod platform {
         Ok(handle)
     }
 
+    /// Hands the running instance the right to take the foreground. Windows
+    /// only grants that to a process the user just interacted with, so a launch
+    /// from Explorer can pass its right on; a denied call just leaves the
+    /// window where it is. The grant is single-use and lands before the frame.
+    fn allow_server_foreground(pipe: HANDLE) {
+        let mut pid = 0u32;
+        // SAFETY: `pipe` is the live client handle to the running instance.
+        unsafe {
+            if GetNamedPipeServerProcessId(pipe, &mut pid) != 0 && pid != 0 {
+                AllowSetForegroundWindow(pid);
+            }
+        }
+    }
+
     fn try_send(paths: &[PathBuf]) -> io::Result<bool> {
         let Some(name) = pipe_name() else {
             return Ok(false);
@@ -678,6 +694,7 @@ mod platform {
         let mut pipe = open_client(&name)?;
         match pipe {
             Some(ref mut stream) => {
+                allow_server_foreground(stream.0);
                 write_frame(stream, paths)?;
                 let mut ack = [0u8; 2];
                 stream.read_exact(&mut ack)?;

@@ -2103,8 +2103,66 @@ fn truncate_middle(name: &str, max_chars: usize) -> String {
     format!("{head}\u{2026}{tail}")
 }
 
+/// Brings the window forward when a forwarded launch adds a tab (OPEN-05).
+///
+/// Windows is raised directly instead of via `ViewportCommand::Focus`: winit's
+/// Windows focus path injects a synthetic Alt keypress to defeat the foreground
+/// lock, which can leak into whatever else is running. The forwarding process
+/// already handed this process the foreground right, so `SetForegroundWindow`
+/// is enough here.
+#[cfg(windows)]
+fn raise_window(_ctx: &egui::Context, frame: &eframe::Frame) {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+        ShowWindow, SwitchToThisWindow,
+    };
+    let Ok(handle) = frame.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return;
+    };
+    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
+    // SAFETY: `hwnd` is eframe's live window handle, and these calls only change
+    // that window's activation state.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) != 0 {
+            return;
+        }
+        // No foreground grant (the launch came from a background process).
+        // Windows lets an input-queue-attached thread activate a window it
+        // would otherwise refuse; attach only around the retry.
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_thread = GetWindowThreadProcessId(fg, &mut fg_pid);
+        let our_thread = GetCurrentThreadId();
+        let attached = fg_thread != 0
+            && fg_thread != our_thread
+            && AttachThreadInput(our_thread, fg_thread, 1) != 0;
+        if attached {
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(our_thread, fg_thread, 0);
+        }
+        if GetForegroundWindow() != hwnd {
+            // Last resort: Alt+Tab semantics, without injecting any input.
+            SwitchToThisWindow(hwnd, 1);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_window(ctx: &egui::Context, _frame: &eframe::Frame) {
+    // The compositor may refuse activation, but asking is the correct request.
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+}
+
 impl eframe::App for WhimApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.bench_scroll_active && !self.bench_finished {
             self.bench_frame_start = Some(Instant::now());
@@ -2123,10 +2181,13 @@ impl eframe::App for WhimApp {
                 forwarded_all.push(paths);
             }
         }
-        for paths in forwarded_all {
-            for path in paths {
-                self.add_opening_tab(&ctx, path);
+        if !forwarded_all.is_empty() {
+            for paths in forwarded_all {
+                for path in paths {
+                    self.add_opening_tab(&ctx, path);
+                }
             }
+            raise_window(&ctx, frame);
         }
 
         // SAVE-06/07: external-change polling. Every tab's doc probes its file's

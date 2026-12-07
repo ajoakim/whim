@@ -4016,6 +4016,7 @@ dependencies = [
  "memchr",
  "parquet",
  "pulldown-cmark",
+ "raw-window-handle",
  "regex",
  "rfd",
  "syntect",
