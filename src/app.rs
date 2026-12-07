@@ -216,8 +216,9 @@ impl WhimApp {
             app.restore_session(&cc.egui_ctx);
         }
         for path in initial_paths {
-            // 05-02: `whim <path>` opens into its own tab alongside any others.
-            app.add_opening_tab(&cc.egui_ctx, path);
+            // 05-02: `whim <path>` opens into its own tab alongside any others;
+            // a file that already has a tab is focused instead of duplicated.
+            app.open_or_focus(&cc.egui_ctx, path);
         }
         app
     }
@@ -991,6 +992,38 @@ impl WhimApp {
         );
         self.activate(idx);
         idx
+    }
+
+    /// Index of the tab that already shows `path`, including one whose open is
+    /// still in flight. Paths are canonicalized so `./a.txt`, a symlink and an
+    /// absolute forwarded path all name the same tab.
+    fn tab_for_path(&self, path: &std::path::Path) -> Option<usize> {
+        let target = std::fs::canonicalize(path).ok();
+        self.tabs.iter().position(|tab| {
+            let open = tab
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.path.as_deref())
+                .or_else(|| tab.pending_open.as_ref().map(|p| p.path.as_path()));
+            let Some(open) = open else {
+                return false;
+            };
+            match (&target, std::fs::canonicalize(open).ok()) {
+                (Some(a), Some(b)) => *a == b,
+                _ => std::path::absolute(path).ok() == std::path::absolute(open).ok(),
+            }
+        })
+    }
+
+    /// Opens `path` in a new tab, or focuses the tab that already shows it. A
+    /// forwarded or `whim <path>` launch of an open file must not create a
+    /// second tab over the same file (OPEN-03, OPEN-05).
+    fn open_or_focus(&mut self, ctx: &egui::Context, path: PathBuf) -> usize {
+        if let Some(idx) = self.tab_for_path(&path) {
+            self.activate(idx);
+            return idx;
+        }
+        self.add_opening_tab(ctx, path)
     }
 
     /// Makes the tab at `idx` active (clamped). Status messages belong to the
@@ -2164,7 +2197,7 @@ impl eframe::App for WhimApp {
         if !forwarded_all.is_empty() {
             for paths in forwarded_all {
                 for path in paths {
-                    self.add_opening_tab(&ctx, path);
+                    self.open_or_focus(&ctx, path);
                 }
             }
             raise_window(&ctx, frame);
@@ -4378,6 +4411,29 @@ mod tests {
         // The tab label falls back to the opening path's display name.
         assert_eq!(open::display_name(&pending.path), "notes.txt");
         assert_eq!(app.last_dir.as_deref(), Some(dir.path()));
+    }
+
+    #[test]
+    fn open_or_focus_reuses_the_tab_for_an_open_file() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let a = dir.file("a.txt", b"a");
+        let b = dir.file("b.txt", b"b");
+
+        let first = app.open_or_focus(&ctx, a.clone());
+        assert_eq!(app.open_or_focus(&ctx, a.clone()), first);
+        assert_eq!(app.tabs.len(), 1);
+
+        let second = app.open_or_focus(&ctx, b);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, second);
+
+        // A different spelling of the same path focuses the original tab.
+        let spelled = dir.path().join(".").join("a.txt");
+        assert_eq!(app.open_or_focus(&ctx, spelled), first);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.active, first);
     }
 
     #[test]
