@@ -2553,13 +2553,16 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let job = doc.save_job.as_ref().expect("save job running");
-            let msg = job
-                .rx
-                .recv_timeout(Duration::from_millis(200))
-                .unwrap_or_else(|e| match e {
-                    RecvTimeoutError::Disconnected => panic!("save worker disconnected"),
-                    RecvTimeoutError::Timeout => panic!("save worker timed out"),
-                });
+            let msg = match job.rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(msg) => msg,
+                Err(RecvTimeoutError::Disconnected) => panic!("save worker disconnected"),
+                // A single quiet 200 ms window is not a hang: keep waiting until the
+                // deadline below, so a loaded CI runner cannot fail a working save.
+                Err(RecvTimeoutError::Timeout) => {
+                    assert!(Instant::now() < deadline, "save worker timed out");
+                    continue;
+                }
+            };
             if let Some(outcome) = doc.handle_save_msg(msg, Box::new(|| {})) {
                 return outcome;
             }
@@ -3146,6 +3149,13 @@ mod tests {
     fn poll_change_gone_then_recreated() {
         let dir = TempDir::new();
         let path = dir.file("gone.txt", b"hello\n");
+        // The recreated content below keeps the length, so detection rests on `modified`:
+        // backdate the original so a same-tick recreation is still a visible change.
+        let aged = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        aged.set_modified(std::time::SystemTime::now() - Duration::from_secs(5))
+            .unwrap();
+        drop(aged);
+
         let opened = open_blocking(&path).unwrap();
         let mut doc = Doc::new(opened, 1, Box::new(|| {}));
         doc.journal_broken = true;
