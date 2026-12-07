@@ -2,3 +2,7 @@
 *.sparse.bin
 /measure-tmp/
 /.claude/worktrees/
+/node_modules/
+/package.json
+/package-lock.json
+/nul
