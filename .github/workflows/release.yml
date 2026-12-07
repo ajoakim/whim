@@ -156,10 +156,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
+          notes="docs/release-notes/${tag}.md"
+          if [ ! -f "$notes" ]; then
+            echo "missing release notes for ${tag}: $notes" >&2
+            exit 1
+          fi
           gh release create "$tag" \
             --draft \
             --title "Whim $tag" \
-            --notes "Draft release. Verify each asset on a clean VM before publishing. macOS bundles are ad-hoc signed; SmartScreen/Gatekeeper may warn." \
+            --notes-file "$notes" \
             dist/*
           test "$(gh release view "$tag" --json isDraft -q .isDraft)" = "true"
           gh release view "$tag" --json assets -q '.assets[].name' | sort
