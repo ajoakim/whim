@@ -78,7 +78,7 @@ Requirements for initial release. Each maps to roadmap phases.
 
 - [x] **OPEN-01**: User can have multiple files open in tabs, with dirty indicators and close-without-saving prompts
 - [x] **OPEN-02**: User can open files by drag & drop onto the window
-- [x] **OPEN-03**: User can open a file from the terminal with `whim <file>` — `src/args.rs` and `src/main.rs`; release artifacts are still pending
+- [x] **OPEN-03**: User can open a file from the terminal with `whim <file>` — `src/args.rs` and `src/main.rs`; v0.1.0 artifacts are drafted by the tag workflow (Windows asset verified, release unpublished)
 - [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS — `src/assoc.rs` registers `HKCU` ProgId/capabilities on Windows and a user `.desktop` entry on Linux; macOS needs `CFBundleDocumentTypes` + Apple Events
 - [x] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance) — **done (fixed and re-verified 2026-12-07):** the second launch forwards over the per-user endpoint, gets an ACK and exits without a second window, and the running instance now opens the tab while it sits idle. `instance::Incoming` carries a `OnceLock<egui::Context>` that `WhimApp::new` fills with `cc.egui_ctx`; both platform `accept_loop`s call `ctx.request_repaint()` after queuing a non-empty batch, so the next frame drains it instead of waiting for user input. A forwarded launch also brings the window forward: the forwarding process hands the running instance its foreground right (`AllowSetForegroundWindow`), and the app restores, focuses and — when Windows still refuses — retries once via input-queue attachment on a detached helper thread, without injecting input. On Windows the accept thread records the live window handle from the first frame and restores a minimized window itself before waking the UI, since a minimized window never repaints on request.
 - [ ] **OPEN-06**: User can reopen recent files from a recent-files list — `recent_paths` is persisted and bounded in `src/config.rs`, but no menu lists it yet
@@ -203,14 +203,14 @@ Which phases cover which requirements. Updated during roadmap creation.
 | VIEW-05 | Phase 7 | Complete — extension mapping + fenced Markdown |
 | VIEW-06 | Phase 7 | Pending |
 | SRCH-06 | Phase 7 | Complete — Plan 4 search overlay |
-| OPEN-03 | Phase 8 | Complete — CLI path works; release artifacts pending |
+| OPEN-03 | Phase 8 | Complete — CLI path works; v0.1.0 artifacts drafted by `v0.1.0` |
 | OPEN-04 | Phase 8 | Partial — Windows/Linux registration shipped; macOS pending |
 | OPEN-05 | Phase 8 | Complete — forwarding wakes the idle window, opens the tab and raises/focuses it; two-process check persisted both tabs and moved the foreground to Whim |
 | OPEN-06 | Phase 8 | Pending — paths persisted, no menu |
 | OPEN-07 | Phase 8 | Complete — session restore shipped (GUI UAT pending) |
 | UI-02 | Phase 8 | Pending |
 | UI-03 | Phase 8 | Pending |
-| PERF-03 | Phase 8 | Pending — builds measured 9.63 (Windows) / 12.59 MiB (Linux), release artifacts pending |
+| PERF-03 | Phase 8 | Pending — v0.1.0 draft assets built; Windows asset verified at 11.08 MiB, Linux artifact not run |
 | PERF-04 | Phase 2 | Complete |
 
 ## Evidence notes (2026-12-07)
@@ -219,7 +219,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 - **SAVE-09:** journal write/replay/discovery tests and the startup banner are implemented; no real `kill -9`/`taskkill /F` relaunch UAT exists yet, so the manual portion is explicitly pending.
 - **ENC-02:** 05-01 delivers detection, codecs and Convert & Save; the Phase 5 verification and Known limitations record that selecting an encoding only arms Convert & Save, not an in-place reinterpretation. The checkbox stays open until that path lands.
 - **OPEN-03:** `Args.path` and `WhimApp::new` open the CLI path; this is shipped behavior, not a release-packaging claim.
-- **PERF-03:** both release builds are under the 15 MiB gate, but Windows/Linux downloadable artifacts are Phase 8 work and are not published.
+- **PERF-03:** both release builds are under the 15 MiB gate, but Windows/Linux downloadable artifacts are Phase 8 work and are not published. Tag `v0.1.0` (`a4e1822`) ran `.github/workflows/release.yml` green on all three platforms and created the draft release with `whim-v0.1.0-windows-x64.zip`, `whim-v0.1.0-linux-x64.tar.gz`, `whim-v0.1.0-macos-arm64.zip` and `SHA256SUMS`. The Windows asset was verified on a dev machine: zip holds `whim.exe` + both licenses, checksum matches `SHA256SUMS`, exe is 11.08 MiB with PE32+ `WINDOWS_GUI` subsystem, opens with title `Whim`, forwards a second launch in 21 ms, and persists both tabs on close. The Linux artifact has not been executed.
 - **SRCH-02/03/04, OPEN-08:** `.planning/phases/06-search-replace-tail/06-VERIFICATION.md` and the 06-03/04/05 summaries. Automated PASS (442 unit + 31 integration + 26 xtask tests); the interactive GUI checks are recorded as SKIP pending human UAT. SRCH-04's 20 GiB Replace All smoke is not automated.
 - **OPEN-05:** two-process check on Windows 11 with the release binary at `555a7f9` and `APPDATA`/`LOCALAPPDATA` redirected to a temp directory (the user's config was not touched). Primary opened `a.txt`; a second launch with `b.txt` exited 0 in 107–124 ms, `tasklist` showed exactly one `whim.exe` before and after, and a third launch case on a 200 MB file behaved the same. Temporary instrumentation (since reverted) showed the accept thread receiving `count=1 paths=[…\b.txt]` while the App's poll never fired. In all four runs (forward at +1 s, +5 s, +6 s and +15 s) the gracefully-closed primary persisted only `a.txt` in `session_tabs`, so the forwarded tab was never created. Cause: `WhimApp::ui` drains `self.incoming` only when egui repaints, and `instance::platform::accept_loop` has no repaint wake-up. No synthetic input was used to force a repaint.
 - **OPEN-05 fix (2026-12-07):** `instance::Incoming` now carries a `OnceLock<egui::Context>` (filled by `WhimApp::new` from `cc.egui_ctx`), and both platform `accept_loop`s call `ctx.request_repaint()` after a non-empty batch is queued; empty liveness frames still only ACK, and the tab is still created on the UI thread. Re-ran the same two-process check with the release binary: primary opened `a.txt`, a second launch with `b.txt` exited 0 in 222 ms with one `whim.exe` throughout, and after a 2 s idle wait a graceful close persisted `session_tabs` = `[a.txt, b.txt]` (previously `a.txt` only, never within 15 s). `recent_paths` listed both files, so the forwarded tab was opened without any user input or synthetic events.
