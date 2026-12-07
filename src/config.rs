@@ -19,6 +19,18 @@ pub const DEFAULT_MARKDOWN_MARGIN_H: u32 = 32;
 pub const DEFAULT_MARKDOWN_MARGIN_V: u32 = 24;
 /// Upper bound keeps a hostile config from squeezing the preview away entirely.
 pub const MAX_MARKDOWN_MARGIN: u32 = 120;
+/// Recent files are a convenience, not a history log.
+pub const MAX_RECENT_PATHS: usize = 12;
+/// Session restore is bounded so a hostile config cannot cause thousands of opens.
+pub const MAX_SESSION_TABS: usize = 20;
+
+/// One file-backed tab remembered across a clean exit. Paths only: never content.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SessionTab {
+    pub path: String,
+    pub scroll: u64,
+    pub caret: u64,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
@@ -29,6 +41,10 @@ pub struct Config {
     pub markdown_margin_h: u32,
     /// Top/bottom padding around rendered Markdown, in logical pixels.
     pub markdown_margin_v: u32,
+    /// Most-recently-opened files, newest first.
+    pub recent_paths: Vec<String>,
+    /// Last clean session's file-backed tabs, in tab order.
+    pub session_tabs: Vec<SessionTab>,
 }
 
 impl Default for Config {
@@ -37,6 +53,8 @@ impl Default for Config {
             default_encoding: None,
             markdown_margin_h: DEFAULT_MARKDOWN_MARGIN_H,
             markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
+            recent_paths: Vec::new(),
+            session_tabs: Vec::new(),
         }
     }
 }
@@ -98,9 +116,28 @@ impl Config {
             Some(label) => json_escape(label),
             None => "null".to_owned(),
         };
+        let recent = self
+            .recent_paths
+            .iter()
+            .map(|p| json_escape(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let session = self
+            .session_tabs
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"path\": {}, \"scroll\": {}, \"caret\": {}}}",
+                    json_escape(&entry.path),
+                    entry.scroll,
+                    entry.caret
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {}\n}}\n",
-            self.markdown_margin_h, self.markdown_margin_v
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
+            self.markdown_margin_h, self.markdown_margin_v, recent, session
         )
     }
 
@@ -139,6 +176,18 @@ impl Config {
                     config.markdown_margin_v = value.min(MAX_MARKDOWN_MARGIN);
                     rest = after;
                 }
+                "recent_paths" => {
+                    let (mut values, after) = parse_string_array(rest)?;
+                    values.truncate(MAX_RECENT_PATHS);
+                    config.recent_paths = values;
+                    rest = after;
+                }
+                "session_tabs" => {
+                    let (mut values, after) = parse_session_array(rest)?;
+                    values.truncate(MAX_SESSION_TABS);
+                    config.session_tabs = values;
+                    rest = after;
+                }
                 _ => return None,
             }
             rest = rest.trim_start();
@@ -155,6 +204,32 @@ impl Config {
         self.default_encoding
             .as_deref()
             .and_then(Encoding::from_label)
+    }
+
+    /// Records a successfully opened file, newest first and bounded.
+    pub fn remember_recent(&mut self, path: &Path) {
+        let Some(text) = path.to_str() else {
+            return;
+        };
+        self.recent_paths.retain(|p| p != text);
+        self.recent_paths.insert(0, text.to_owned());
+        self.recent_paths.truncate(MAX_RECENT_PATHS);
+    }
+
+    /// Replaces the bounded last-session tab list.
+    pub fn set_session_tabs(&mut self, mut tabs: Vec<SessionTab>) {
+        tabs.truncate(MAX_SESSION_TABS);
+        self.session_tabs = tabs;
+    }
+
+    /// Drops entries whose files disappeared. Paths are never used for content.
+    pub fn prune_missing(&mut self) {
+        self.recent_paths
+            .retain(|p| !p.is_empty() && Path::new(p).is_file());
+        self.session_tabs
+            .retain(|entry| !entry.path.is_empty() && Path::new(&entry.path).is_file());
+        self.recent_paths.truncate(MAX_RECENT_PATHS);
+        self.session_tabs.truncate(MAX_SESSION_TABS);
     }
 }
 
@@ -193,6 +268,85 @@ fn parse_u32(text: &str) -> Option<(u32, &str)> {
     Some((value, &text[end..]))
 }
 
+/// Parses a non-negative decimal integer (64-bit) and returns the remainder.
+fn parse_u64(text: &str) -> Option<(u64, &str)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    let value = text[..end].parse().ok()?;
+    Some((value, &text[end..]))
+}
+
+/// Parses a JSON array of strings. Used by recent paths.
+fn parse_string_array(mut rest: &str) -> Option<(Vec<String>, &str)> {
+    rest = rest.trim_start().strip_prefix('[')?.trim_start();
+    let mut out = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            return Some((out, after));
+        }
+        if !out.is_empty() {
+            rest = rest.trim_start().strip_prefix(',')?.trim_start();
+        }
+        let (value, after) = parse_json_string(rest)?;
+        out.push(value);
+        rest = after.trim_start();
+    }
+}
+
+/// Parses the bounded session array. Fields may appear in any order.
+fn parse_session_array(mut rest: &str) -> Option<(Vec<SessionTab>, &str)> {
+    rest = rest.trim_start().strip_prefix('[')?.trim_start();
+    let mut out = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            return Some((out, after));
+        }
+        if !out.is_empty() {
+            rest = rest.trim_start().strip_prefix(',')?.trim_start();
+        }
+        rest = rest.strip_prefix('{')?.trim_start();
+        let mut entry = SessionTab::default();
+        loop {
+            if let Some(after) = rest.strip_prefix('}') {
+                rest = after;
+                break;
+            }
+            let (key, after) = parse_json_string(rest)?;
+            rest = after.trim_start().strip_prefix(':')?.trim_start();
+            match key.as_str() {
+                "path" => {
+                    let (value, after) = parse_json_string(rest)?;
+                    entry.path = value;
+                    rest = after;
+                }
+                "scroll" => {
+                    let (value, after) = parse_u64(rest)?;
+                    entry.scroll = value;
+                    rest = after;
+                }
+                "caret" => {
+                    let (value, after) = parse_u64(rest)?;
+                    entry.caret = value;
+                    rest = after;
+                }
+                _ => return None,
+            }
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after.trim_start();
+            } else if !rest.starts_with('}') {
+                return None;
+            }
+        }
+        out.push(entry);
+        rest = rest.trim_start();
+    }
+}
+
 /// Minimal JSON string escaping for config labels (always simple in practice).
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -213,7 +367,9 @@ fn json_escape(s: &str) -> String {
 
 /// Loads the config from the OS config dir (defaults on any failure).
 pub fn load() -> Config {
-    config_dir().map_or_else(Config::default, |d| Config::load_from(&d))
+    let mut config = config_dir().map_or_else(Config::default, |d| Config::load_from(&d));
+    config.prune_missing();
+    config
 }
 
 impl Config {
@@ -239,6 +395,7 @@ mod tests {
             default_encoding: Some("UTF-16 LE".to_owned()),
             markdown_margin_h: 44,
             markdown_margin_v: 18,
+            ..Config::default()
         };
         cfg.save_to(dir.path()).expect("save test config");
         let loaded = Config::load_from(dir.path());
@@ -291,6 +448,7 @@ mod tests {
             default_encoding: None,
             markdown_margin_h: 50,
             markdown_margin_v: 70,
+            ..Config::default()
         };
         assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
 
@@ -309,6 +467,58 @@ mod tests {
         assert_eq!(reordered.default_encoding(), Some(Encoding::Utf8));
         assert_eq!(reordered.markdown_margin_h, 44);
         assert_eq!(reordered.markdown_margin_v, 18);
+    }
+
+    #[test]
+    fn recent_and_session_roundtrip_are_bounded() {
+        let dir = TempDir::new();
+        let a = dir.file("a.txt", b"a");
+        let b = dir.file("b.txt", b"b");
+        let mut cfg = Config::default();
+        cfg.remember_recent(&a);
+        cfg.remember_recent(&b);
+        cfg.remember_recent(&a);
+        assert_eq!(cfg.recent_paths[0], a.to_str().unwrap());
+        assert_eq!(cfg.recent_paths.len(), 2);
+        cfg.set_session_tabs(vec![SessionTab {
+            path: b.to_str().unwrap().to_owned(),
+            scroll: 12,
+            caret: 7,
+        }]);
+        let parsed = Config::parse(&cfg.to_json()).unwrap();
+        assert_eq!(parsed.recent_paths, cfg.recent_paths);
+        assert_eq!(parsed.session_tabs, cfg.session_tabs);
+
+        let many = (0..MAX_SESSION_TABS + 5)
+            .map(|i| SessionTab {
+                path: format!("p{i}"),
+                scroll: i as u64,
+                caret: 0,
+            })
+            .collect();
+        cfg.set_session_tabs(many);
+        assert_eq!(cfg.session_tabs.len(), MAX_SESSION_TABS);
+        assert_eq!(cfg.session_tabs[MAX_SESSION_TABS - 1].scroll, 19);
+    }
+
+    #[test]
+    fn prune_missing_drops_vanished_files() {
+        let dir = TempDir::new();
+        let a = dir.file("a.txt", b"a");
+        let mut cfg = Config::default();
+        cfg.remember_recent(&a);
+        cfg.recent_paths.push("definitely/missing".to_owned());
+        cfg.session_tabs.push(SessionTab {
+            path: a.to_str().unwrap().to_owned(),
+            ..SessionTab::default()
+        });
+        cfg.session_tabs.push(SessionTab {
+            path: "definitely/missing".to_owned(),
+            ..SessionTab::default()
+        });
+        cfg.prune_missing();
+        assert_eq!(cfg.recent_paths.len(), 1);
+        assert_eq!(cfg.session_tabs.len(), 1);
     }
 
     #[test]

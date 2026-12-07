@@ -13,8 +13,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use whim::doc::{Doc, PollResult, SaveOutcome};
-use whim::encoding::{self, ConvertStream, ConvertTransform, Encoding};
-use whim::open::open_blocking;
+use whim::encoding::{self, ConvertStream, ConvertTransform, Encoding, EncodingSource};
+use whim::open::{OpenOptions, open_blocking, open_blocking_with};
 use whim::source::{EolKind, read_clamped};
 use whim::undo::EditOrigin;
 
@@ -173,6 +173,68 @@ fn detect_legacy_encodings() {
         Encoding::Latin1,
         "windows-1252 detected as Latin-1"
     );
+}
+
+#[test]
+fn reinterpret_is_byte_identical_preserves_undo_and_disk() {
+    let dir = TempDir::new();
+    let path = dir.file("legacy.txt", b"caf\xe9\n");
+    let disk_before = std::fs::read(&path).unwrap();
+    let mut doc = open_doc(&path);
+    doc.apply_edit(0..0, b"# ", EditOrigin::Text, false)
+        .unwrap();
+    let edited = doc_bytes(&doc);
+
+    doc.reinterpret(Encoding::Utf16Le).unwrap();
+    assert_eq!(doc.encoding, Encoding::Utf16Le);
+    assert_eq!(doc.encoding_source, EncodingSource::Manual);
+    assert_eq!(doc_bytes(&doc), edited, "buffer bytes are untouched");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        disk_before,
+        "reinterpretation never writes the source file"
+    );
+    assert!(doc.undo(), "undo history survives a codec change");
+    assert_eq!(doc_bytes(&doc), disk_before);
+}
+
+#[test]
+fn configured_default_is_a_low_confidence_fallback_only() {
+    let dir = TempDir::new();
+    let empty = dir.file("empty.txt", b"");
+    let opened = open_blocking_with(
+        &empty,
+        OpenOptions {
+            default_encoding: Some(Encoding::Utf16Le),
+        },
+    )
+    .unwrap();
+    assert_eq!(opened.encoding, Encoding::Utf16Le);
+    assert_eq!(opened.encoding_source, EncodingSource::Default);
+
+    let sample = "\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30b9}\u{30c8}".repeat(40);
+    let sjis = dir.file("sjis-wins.txt", &encode_with(Encoding::ShiftJis, &sample));
+    let opened = open_blocking_with(
+        &sjis,
+        OpenOptions {
+            default_encoding: Some(Encoding::Utf16Le),
+        },
+    )
+    .unwrap();
+    assert_eq!(opened.encoding, Encoding::ShiftJis);
+    assert_eq!(opened.encoding_source, EncodingSource::Detected);
+}
+
+#[test]
+fn reinterpret_refuses_while_save_is_in_flight_then_succeeds() {
+    let dir = TempDir::new();
+    let path = dir.file("busy.txt", b"hello\n");
+    let mut doc = open_doc(&path);
+    doc.start_save(path.clone(), Box::new(|| {})).unwrap();
+    assert!(doc.reinterpret(Encoding::Latin1).is_err());
+    assert_eq!(finish_save(&mut doc), SaveOutcome::Saved);
+    doc.reinterpret(Encoding::Latin1).unwrap();
+    assert_eq!(doc.encoding_source, EncodingSource::Manual);
 }
 
 // ---- EOL detection (ENC-03) ----

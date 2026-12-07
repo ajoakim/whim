@@ -1,0 +1,27 @@
+[package]
+name = "gpui-vs-egui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone on purpose: GPUI-CE must not enter Whim's dependency graph.
+[workspace]
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard"] }
+gpui = { package = "gpui-ce", version = "0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "0.3.0" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = 0
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

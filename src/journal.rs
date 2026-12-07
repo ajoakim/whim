@@ -31,6 +31,7 @@
 //! handled by [`scan_journals`], which parses records until the first incomplete one and
 //! silently ignores the corrupt tail (never panicking).
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +54,98 @@ pub struct JournalRecord {
     pub offset: u64,
     pub old_len: u64,
     pub new_bytes: Vec<u8>,
+}
+
+/// Why a journal cannot be replayed safely over a document of a given length.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JournalReplayError {
+    /// `offset + old_len` overflowed `u64`.
+    Overflow { record: usize },
+    /// A record addresses bytes past the document as it exists after earlier records.
+    OutOfRange {
+        record: usize,
+        offset: u64,
+        old_len: u64,
+        base_len: u64,
+    },
+    /// A hostile journal with an unreasonable number of records was refused.
+    TooManyRecords { count: usize },
+    /// A validated record still failed while being applied (for example a read error).
+    Apply { record: usize, message: String },
+}
+
+impl fmt::Display for JournalReplayError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Overflow { record } => {
+                write!(f, "journal record {record} has an overflowing byte range")
+            }
+            Self::OutOfRange {
+                record,
+                offset,
+                old_len,
+                base_len,
+            } => write!(
+                f,
+                "journal record {record} addresses {offset}..{} but the document is {base_len} bytes",
+                offset.saturating_add(*old_len)
+            ),
+            Self::TooManyRecords { count } => {
+                write!(
+                    f,
+                    "journal has {count} records; refusing to replay an unbounded journal"
+                )
+            }
+            Self::Apply { record, message } => {
+                write!(f, "journal record {record} could not be applied: {message}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for JournalReplayError {}
+
+/// Maximum records accepted from one journal during recovery. The writer caps the
+/// journal at [`JOURNAL_CAP`], so this is a second, cheap hostile-input bound.
+pub const MAX_REPLAY_RECORDS: usize = 1_000_000;
+
+/// Validates every record against the document length it will meet when applied.
+///
+/// Records are applied in file order, so the simulated length shrinks/grows after each
+/// one. Replace All deliberately journals its spans high-to-low (non-monotonic offsets),
+/// so ordering is not rejected; the invariant that matters is that no range is clamped
+/// at EOF. Validation happens before the first edit, so a bad journal changes nothing.
+pub fn validate_journal(
+    records: &[JournalRecord],
+    base_len: u64,
+) -> Result<(), JournalReplayError> {
+    if records.len() > MAX_REPLAY_RECORDS {
+        return Err(JournalReplayError::TooManyRecords {
+            count: records.len(),
+        });
+    }
+    let mut len = base_len;
+    for (record, r) in records.iter().enumerate() {
+        let end = r
+            .offset
+            .checked_add(r.old_len)
+            .ok_or(JournalReplayError::Overflow { record })?;
+        if end > len {
+            return Err(JournalReplayError::OutOfRange {
+                record,
+                offset: r.offset,
+                old_len: r.old_len,
+                base_len: len,
+            });
+        }
+        let new_len = u64::try_from(r.new_bytes.len())
+            .map_err(|_| JournalReplayError::Overflow { record })?;
+        len = len
+            .checked_sub(r.old_len)
+            .and_then(|remaining| remaining.checked_add(new_len))
+            .ok_or(JournalReplayError::Overflow { record })?;
+    }
+    Ok(())
 }
 
 /// A leftover journal parsed at startup (D-11): the file identity of the base document
@@ -362,8 +455,16 @@ pub fn scan_journals(dir: &Path) -> Vec<RecoveredSession> {
 /// (but keeping earlier records) at the first incomplete or corrupt record (D-11).
 fn parse_journal_file(path: &Path) -> Option<RecoveredSession> {
     let file = File::open(path).ok()?;
-    let mut r = io::BufReader::new(file);
+    parse_journal_reader(&mut io::BufReader::new(file), path)
+}
 
+/// Parses a journal image from memory. Used by the fuzz target and hostile-fixture
+/// tests; discovery still goes through [`scan_journals`].
+pub fn parse_journal_bytes(bytes: &[u8]) -> Option<RecoveredSession> {
+    parse_journal_reader(&mut io::Cursor::new(bytes), Path::new("<memory>.whimjrnl"))
+}
+
+fn parse_journal_reader(r: &mut impl Read, path: &Path) -> Option<RecoveredSession> {
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
     if &magic != MAGIC {
@@ -374,7 +475,7 @@ fn parse_journal_file(path: &Path) -> Option<RecoveredSession> {
     if u32::from_le_bytes(v) != VERSION {
         return None;
     }
-    let base_path = match read_u64(&mut r)? {
+    let base_path = match read_u64(r)? {
         NO_PATH => None,
         len => {
             let len = usize::try_from(len).ok()?;
@@ -387,14 +488,14 @@ fn parse_journal_file(path: &Path) -> Option<RecoveredSession> {
             Some(PathBuf::from(String::from_utf8(buf).ok()?))
         }
     };
-    let file_len = read_u64(&mut r)?;
+    let file_len = read_u64(r)?;
     let mut flag = [0u8; 1];
     r.read_exact(&mut flag).ok()?;
     let mtime = match flag[0] {
         0 => None,
         1 => {
-            let secs = read_u64(&mut r)?;
-            let nanos = read_u32(&mut r)?;
+            let secs = read_u64(r)?;
+            let nanos = read_u32(r)?;
             decode_mtime(i64::from_le_bytes(secs.to_le_bytes()), nanos)
         }
         _ => return None,
@@ -402,7 +503,7 @@ fn parse_journal_file(path: &Path) -> Option<RecoveredSession> {
 
     // Records: keep every fully-written one; a partial/corrupt tail ends the scan (D-11).
     let mut records = Vec::new();
-    while let Some(rec) = read_record(&mut r) {
+    while let Some(rec) = read_record(r) {
         records.push(rec);
     }
 
@@ -803,5 +904,67 @@ mod tests {
             5
         );
         assert_eq!(&bytes[off + 24..], b"edits");
+    }
+
+    fn rec(offset: u64, old_len: u64, new_bytes: &[u8]) -> JournalRecord {
+        JournalRecord {
+            offset,
+            old_len,
+            new_bytes: new_bytes.to_vec(),
+        }
+    }
+
+    #[test]
+    fn replay_validation_rejects_overflow_and_out_of_range() {
+        assert_eq!(
+            validate_journal(&[rec(u64::MAX, 1, b"x")], 0),
+            Err(JournalReplayError::Overflow { record: 0 })
+        );
+        assert_eq!(
+            validate_journal(&[rec(3, 2, b"x")], 4),
+            Err(JournalReplayError::OutOfRange {
+                record: 0,
+                offset: 3,
+                old_len: 2,
+                base_len: 4,
+            })
+        );
+        // A later record is checked against the length left by the earlier one.
+        assert_eq!(
+            validate_journal(&[rec(0, 0, b"abc"), rec(3, 1, b"x")], 0),
+            Err(JournalReplayError::OutOfRange {
+                record: 1,
+                offset: 3,
+                old_len: 1,
+                base_len: 3,
+            })
+        );
+    }
+
+    #[test]
+    fn replay_validation_accepts_replace_all_and_undo_overlap() {
+        // Replace All journals spans high-to-low; undo inverses intentionally overlap
+        // the records they neutralize. Neither is an error when each range fits.
+        let replace_all = [rec(4, 3, b"bar"), rec(0, 3, b"bar")];
+        validate_journal(&replace_all, 7).expect("high-to-low replace plan");
+        let undo = [rec(0, 0, b"A"), rec(0, 1, b"a")];
+        validate_journal(&undo, 5).expect("undo inverse may overlap");
+        validate_journal(&[], 0).expect("empty journal");
+    }
+
+    #[test]
+    fn parse_journal_bytes_never_allocates_on_an_absurd_record() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        bytes.extend_from_slice(&VERSION.to_le_bytes());
+        bytes.extend_from_slice(&NO_PATH.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&u64::MAX.to_le_bytes());
+        let parsed = parse_journal_bytes(&bytes).expect("header is valid");
+        assert!(parsed.records.is_empty(), "corrupt tail is dropped");
+        assert!(parse_journal_bytes(b"not a journal").is_none());
     }
 }

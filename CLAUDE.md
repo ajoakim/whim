@@ -9,11 +9,11 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 
 ### Constraints
 
-- **Tech stack**: Rust — no GC, mmap-friendly, small static binaries; Go GUI options are heavier or webview-based
+- **Tech stack**: Rust — no GC, chunk-friendly positional I/O, small static binaries; Go GUI options are heavier or webview-based
 - **Platforms**: Windows, Linux, macOS — all three are first-class
 - **Performance**: < ~200 ms cold startup; < 1 s to first page of a 20 GB file; idle RAM in tens of MB
 - **Footprint**: single portable binary on Windows/Linux, target < ~15 MB, no runtime/installer dependency; macOS ships as an unsigned `.app` bundle (Apple requires a bundle for "Open with"; signing deferred to v2)
-- **Memory model**: never read a whole file into memory; all views (text, hex, search) must work over mmap/chunks
+- **Memory model**: never read a whole file into memory; all views (text, hex, search) must work over positional reads and bounded chunks (no mmap)
 - **UI**: minimal — tabs + editor + status bar, menus for everything else
 <!-- GSD:project-end -->
 
@@ -29,7 +29,7 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 | eframe backend: **glow** (OpenGL), not wgpu | `default-features = false, features = ["glow", "default_fonts"?, "x11", "wayland", "accesskit"]` | Rendering | wgpu adds several MB of binary and slower startup (adapter and device init, shader compile). glow starts faster and is smaller. Plain 2D text and rects don't need wgpu. Caveat: OpenGL on old or VM Windows machines. Keep wgpu as a fallback behind a cargo feature only if needed. | MEDIUM |
 | winit (transitive) | 0.30.x (via egui-winit) | Window/events | Comes with eframe. Do not depend on it directly. | HIGH |
 - **Slint 1.18.1**: Strong startup and footprint, but the text editing widget is its own model. A custom virtualized 20 GB text view with selection and IME means fighting the toolkit. Its license is GPLv3, royalty-free, or commercial, which adds friction. Its declarative `.slint` layer is extra surface for a "tabs + canvas + status bar" app. Runner-up.
-- **iced 0.14.0**: Retained Elm architecture, wgpu by default (larger, slower start). Custom canvas widgets are possible but heavier. Its text stack (cosmic-text) is good, but nothing there matches the need for a mmap-backed buffer.
+- **iced 0.14.0**: Retained Elm architecture, wgpu by default (larger, slower start). Custom canvas widgets are possible but heavier. Its text stack (cosmic-text) is good, but nothing there matches the need for a positional/chunk-backed buffer.
 - **Xilem 0.4.0 / Floem 0.2.0**: Pre-1.0, with API churn and weak accessibility and IME maturity. Reject for a daily-driver tool.
 - **Native wrappers (win32/Cocoa/GTK per OS)**: Three UI codebases. This breaks "minimal and lightweight to build". Reject.
 - **Tauri/webview**: Violates the footprint and RAM targets.
@@ -39,12 +39,12 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 ### Buffer / Storage (custom; no off-the-shelf crate fits)
 | Technology | Version | Purpose | Why | Confidence |
 |------------|---------|---------|-----|------------|
-| memmap2 | 0.9.12 | Read-only mapping of the original file | The only maintained mmap crate. 64-bit address space maps 20 GB+ without loading it. | HIGH |
-| **Custom piece table** (own module) | n/a | Edit model | Pieces are `(source, offset, len)`, where source is either the mmap'd original or an append-only "add" buffer. Edits are O(log n) in pieces, and RAM is proportional to the number of edits, not file size. Back the piece list with a balanced tree or a B-tree. Do not use a Vec if heavy edit counts are expected. | HIGH on approach, MEDIUM on implementation effort |
+| No `memmap2` (Phase 2 decision) | — | Positional reads + bounded LRU | The implementation uses `FileSource` positional reads and a bounded chunk cache; mmap was removed because a changed/truncated mapping is a SIGBUS/UB hazard. | HIGH |
+| **Custom piece table** (own module) | n/a | Edit model | Pieces are `(source, offset, len)`, where source is either the positional original or an append-only "add" buffer. Edits are O(log n) in pieces, and RAM is proportional to the number of edits, not file size. Back the piece list with a balanced tree or a B-tree. Do not use a Vec if heavy edit counts are expected. | HIGH on approach, MEDIUM on implementation effort |
 | memchr | 2.x | SIMD newline scan / literal search | Line indexing and literal find at memory-bandwidth speed | HIGH |
 | Sparse line index (custom) | n/a | Line to byte offset | A background thread scans for `\n` and stores checkpoints every N lines (or every 64 KB). Jump-to-line reads from the nearest checkpoint. Never store one offset per line (a 20 GB log has billions). Piece-table edits adjust checkpoint deltas. | MEDIUM |
 | tempfile (or manual) | 3.x | Save via temp + atomic rename | See pitfall below | HIGH |
-- **ropey 1.6.1 and crop 0.4.3** store text as owned chunks in memory. They have no mmap-backed leaf. Loading a 20 GB file into a rope violates the core value. Either could serve only as a small-file fast path, but two buffer implementations double the bug surface. Skip them.
+- **ropey 1.6.1 and crop 0.4.3** store text as owned chunks in memory. They have no chunk-backed leaf. Loading a 20 GB file into a rope violates the core value. Either could serve only as a small-file fast path, but two buffer implementations double the bug surface. Skip them.
 - **xi-rope 0.3.0**: Abandoned upstream, and also in-memory.
 - **piece-table 0.1.0**: A toy crate. Don't use it.
 ### Encoding
@@ -63,7 +63,7 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 | regex (`regex::bytes`) | 1.13.1 | Regex find/replace | Run `bytes::Regex` over chunks of the piece-table stream (e.g. 1-8 MB) with an overlap region sized to the max match length (or to line boundaries). Disable unneeded Unicode features to cut size: `default-features = false, features = ["std", "perf", "unicode"]` (drop `unicode` pieces only if acceptable). | HIGH |
 | memchr (memmem) | 2.x | Literal / case-sensitive plain search | Fast path when the query has no regex metacharacters | HIGH |
 | regex-automata | 0.4.18 | Only if you need streaming/lazy DFA control | Not needed initially. `regex` is sufficient. | MEDIUM |
-| grep-searcher | 0.1.17 | (Not recommended) | It is built around line-oriented, file/mmap sources and does not understand a piece table. Reimplementing the chunk loop is about 100 lines and you control cancellation and progress. | MEDIUM |
+| grep-searcher | 0.1.17 | (Not recommended) | It is built around line-oriented, file/chunk sources and does not understand a piece table. Reimplementing the chunk loop is about 100 lines and you control cancellation and progress. | MEDIUM |
 ### Markdown
 | Library | Version | Purpose | Why | Confidence |
 |---------|---------|---------|-----|------------|
@@ -104,7 +104,7 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 | GUI | egui/eframe | iced 0.14 | wgpu-first, heavier, retained model |
 | GUI | egui/eframe | Xilem 0.4 / Floem 0.2 | Pre-1.0 churn, immature a11y/IME |
 | Renderer | glow | wgpu | Bigger binary and slower init |
-| Buffer | Custom piece table over memmap2 | ropey 1.6.1 / crop 0.4.3 | In-memory only. Loading 20 GB violates the core value. |
+| Buffer | Custom piece table over positional `FileSource` | ropey 1.6.1 / crop 0.4.3 | In-memory only. Loading 20 GB violates the core value. |
 | Syntax | syntect (fancy-regex) | tree-sitter 0.27 | Per-language C grammars, size, needs full tree |
 | Syntax | syntect fancy-regex | syntect onig | C dependency, harder cross-compile |
 | Search | regex::bytes + custom chunk loop | grep-searcher | Line-oriented, not piece-table aware |
@@ -117,7 +117,7 @@ A small, lightweight, cross-platform desktop file editor in the spirit of Notepa
 # Dev / CI
 ## Sources
 - crates.io API, queried 2026-10-31 for all version numbers (HIGH): eframe/egui 0.37.0 (published 2026-10-15), iced 0.14.0, slint 1.18.1, xilem 0.4.0, floem 0.2.0, memmap2 0.9.12, ropey 1.6.1, crop 0.4.3, xi-rope 0.3.0, syntect 5.3.0, tree-sitter 0.27.1, regex 1.13.1, regex-automata 0.4.18, grep-searcher 0.1.17, chardetng 1.0.0, encoding_rs 0.8.44, pulldown-cmark 0.13.6, comrak 0.59.0, egui_commonmark 0.26.0, interprocess 2.4.7, single-instance 0.3.3, rfd 0.17.2, directories 6.0.0, lexopt 0.3.2, clap 4.6.7, winit 0.30.13.
-- Context7, official docs and benchmarks were NOT consulted in this pass. Claims about startup time, binary size, IME quality, wgpu vs glow, the macOS Apple Event path and egui feature names come from training knowledge and are MEDIUM/LOW. A Phase 0 spike must validate them: a walking skeleton that mmaps a 20 GB file, paints the first page, and records cold start, idle RSS and stripped size on all three OSes.
+- Context7, official docs and benchmarks were NOT consulted in this pass. Claims about startup time, binary size, IME quality, wgpu vs glow, the macOS Apple Event path and egui feature names come from training knowledge and are MEDIUM/LOW. A Phase 0 spike must validate them: a walking skeleton that opens a 20 GB file with positional reads, paints the first page, and records cold start, idle RSS and stripped size on all three OSes.
 <!-- GSD:stack-end -->
 
 <!-- GSD:conventions-start source:CONVENTIONS.md -->

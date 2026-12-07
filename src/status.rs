@@ -146,10 +146,20 @@ pub struct StatusCtx<'a> {
     pub offset: u64,
     pub len: u64,
     pub encoding: &'a str,
+    /// The user chose this codec without rewriting the file.
+    pub encoding_manual: bool,
     pub eol: EolKind,
     pub indexing_pct: Option<u8>,
     pub copying_text: Option<&'a str>,
     pub saving_text: Option<&'a str>,
+    /// Streaming search progress or final match count (SRCH-01/03).
+    pub search_text: Option<&'a str>,
+    /// True while the search worker can still be cancelled.
+    pub search_cancel: bool,
+    /// Read-only follow mode is active for this tab (OPEN-08).
+    pub tail: bool,
+    /// Tail following is paused because the user scrolled up.
+    pub tail_paused: bool,
     pub transient: Option<&'a TransientMsg>,
     pub bench: bool,
     pub startup_ms: Option<u64>,
@@ -162,12 +172,15 @@ pub struct StatusAction {
     pub cancel_indexing: bool,
     pub cancel_copy: bool,
     pub cancel_saving: bool,
+    pub cancel_search: bool,
     /// The encoding label was clicked — open the encoding dropdown (ENC-02).
     pub open_encoding_menu: bool,
     /// The EOL label was clicked — open the line-ending dropdown (ENC-03).
     pub open_eol_menu: bool,
     /// The convert-offer button was clicked — run the streaming conversion (ENC-02/03).
     pub convert_and_save: bool,
+    /// The Follow chip was clicked — resume tail auto-scroll.
+    pub follow_clicked: bool,
 }
 
 fn small(text: impl Into<String>, color: egui::Color32) -> RichText {
@@ -184,9 +197,11 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
         cancel_indexing: false,
         cancel_copy: false,
         cancel_saving: false,
+        cancel_search: false,
         open_encoding_menu: false,
         open_eol_menu: false,
         convert_and_save: false,
+        follow_clicked: false,
     };
 
     ui.horizontal_centered(|ui| {
@@ -225,10 +240,15 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 text: copy_size_text(cx.len),
                 est_width: 64,
             });
+            let encoding_text = if cx.encoding_manual {
+                format!("{} (manual)", cx.encoding)
+            } else {
+                cx.encoding.to_owned()
+            };
             all.push(Segment {
                 kind: SegmentKind::Encoding,
-                text: cx.encoding.to_owned(),
-                est_width: 48,
+                est_width: (encoding_text.len() as u32) * 7,
+                text: encoding_text,
             });
             all.push(Segment {
                 kind: SegmentKind::Eol,
@@ -238,6 +258,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
             let right_reserve = if cx.indexing_pct.is_some()
                 || cx.copying_text.is_some()
                 || cx.saving_text.is_some()
+                || cx.search_text.is_some()
             {
                 180.0
             } else if cx.bench {
@@ -289,6 +310,18 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 }
                 divider(ui);
             }
+            if cx.tail {
+                if cx.tail_paused
+                    && ui
+                        .add(egui::Button::new(small("Follow", theme::ACCENT)).frame(false))
+                        .on_hover_text("Jump to the end and resume following")
+                        .clicked()
+                {
+                    action.follow_clicked = true;
+                }
+                ui.label(small("TAIL", theme::ACCENT));
+                divider(ui);
+            }
             if cx.bench {
                 ui.label(small(BACKEND, theme::MUTED));
                 divider(ui);
@@ -297,6 +330,18 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     None => "Startup \u{2014} ms".to_owned(),
                 };
                 ui.label(small(s, theme::MUTED));
+            }
+            if let Some(search_lbl) = cx.search_text {
+                if cx.search_cancel
+                    && ui
+                        .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                        .on_hover_text("Cancel search (Esc)")
+                        .clicked()
+                {
+                    action.cancel_search = true;
+                }
+                ui.label(small(search_lbl, theme::MUTED));
+                divider(ui);
             }
             if let Some(saving_lbl) = cx.saving_text {
                 if ui

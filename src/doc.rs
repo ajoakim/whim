@@ -7,7 +7,9 @@ use crate::copy::{CopyJob, CopyMsg};
 use crate::encoding::{ConvertTransform, Encoding, EncodingSource, decode_bytes};
 use crate::filesource::{self, FileIdentity, FileSource, ProbeError};
 use crate::goto::{self, GotoTarget};
-use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
+use crate::journal::{
+    JournalRecord, JournalReplayError, RecoveryJournal, recovery_dir, validate_journal,
+};
 use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
 use crate::markdown::{self, MarkdownDoc};
 use crate::open::{self, Opened};
@@ -41,6 +43,20 @@ pub enum PollResult {
     /// The file changed on disk; [`Doc::external_change`] now carries the new identity.
     Changed,
     /// The path no longer exists (deleted / renamed away); [`Doc::path_gone`] is set.
+    Gone,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TailPoll {
+    /// Not polled (tail off, no path, no file source, or the 250 ms throttle).
+    NA,
+    /// The file length is unchanged since the last poll.
+    Unchanged,
+    /// `n` new bytes were appended at the old end and are now in the buffer.
+    Appended(u64),
+    /// The file shrank; tail stopped and the Phase 5 external-change banner owns it.
+    Truncated,
+    /// The path vanished; tail stopped and the Phase 5 `path_gone` path owns it.
     Gone,
 }
 
@@ -173,8 +189,15 @@ pub struct Doc {
     pub eol: EolKind,
     pub notice: Option<&'static str>,
     pub frozen: bool,
-    /// Read-only follow mode (implemented in 06-05); Replace All is disabled.
+    /// Read-only follow mode (OPEN-08); Replace All is disabled while set.
     pub tail: bool,
+    /// Whether new tail bytes auto-scroll the view. Scrolling up clears it; the
+    /// Follow chip sets it again.
+    pub tail_follow: bool,
+    /// File length observed by the last tail poll/appended chunk.
+    tail_last_len: u64,
+    /// Throttle state for [`Doc::poll_tail`].
+    tail_last_poll: Instant,
     pub wrap_auto_disabled: bool,
     pub generation: u64,
     /// Recovery journal for unsaved edits (D-09..D-12); created lazily on the first
@@ -268,6 +291,9 @@ impl Doc {
             notice: None,
             frozen: false,
             tail: false,
+            tail_follow: false,
+            tail_last_len: 0,
+            tail_last_poll: Instant::now(),
             wrap_auto_disabled: false,
             generation,
             journal: None,
@@ -359,6 +385,9 @@ impl Doc {
             notice: None,
             frozen: false,
             tail: false,
+            tail_follow: false,
+            tail_last_len: len,
+            tail_last_poll: Instant::now(),
             wrap_auto_disabled,
             generation,
             journal: None,
@@ -1219,7 +1248,8 @@ impl Doc {
     /// - `Unchanged`: identity matches (a `path_gone` doc whose path is valid again
     ///   clears the flag here).
     pub fn poll_change(&mut self, now: Instant) -> PollResult {
-        if self.path.is_none() || self.file_source.is_none() || self.save_job.is_some() {
+        if self.path.is_none() || self.file_source.is_none() || self.save_job.is_some() || self.tail
+        {
             return PollResult::NA;
         }
         if now.duration_since(self.last_poll) < Self::CHANGE_POLL {
@@ -1257,6 +1287,130 @@ impl Doc {
                 }
             }
         }
+    }
+
+    // ---- Tail mode (OPEN-08) ----
+
+    /// Minimum interval between tail metadata probes. The probe is one
+    /// `metadata` syscall; appended bytes are read positionally at the old end.
+    pub const TAIL_POLL: Duration = Duration::from_millis(250);
+    /// Per-poll read budget so a burst cannot block the UI thread.
+    const TAIL_READ_BUDGET: usize = 8 * 1024 * 1024;
+
+    /// Enables or disables read-only follow mode. Only file-backed docs can tail.
+    pub fn set_tail(&mut self, on: bool) -> Result<(), String> {
+        if on {
+            let Some(source) = self.file_source.as_ref() else {
+                return Err("Tail mode needs a file opened from disk".to_owned());
+            };
+            self.tail = true;
+            self.tail_follow = true;
+            self.tail_last_len = source.identity().len;
+            self.tail_last_poll = Instant::now()
+                .checked_sub(Self::TAIL_POLL)
+                .unwrap_or_else(Instant::now);
+            self.touch_poll();
+        } else {
+            self.tail = false;
+            self.tail_follow = false;
+        }
+        Ok(())
+    }
+
+    /// Probes the file for append-only growth and appends at most 8 MiB. Any
+    /// shrink stops tail and hands the decision to the Phase 5 change banner.
+    pub fn poll_tail(&mut self, now: Instant) -> TailPoll {
+        if !self.tail {
+            return TailPoll::NA;
+        }
+        let Some(path) = self.path.clone() else {
+            return TailPoll::NA;
+        };
+        if self.file_source.is_none() || now.duration_since(self.tail_last_poll) < Self::TAIL_POLL {
+            return TailPoll::NA;
+        }
+        self.tail_last_poll = now;
+        match filesource::probe_identity(&path) {
+            Err(ProbeError::Gone) => {
+                self.tail = false;
+                self.tail_follow = false;
+                self.path_gone = true;
+                self.external_change = None;
+                self.markdown_cache = None;
+                self.table_cache = None;
+                TailPoll::Gone
+            }
+            Err(ProbeError::Io(_)) => TailPoll::NA,
+            Ok(id) if id.len < self.tail_last_len => {
+                self.tail = false;
+                self.tail_follow = false;
+                self.external_change = Some(id);
+                self.markdown_cache = None;
+                self.table_cache = None;
+                TailPoll::Truncated
+            }
+            Ok(id) if id.len > self.tail_last_len => {
+                let Some(old) = self.file_source.as_ref() else {
+                    return TailPoll::NA;
+                };
+                let fresh = match old.reidentified() {
+                    Ok(f) => Arc::new(f),
+                    Err(_) => return TailPoll::NA,
+                };
+                let take = id
+                    .len
+                    .saturating_sub(self.tail_last_len)
+                    .min(Self::TAIL_READ_BUDGET as u64);
+                let Ok(take_usize) = usize::try_from(take) else {
+                    return TailPoll::NA;
+                };
+                let mut bytes = vec![0u8; take_usize];
+                if fresh.read_range(self.tail_last_len, &mut bytes).is_err() {
+                    return TailPoll::NA;
+                }
+                let was_clean = !self.is_dirty();
+                // Swap first: the original pieces must read through a source
+                // whose identity matches the grown file before the append.
+                self.buffer
+                    .swap_original(Arc::clone(&fresh) as Arc<dyn TextSource>);
+                self.file_source = Some(Arc::clone(&fresh));
+                self.tail_append(&bytes);
+                if was_clean {
+                    self.undo.mark_clean(self.buffer.version());
+                }
+                self.tail_last_len = self.tail_last_len.saturating_add(take);
+                self.accepted_identity = Some(fresh.identity());
+                self.external_change = None;
+                self.path_gone = false;
+                TailPoll::Appended(take)
+            }
+            Ok(id) => {
+                self.accepted_identity = Some(id);
+                self.external_change = None;
+                self.path_gone = false;
+                TailPoll::Unchanged
+            }
+        }
+    }
+
+    /// Appends already-read tail bytes as a baseline shift: no undo entry, no
+    /// journal record, and a clean document stays clean. The line index advances
+    /// with the document's newline alignment.
+    pub fn tail_append(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let old_len = self.buffer.len();
+        let was_clean = !self.is_dirty();
+        let new_nl = count_newlines(bytes, old_len, NewlineScan::for_encoding(self.encoding));
+        self.buffer.append_bytes(bytes);
+        self.index
+            .apply_edit(old_len, 0, 0, bytes.len() as u64, new_nl);
+        if was_clean {
+            self.undo.mark_clean(self.buffer.version());
+        }
+        self.markdown_cache = None;
+        self.table_cache = None;
     }
 
     /// Forces the next [`poll_change`](Self::poll_change) to probe immediately —
@@ -1508,6 +1662,79 @@ impl Doc {
         }
     }
 
+    /// Changes how the existing bytes are decoded without writing the file.
+    /// The piece table, undo history and byte offsets are preserved; decoding,
+    /// markdown/table caches and the line-index scan mode are rebuilt for the
+    /// new codec. Refuses while a save is in flight (the worker owns a snapshot
+    /// and may still write old-codec bytes) and cancels Replace All/table work.
+    pub fn reinterpret(&mut self, to: Encoding) -> Result<(), String> {
+        self.reinterpret_with_notify(to, Box::new(|| {}))
+    }
+
+    /// [`reinterpret`](Self::reinterpret) with a repaint callback for the
+    /// restarted background line indexer.
+    pub fn reinterpret_with_notify(
+        &mut self,
+        to: Encoding,
+        notify: Box<dyn Fn() + Send>,
+    ) -> Result<(), String> {
+        if self.save_job.is_some() {
+            return Err("a save is in progress; wait for it to finish".to_owned());
+        }
+        // Read before mutating so a changed/frozen buffer leaves the doc intact.
+        let head = read_clamped(&self.buffer, 0, open::HEAD_BYTES)
+            .map_err(|error| format!("could not read the document: {error}"))?;
+        let len = self.buffer.len();
+
+        if let Some(job) = self.replace_job.take() {
+            job.cancel();
+        }
+        self.finish_replace_job();
+        self.cancel_index();
+        // Detach the table worker: its sender now has no receiver, so even when
+        // the parse finishes it cannot install a stale model.
+        self.table_job = None;
+        self.markdown_cache = None;
+        self.table_cache = None;
+        self.pending_convert = None;
+        self.convert_offer = None;
+        self.convert_target = None;
+        self.pending_jump = None;
+        self.text_view.invalidate_layout();
+
+        self.encoding = to;
+        self.encoding_source = EncodingSource::Manual;
+        self.has_bom = match to {
+            Encoding::Utf8 => head.starts_with(&[0xEF, 0xBB, 0xBF]),
+            Encoding::Utf16Le => head.starts_with(&[0xFF, 0xFE]),
+            Encoding::Utf16Be => head.starts_with(&[0xFE, 0xFF]),
+            _ => false,
+        };
+        self.eol = if to.is_utf16() {
+            open::eol_of_utf16(&head, to == Encoding::Utf16Le)
+        } else {
+            open::eol_of_sample(&head)
+        };
+        // A UTF-16 stream contains NUL bytes but is text, not a binary file.
+        self.binary = open::looks_binary(&head) && !to.is_utf16();
+
+        let scan = NewlineScan::for_encoding(to);
+        self.index = LineIndex::new(len, &head, scan);
+        self.index_job = if len > 0 {
+            // Scan a snapshot of the piece table, not the file: reinterpretation
+            // preserves unsaved edits and may apply to an untitled document.
+            Some(spawn_indexer(
+                self.generation,
+                Box::new(self.buffer.snapshot()),
+                notify,
+                scan,
+            ))
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     /// Updates codec state and rebuilds the line index after a successful
     /// conversion save (the bytes on disk are now in the new codec/EOL).
     fn apply_converted(&mut self, pc: PendingConvert, notify: Box<dyn Fn() + Send>) {
@@ -1601,21 +1828,32 @@ impl Doc {
     }
 
     /// Replays recorded journal edits into this doc in order (D-11 recovery), returning
-    /// how many applied. Offsets clamp like normal edits; records that cannot apply are
-    /// skipped. Each applied edit is undoable and re-journalled — recovered edits stay
+    /// how many applied. The whole journal is validated against the current buffer before
+    /// the first edit, so a hostile or stale record cannot clamp at EOF or leave a partial
+    /// replay. Each applied edit is undoable and re-journalled — recovered edits stay
     /// crash-protected until the user saves.
     pub fn replay_journal(&mut self, records: &[JournalRecord]) -> usize {
+        self.replay_journal_checked(records).unwrap_or(0)
+    }
+
+    /// Checked form of [`replay_journal`](Self::replay_journal). On validation failure the
+    /// buffer is untouched and the error lets the app quarantine and resurface the journal.
+    pub fn replay_journal_checked(
+        &mut self,
+        records: &[JournalRecord],
+    ) -> Result<usize, JournalReplayError> {
+        validate_journal(records, self.buffer.len())?;
         let mut applied = 0;
-        for r in records {
-            let end = r.offset.saturating_add(r.old_len);
-            if self
-                .apply_edit(r.offset..end, &r.new_bytes, EditOrigin::Text, false)
-                .is_ok()
-            {
-                applied += 1;
-            }
+        for (record, r) in records.iter().enumerate() {
+            let end = r.offset + r.old_len;
+            self.apply_edit(r.offset..end, &r.new_bytes, EditOrigin::Text, false)
+                .map_err(|error| JournalReplayError::Apply {
+                    record,
+                    message: error.to_string(),
+                })?;
+            applied += 1;
         }
-        applied
+        Ok(applied)
     }
 
     /// Resets the document in place after a reload, cancelling any running workers and clamping
@@ -1700,6 +1938,10 @@ impl Doc {
         self.pending_jump = None;
         self.eol = opened.eol;
         self.frozen = false;
+        self.tail = false;
+        self.tail_follow = false;
+        self.tail_last_len = opened.len;
+        self.tail_last_poll = Instant::now();
         self.generation = generation;
     }
 
@@ -2068,6 +2310,14 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(doc.table().is_some());
+        #[cfg(not(feature = "parquet"))]
+        assert!(
+            doc.table()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("not enabled"))
+        );
     }
 
     #[test]
@@ -2900,6 +3150,94 @@ mod tests {
         let re = scan_journals(jdir.path());
         assert_eq!(re.len(), 1);
         assert_eq!(re[0].records.len(), 2);
+    }
+
+    #[test]
+    fn hostile_journal_offsets_are_rejected_without_mutating_the_document() {
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("hostile.txt", b"abc");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+        let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+
+        let out_of_range = [JournalRecord {
+            offset: 2,
+            old_len: 9,
+            new_bytes: b"overwrite".to_vec(),
+        }];
+        let error = doc.replay_journal_checked(&out_of_range).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                crate::journal::JournalReplayError::OutOfRange { record: 0, .. }
+            ),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
+        assert!(
+            !doc.is_dirty(),
+            "a rejected journal must not create an undo entry"
+        );
+
+        let overflow = [JournalRecord {
+            offset: u64::MAX,
+            old_len: 1,
+            new_bytes: Vec::new(),
+        }];
+        assert!(matches!(
+            doc.replay_journal_checked(&overflow).unwrap_err(),
+            crate::journal::JournalReplayError::Overflow { .. }
+        ));
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn crash_recovery_boundary_replays_after_relaunch() {
+        // Simulate process death at the recovery boundary: the journal survives the
+        // Doc without running Drop, then a fresh Doc replays it over the base file.
+        let dir = TempDir::new();
+        let jdir = TempDir::new();
+        let path = dir.file("crash.txt", b"base\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        attach_test_journal(&mut doc, jdir.path());
+        doc.apply_edit(5..5, b" unsaved", EditOrigin::Text, false)
+            .unwrap();
+        let mut journal = doc.journal.take().expect("edit journaled");
+        journal.keep();
+        drop(journal);
+        drop(doc);
+
+        let sessions = scan_journals(jdir.path());
+        assert_eq!(sessions.len(), 1, "crashed journal remains discoverable");
+        let session = sessions.into_iter().next().unwrap();
+        assert_eq!(session.file_len, 5);
+
+        let opened = open_blocking(&path).unwrap();
+        let mut relaunched = Doc::new(opened, 2, Box::new(|| {}));
+        attach_test_journal(&mut relaunched, jdir.path());
+        assert_eq!(
+            relaunched.replay_journal_checked(&session.records).unwrap(),
+            1
+        );
+        assert_eq!(
+            read_clamped(&relaunched.buffer, 0, relaunched.len() as usize).unwrap(),
+            b"base\n unsaved"
+        );
+        assert!(relaunched.is_dirty());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"base\n",
+            "base file untouched"
+        );
     }
 
     #[test]
@@ -3800,5 +4138,164 @@ mod tests {
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
             b">> LONG X"
         );
+    }
+
+    #[test]
+    fn reinterpret_preserves_bytes_disk_and_undo() {
+        let dir = TempDir::new();
+        let path = dir.file("legacy.txt", "caf\u{e9}\n".as_bytes());
+        let disk_before = std::fs::read(&path).unwrap();
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.apply_edit(0..0, b"# ", EditOrigin::Text, false)
+            .unwrap();
+        let edited = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+        let undo_len = doc.undo.undo_len();
+        doc.convert_offer = Some("Convert & Save as UTF-16 LE".to_owned());
+        doc.convert_target = Some((Encoding::Utf16Le, None));
+
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        assert!(doc.convert_offer.is_none());
+        assert!(doc.convert_target.is_none());
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert_eq!(doc.encoding_source, EncodingSource::Manual);
+        assert!(!doc.has_bom);
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            edited,
+            "reinterpretation must not rewrite the buffer"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), disk_before);
+        assert_eq!(doc.undo.undo_len(), undo_len, "undo history preserved");
+
+        assert!(doc.undo());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            disk_before
+        );
+    }
+
+    #[test]
+    fn reinterpret_recomputes_bom_for_new_codec() {
+        let dir = TempDir::new();
+        let utf8_bom = dir.file("u8bom.txt", b"\xEF\xBB\xBFhello\n");
+        let mut a = Doc::new(open_blocking(&utf8_bom).unwrap(), 1, Box::new(|| {}));
+        a.reinterpret(Encoding::Utf16Le).unwrap();
+        assert!(!a.has_bom, "UTF-8 BOM is not a UTF-16LE BOM");
+
+        let mut le = vec![0xFF, 0xFE];
+        le.extend_from_slice(
+            &"hello\n"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let utf16_bom = dir.file("le.txt", &le);
+        let mut b = Doc::new(open_blocking(&utf16_bom).unwrap(), 1, Box::new(|| {}));
+        b.reinterpret(Encoding::Utf8).unwrap();
+        assert!(!b.has_bom, "UTF-16LE BOM is not a UTF-8 BOM");
+    }
+
+    #[test]
+    fn reinterpret_refuses_while_save_in_flight() {
+        let dir = TempDir::new();
+        let path = dir.file("busy.txt", b"hello\n");
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        doc.start_save(path, Box::new(|| {})).unwrap();
+        let error = doc.reinterpret(Encoding::Latin1).unwrap_err();
+        assert!(error.contains("save is in progress"), "got: {error}");
+        doc.cancel_save();
+    }
+
+    // ---- 06-05: tail mode (OPEN-08) ----
+
+    #[test]
+    fn tail_requires_a_file_and_appends_cleanly() {
+        let mut untitled = Doc::new_empty(1);
+        assert!(untitled.set_tail(true).is_err());
+
+        let dir = TempDir::new();
+        let path = dir.file("tail.log", b"one\ntwo\n");
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        let undo_len = doc.undo.undo_len();
+        doc.set_tail(true).unwrap();
+        append_external(&path, b"three\nfour\n");
+        let t = Instant::now() + Duration::from_secs(1);
+        assert_eq!(doc.poll_tail(t), TailPoll::Appended(11));
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, 64).unwrap(),
+            b"one\ntwo\nthree\nfour\n"
+        );
+        assert!(
+            !doc.is_dirty(),
+            "tail bytes are a baseline shift, not an edit"
+        );
+        assert_eq!(doc.undo.undo_len(), undo_len);
+        assert!(doc.tail);
+        assert!(doc.tail_follow);
+
+        // A second poll inside the 250 ms window does not touch the file.
+        assert_eq!(doc.poll_tail(t + Duration::from_millis(100)), TailPoll::NA);
+        doc.set_tail(false).unwrap();
+        assert!(!doc.tail);
+    }
+
+    #[test]
+    fn tail_stops_on_truncate_and_delete() {
+        let dir = TempDir::new();
+        let path = dir.file("shrink.log", b"one\ntwo\n");
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        doc.set_tail(true).unwrap();
+        std::fs::write(&path, b"one\n").unwrap();
+        let t = Instant::now() + Duration::from_secs(1);
+        assert_eq!(doc.poll_tail(t), TailPoll::Truncated);
+        assert!(!doc.tail);
+        assert!(!doc.tail_follow);
+        assert!(doc.external_change.is_some());
+        assert_eq!(read_clamped(&doc.buffer, 0, 64).unwrap(), b"one\ntwo\n");
+
+        let gone_path = dir.file("gone.log", b"hello\n");
+        let mut gone = Doc::new(open_blocking(&gone_path).unwrap(), 1, Box::new(|| {}));
+        gone.journal_broken = true;
+        gone.set_tail(true).unwrap();
+        std::fs::remove_file(&gone_path).unwrap();
+        assert_eq!(gone.poll_tail(t + Duration::from_secs(2)), TailPoll::Gone);
+        assert!(!gone.tail);
+        assert!(gone.path_gone);
+    }
+
+    #[test]
+    fn tail_keeps_a_dirty_document_dirty_and_updates_utf16_lines() {
+        let dir = TempDir::new();
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend_from_slice(
+            &"one\r\n"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        let path = dir.file("u16.log", &bytes);
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        doc.apply_edit(0..0, b"X", EditOrigin::Text, false).unwrap();
+        assert!(doc.is_dirty());
+        doc.set_tail(true).unwrap();
+        let mut appended = Vec::new();
+        appended.extend_from_slice(
+            &"two\r\n"
+                .encode_utf16()
+                .flat_map(|u| u.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+        append_external(&path, &appended);
+        assert_eq!(
+            doc.poll_tail(Instant::now() + Duration::from_secs(1)),
+            TailPoll::Appended(appended.len() as u64)
+        );
+        assert!(doc.is_dirty(), "a dirty document stays dirty after tailing");
+        assert_eq!(doc.index.total_lines().0, 2);
     }
 }

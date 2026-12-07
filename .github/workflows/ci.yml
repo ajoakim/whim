@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: '0 4 * * *'
 
 permissions:
   contents: read
@@ -13,7 +15,8 @@ env:
   CARGO_TERM_COLOR: always
   # MB = MiB (1,048,576 bytes). Size is a hard limit; runtime thresholds are generous
   # runner-level limits (software GL). Plan 05 records real baselines.
-  MAX_SIZE_MB: "10"
+  # Plan 1 (2026-12-07): 10 MiB replaced after Linux Parquet/syntax probe; see docs/measurements.md.
+  MAX_SIZE_MB: "15"
   CI_MAX_STARTUP_MS: "1300"
   CI_MAX_RSS_MB: "180"
   CI_MAX_IDLE_CPU: "2.0"
@@ -26,6 +29,58 @@ env:
     mesa-vulkan-drivers
 
 jobs:
+  # Manual probe for the Plan 1 size matrix. Keep this off push/PR runs: it builds
+  # several release variants and uploads their binaries for attribution.
+  size-probe:
+    if: github.event_name == 'workflow_dispatch'
+    name: size-probe (${{ matrix.label }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-probe-default
+            features: ""
+          - label: linux-probe-noparquet
+            features: "--no-default-features --features glow,bundled-mono"
+          - label: linux-probe-snappy
+            features: "--no-default-features --features glow,bundled-mono,parquet-snap"
+          - label: linux-probe-syntax
+            features: "--features syntax"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: size-probe-${{ matrix.label }}
+      - name: Linux deps
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
+      - name: Build probe
+        shell: bash
+        run: cargo build --release --locked ${{ matrix.features }}
+      - name: Record size (report only)
+        shell: bash
+        run: cargo xtask check-size --max-mb 999 --label ${{ matrix.label }} --bin target/release/whim
+      - name: cargo bloat (report only)
+        continue-on-error: true
+        shell: bash
+        run: |
+          cargo install cargo-bloat --version 0.12.1 --locked
+          mkdir -p target/measure
+          cargo bloat --release --crates -n 40 ${{ matrix.features }} > target/measure/bloat-${{ matrix.label }}.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: size-probe-${{ matrix.label }}
+          path: |
+            target/measure/
+            target/release/whim
+          if-no-files-found: warn
+
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -53,6 +108,188 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+  render:
+    name: render (ubuntu-22.04)
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: render
+      - name: Linux deps
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
+      - name: Headless render matrix
+        run: cargo test --workspace --locked render_
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Real-binary smoke (Xvfb)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/render-fixtures
+          cat > target/render-fixtures/notes.md <<'EOF'
+          # Render smoke
+
+          | A | B |
+          | --- | --- |
+          | 1 | 2 |
+
+          ```mermaid
+          flowchart TD
+            A --> B
+          ```
+          EOF
+          cat > target/render-fixtures/data.csv <<'EOF'
+          name,note
+          alice,"hello, world"
+          bob,"line1
+          line2"
+          EOF
+          for fixture in notes.md data.csv; do
+            xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+              target/release/whim --bench --bench-exit-after 3 "target/render-fixtures/$fixture"
+          done
+
+  syntax-size:
+    name: syntax-size (ubuntu-22.04)
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: syntax-size
+      - name: Linux deps
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
+      - name: Build syntax variant
+        run: cargo build --release --locked --features syntax
+      - name: Syntax unit tests
+        run: cargo test -p whim --lib --locked --features syntax
+      - name: Run syntax probe
+        run: WHIM_SYNTAX_PROBE=1 target/release/whim --version
+      - name: Size gate (syntax, hard)
+        shell: bash
+        run: cargo xtask check-size --max-mb $MAX_SIZE_MB --label ubuntu-22.04-glow-syntax
+
+  vendor-mermaid:
+    name: vendor-mermaid (${{ matrix.os }}, ${{ matrix.features }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-22.04, macos-latest]
+        features: [default, all]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.0
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: vendor-mermaid-${{ matrix.os }}-${{ matrix.features }}
+      - name: Test
+        run: cargo test -p egui-mermaid --locked ${{ matrix.features == 'all' && '--all-features' || '' }}
+      - name: Clippy
+        run: cargo clippy -p egui-mermaid --all-targets --locked ${{ matrix.features == 'all' && '--all-features' || '' }} -- -D warnings
+
+  fuzz:
+    name: fuzz (${{ matrix.target }})
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [mermaid, parquet, journal, config]
+    env:
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && '600' || '60' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: nightly
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: fuzz-${{ matrix.target }}
+      - name: Linux deps
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      - name: Fuzz seeded corpus (bounded)
+        run: >-
+          cargo +nightly fuzz run ${{ matrix.target }} fuzz/corpus/${{ matrix.target }}
+          -- -max_total_time=$FUZZ_SECONDS -rss_limit_mb=2048 -print_final_stats=1
+
+  # Plan 5: the core promise is gated on macOS's real GL. Linux/Windows software
+  # GL stays report-only; their existing gate rows remain the runtime budget.
+  core-promise:
+    name: core-promise (macOS)
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: core-promise
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Generate dense log fixture
+        shell: bash
+        run: |
+          mkdir -p target/bench-fixtures
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('target/bench-fixtures/dense.log')
+          with p.open('wb') as f:
+              for i in range(200_000):
+                  f.write(f'line {i:09d} needle alpha beta gamma\n'.encode())
+          PY
+      - name: Open -> first text paint (hard)
+        run: >-
+          cargo xtask measure --bin target/release/whim
+          --file target/bench-fixtures/dense.log --runs 10 --idle-secs 1
+          --workload open --max-first-page-ms 2000 --label macos-plan5-open
+      - name: Go-to resolve (hard)
+        run: >-
+          cargo xtask measure --bin target/release/whim
+          --file target/bench-fixtures/dense.log --runs 10 --idle-secs 1
+          --workload goto --goto-line 150000 --max-goto-ms 100 --label macos-plan5-goto
+      - name: Search throughput (hard)
+        run: >-
+          cargo xtask measure --bin target/release/whim
+          --file target/bench-fixtures/dense.log --runs 10 --idle-secs 1
+          --workload search --query needle --min-search-mps 1000 --label macos-plan5-search
+      - name: Scroll frame p95 (hard)
+        run: >-
+          cargo xtask measure --bin target/release/whim
+          --file target/bench-fixtures/dense.log --runs 10 --idle-secs 1
+          --workload scroll --scroll-frames 120 --max-scroll-p95-ms 100 --label macos-plan5-scroll
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: measure-macos-plan5
+          path: target/measure/
+          if-no-files-found: warn
+
   gate:
     name: gate (${{ matrix.os }}, ${{ matrix.backend }})
     needs: test
@@ -78,9 +315,10 @@ jobs:
       - name: Build (glow)
         if: matrix.backend == 'glow'
         run: cargo build --release --locked
+      # wgpu is report-only, but it keeps the default-on Parquet product.
       - name: Build (wgpu)
         if: matrix.backend == 'wgpu'
-        run: cargo build --release --locked --no-default-features --features wgpu,bundled-mono
+        run: cargo build --release --locked --no-default-features --features wgpu,bundled-mono,parquet-all
       - name: Size gate (glow, hard)
         if: matrix.backend == 'glow'
         shell: bash

@@ -522,7 +522,9 @@ fn node_at(text: &str) -> Option<(String, Option<String>, Option<Shape>, &str)> 
         if let Some(inner) = rest.strip_prefix(open) {
             // A quoted label may hold the closer.
             let stop = if inner.trim_start().starts_with('"') {
-                let quote = inner.find('"').unwrap();
+                // The branch proves a quote exists; `?` keeps a malformed
+                // source from turning that invariant into a panic.
+                let quote = inner.find('"')?;
                 inner[quote + 1..]
                     .find('"')
                     .map(|q| quote + 1 + q + 1)
@@ -1126,8 +1128,12 @@ fn layout(graph: Graph, direction: &str, measure: Measure) -> Flow {
         if twins.len() < 2 {
             continue;
         }
-        let rank =
-            twins.iter().position(|&i| i == k).unwrap() as f32 - (twins.len() - 1) as f32 / 2.0;
+        // `k` is one of the twins whenever the pair is a real edge; guard the
+        // invariant instead of aborting on a malformed graph.
+        let Some(twin) = twins.iter().position(|&i| i == k) else {
+            continue;
+        };
+        let rank = twin as f32 - (twins.len() - 1) as f32 / 2.0;
         let (a, b) = (&nodes[pair.0], &nodes[pair.1]);
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let length = (dx * dx + dy * dy).sqrt().max(1e-3);
@@ -1301,8 +1307,12 @@ fn sequence(lines: &[&str], measure: Measure) -> Sequence {
                 .trim_start_matches("over")
                 .trim();
             let ids: Vec<usize> = names.split(',').map(|n| lane(n, &mut lanes)).collect();
-            let (a, b) = (ids[0], *ids.last().unwrap());
-            raw.push(Raw::Note(a.min(b), a.max(b), label(text)));
+            // `split` yields at least one id, but keep the invariant checked so
+            // a future parser change cannot turn it into an index panic.
+            let (Some(&first), Some(&last)) = (ids.first(), ids.last()) else {
+                continue;
+            };
+            raw.push(Raw::Note(first.min(last), first.max(last), label(text)));
             continue;
         }
         let found = ARROWS
@@ -2622,11 +2632,10 @@ pub fn split(text: &str) -> Vec<(bool, &str)> {
                     .find('\n')
                     .map_or(text.len(), |i| close + i + 1);
                 let candidate = text[close..end].trim();
-                if candidate.len() >= fence.len()
-                    && candidate
-                        .chars()
-                        .all(|c| c == fence.chars().next().unwrap())
-                {
+                let Some(fence_char) = fence.chars().next() else {
+                    break;
+                };
+                if candidate.len() >= fence.len() && candidate.chars().all(|c| c == fence_char) {
                     found = Some((close, end));
                     break;
                 }
@@ -3266,5 +3275,43 @@ mod tests {
             ]
         );
         assert_eq!(split("plain"), [(false, "plain")]);
+    }
+
+    #[test]
+    fn quoted_node_labels_never_index_a_missing_quote() {
+        let flow = flow_of("graph TD\nA[\"hello\"] --> B");
+        assert_eq!(node(&flow, "A").label, "hello");
+        // An unterminated quote is malformed, not a panic.
+        let _ = parse("graph TD\nA[\"unterminated\n", &measure);
+    }
+
+    #[test]
+    fn parallel_edges_are_laid_out_without_indexing_a_missing_twin() {
+        let Diagram::Flow(flow) = parse("graph TD\nA --> B\nA --> B\n", &measure) else {
+            panic!()
+        };
+        assert_eq!(flow.edges.len(), 2);
+        assert_ne!(flow.edges[0].label_at, flow.edges[1].label_at);
+    }
+
+    #[test]
+    fn sequence_notes_accept_one_or_many_participants() {
+        let Diagram::Sequence(seq) = parse(
+            "sequenceDiagram\nparticipant A\nNote over A: alone\nNote over A,B: both\n",
+            &measure,
+        ) else {
+            panic!()
+        };
+        assert_eq!(seq.steps.len(), 2);
+    }
+
+    #[test]
+    fn fence_scanner_handles_every_backtick_and_tilde_fence() {
+        for fence in ["```", "````", "~~~"] {
+            let text = format!("before\n{fence}mermaid\ngraph TD\nA-->B\n{fence}\nafter");
+            let parts = split(&text);
+            assert_eq!(parts.len(), 3, "{fence:?} produced {parts:?}");
+            assert!(parts[1].0);
+        }
     }
 }

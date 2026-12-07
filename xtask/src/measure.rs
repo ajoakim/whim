@@ -33,6 +33,10 @@ pub struct Budgets {
     pub max_startup_ms: Option<f64>,
     pub max_rss_mb: Option<f64>,
     pub max_idle_cpu: Option<f64>,
+    pub max_first_page_ms: Option<f64>,
+    pub max_goto_ms: Option<f64>,
+    pub min_search_mps: Option<f64>,
+    pub max_scroll_p95_ms: Option<f64>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -40,6 +44,10 @@ pub struct Results {
     pub startup_median_ms: f64,
     pub idle_footprint_mb: f64,
     pub idle_cpu_pct: f64,
+    pub first_page_ms: Option<f64>,
+    pub goto_ms: Option<f64>,
+    pub search_mps: Option<f64>,
+    pub scroll_p95_ms: Option<f64>,
 }
 
 pub fn median(v: &mut [f64]) -> f64 {
@@ -87,6 +95,38 @@ pub fn evaluate(r: &Results, b: &Budgets) -> Vec<String> {
     {
         v.push(format!("idle CPU {:.2} % > max {m} %", r.idle_cpu_pct));
     }
+    if let Some(m) = b.max_first_page_ms {
+        match r.first_page_ms {
+            Some(ms) if ms > m => v.push(format!("first text paint {ms:.1} ms > max {m} ms")),
+            None => {
+                v.push("first text paint budget requested but no measurement was emitted".into())
+            }
+            _ => {}
+        }
+    }
+    if let Some(m) = b.max_goto_ms {
+        match r.goto_ms {
+            Some(ms) if ms > m => v.push(format!("go-to resolve {ms:.1} ms > max {m} ms")),
+            None => v.push("go-to budget requested but no measurement was emitted".into()),
+            _ => {}
+        }
+    }
+    if let Some(m) = b.min_search_mps {
+        match r.search_mps {
+            Some(mps) if mps < m => {
+                v.push(format!("search {mps:.1} matches/s < min {m} matches/s"))
+            }
+            None => v.push("search budget requested but no measurement was emitted".into()),
+            _ => {}
+        }
+    }
+    if let Some(m) = b.max_scroll_p95_ms {
+        match r.scroll_p95_ms {
+            Some(ms) if ms > m => v.push(format!("scroll frame p95 {ms:.1} ms > max {m} ms")),
+            None => v.push("scroll budget requested but no measurement was emitted".into()),
+            _ => {}
+        }
+    }
     v
 }
 
@@ -99,10 +139,17 @@ struct Opts {
     budgets: Budgets,
     label: String,
     extra: Vec<String>,
+    workload: Option<String>,
+    goto_line: Option<u64>,
+    query: Option<String>,
+    scroll_frames: Option<u32>,
 }
 
 const HELP: &str = "cargo xtask measure [--bin PATH] [--file PATH] [--runs N=10] [--idle-secs S=10] [--timeout-secs T=60]
-    [--max-startup-ms F] [--max-rss-mb F] [--max-idle-cpu F] [--label S=local] [--extra-arg ARG]...
+    [--workload open|goto|search|scroll] [--goto-line N] [--query TEXT] [--scroll-frames N]
+    [--max-startup-ms F] [--max-rss-mb F] [--max-idle-cpu F]
+    [--max-first-page-ms F] [--max-goto-ms F] [--min-search-mps F] [--max-scroll-p95-ms F]
+    [--label S=local] [--extra-arg ARG]...
   Exit codes: 0 pass, 1 budget exceeded, 2 launch failure / usage error.";
 
 fn parse(args: &mut lexopt::Parser) -> Result<Option<Opts>, lexopt::Error> {
@@ -116,6 +163,10 @@ fn parse(args: &mut lexopt::Parser) -> Result<Option<Opts>, lexopt::Error> {
         budgets: Budgets::default(),
         label: "local".into(),
         extra: Vec::new(),
+        workload: None,
+        goto_line: None,
+        query: None,
+        scroll_frames: None,
     };
     while let Some(a) = args.next()? {
         match a {
@@ -127,6 +178,20 @@ fn parse(args: &mut lexopt::Parser) -> Result<Option<Opts>, lexopt::Error> {
             Long("max-startup-ms") => o.budgets.max_startup_ms = Some(args.value()?.parse()?),
             Long("max-rss-mb") => o.budgets.max_rss_mb = Some(args.value()?.parse()?),
             Long("max-idle-cpu") => o.budgets.max_idle_cpu = Some(args.value()?.parse()?),
+            Long("max-first-page-ms") => o.budgets.max_first_page_ms = Some(args.value()?.parse()?),
+            Long("max-goto-ms") => o.budgets.max_goto_ms = Some(args.value()?.parse()?),
+            Long("min-search-mps") => o.budgets.min_search_mps = Some(args.value()?.parse()?),
+            Long("max-scroll-p95-ms") => o.budgets.max_scroll_p95_ms = Some(args.value()?.parse()?),
+            Long("workload") => {
+                let value = args.value()?.string()?;
+                if !matches!(value.as_str(), "open" | "goto" | "search" | "scroll") {
+                    return Err("--workload must be one of open, goto, search, scroll".into());
+                }
+                o.workload = Some(value);
+            }
+            Long("goto-line") => o.goto_line = Some(args.value()?.parse()?),
+            Long("query") => o.query = Some(args.value()?.string()?),
+            Long("scroll-frames") => o.scroll_frames = Some(args.value()?.parse()?),
             Long("label") => o.label = args.value()?.string()?,
             Long("extra-arg") => o.extra.push(args.value()?.string()?),
             Long("help") | Short('h') => return Ok(None),
@@ -138,6 +203,19 @@ fn parse(args: &mut lexopt::Parser) -> Result<Option<Opts>, lexopt::Error> {
     }
     if o.runs == 0 {
         return Err("--runs must be at least 1".into());
+    }
+    if o.workload.is_some() {
+        if o.file.is_none() {
+            return Err("--workload requires --file (a dense log or fixture)".into());
+        }
+        if o.goto_line == Some(0) {
+            return Err("--goto-line must be at least 1".into());
+        }
+        if o.scroll_frames == Some(0) {
+            return Err("--scroll-frames must be at least 1".into());
+        }
+    } else if o.goto_line.is_some() || o.query.is_some() || o.scroll_frames.is_some() {
+        return Err("--goto-line/--query/--scroll-frames require --workload".into());
     }
     Ok(Some(o))
 }
@@ -154,6 +232,35 @@ struct Sample {
     total_ms: f64,
     inapp_ms: Option<f64>,
     backend: Option<String>,
+    open_ms: Option<f64>,
+    first_page_ms: Option<f64>,
+    goto_ms: Option<f64>,
+    search_first_ms: Option<f64>,
+    search_mps: Option<f64>,
+    scroll_p95_ms: Option<f64>,
+}
+
+/// Builds the app-side benchmark flags from the harness selection. Keeping this
+/// pure makes the empty-argument path and workload forwarding testable.
+fn bench_app_args(o: &Opts) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(workload) = &o.workload {
+        args.push("--bench-workload".to_owned());
+        args.push(workload.clone());
+        if let Some(line) = o.goto_line {
+            args.push("--bench-goto-line".to_owned());
+            args.push(line.to_string());
+        }
+        if let Some(query) = &o.query {
+            args.push("--bench-query".to_owned());
+            args.push(query.clone());
+        }
+        if let Some(frames) = o.scroll_frames {
+            args.push("--bench-scroll-frames".to_owned());
+            args.push(frames.to_string());
+        }
+    }
+    args
 }
 
 /// Owns the child; kills and reaps it on every exit path (early return, `?`, panic).
@@ -187,6 +294,7 @@ fn launch(o: &Opts, bin: &PathBuf, file: &PathBuf) -> Result<(ChildGuard, Sample
         Command::new(bin)
             .arg(file)
             .args(["--bench", "--bench-exit-after", &exit_after])
+            .args(bench_app_args(o))
             .args(&o.extra)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -214,6 +322,8 @@ fn launch(o: &Opts, bin: &PathBuf, file: &PathBuf) -> Result<(ChildGuard, Sample
     });
 
     let deadline = Instant::now() + Duration::from_secs(o.timeout_secs);
+    let require_ready = o.workload.is_some();
+    let mut saw_first_frame = false;
     let mut s = Sample::default();
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
@@ -223,12 +333,27 @@ fn launch(o: &Opts, bin: &PathBuf, file: &PathBuf) -> Result<(ChildGuard, Sample
                     match k {
                         "backend" => s.backend = Some(v.to_string()),
                         "startup_ms" => s.inapp_ms = v.parse().ok(),
+                        "open_ms" => s.open_ms = v.parse().ok(),
+                        "first_text_paint_ms" => s.first_page_ms = v.parse().ok(),
+                        "goto_resolve_ms" => s.goto_ms = v.parse().ok(),
+                        "search_first_match_ms" => s.search_first_ms = v.parse().ok(),
+                        "search_matches_per_sec" => s.search_mps = v.parse().ok(),
+                        "scroll_p95_ms" => s.scroll_p95_ms = v.parse().ok(),
                         // Contract line: `first_frame_unix_us=<u128>`
                         "first_frame_unix_us" => {
                             let ff: u128 = v
                                 .parse()
                                 .map_err(|_| format!("bad first_frame_unix_us: {v}"))?;
                             s.total_ms = startup_total_ms(ff, spawn_us);
+                            saw_first_frame = true;
+                            if !require_ready {
+                                return Ok((child, s));
+                            }
+                        }
+                        "bench_ready" => {
+                            if !saw_first_frame {
+                                return Err("bench_ready arrived before the first frame".into());
+                            }
                             return Ok((child, s));
                         }
                         _ => {}
@@ -245,7 +370,12 @@ fn launch(o: &Opts, bin: &PathBuf, file: &PathBuf) -> Result<(ChildGuard, Sample
                     RecvTimeoutError::Timeout => "timed out",
                     RecvTimeoutError::Disconnected => "child exited early",
                 };
-                return Err(format!("{why}\n{stderr_txt}"));
+                let missing = if require_ready {
+                    " (did not emit bench_ready; check --workload and the fixture)"
+                } else {
+                    ""
+                };
+                return Err(format!("{why}{missing}\n{stderr_txt}"));
             }
         }
     }
@@ -418,6 +548,12 @@ impl Drop for TempFile {
 fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode {
     let mut totals = Vec::new();
     let mut inapp = Vec::new();
+    let mut open_ms = Vec::new();
+    let mut first_page_ms = Vec::new();
+    let mut goto_ms = Vec::new();
+    let mut search_first_ms = Vec::new();
+    let mut search_mps = Vec::new();
+    let mut scroll_p95_ms = Vec::new();
     let mut backend = String::from("unknown");
     let (mut idle_rss, mut idle_virt, mut idle_cpu) = (0.0f64, 0.0f64, 0.0f64);
     let (mut idle_fp, mut idle_fp_peak) = (0.0f64, 0.0f64);
@@ -436,6 +572,24 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
         totals.push(s.total_ms);
         if let Some(m) = s.inapp_ms {
             inapp.push(m);
+        }
+        if let Some(m) = s.open_ms {
+            open_ms.push(m);
+        }
+        if let Some(m) = s.first_page_ms {
+            first_page_ms.push(m);
+        }
+        if let Some(m) = s.goto_ms {
+            goto_ms.push(m);
+        }
+        if let Some(m) = s.search_first_ms {
+            search_first_ms.push(m);
+        }
+        if let Some(m) = s.search_mps {
+            search_mps.push(m);
+        }
+        if let Some(m) = s.scroll_p95_ms {
+            scroll_p95_ms.push(m);
         }
         if let Some(b) = s.backend {
             backend = b;
@@ -530,12 +684,35 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
     let startup_max = totals.iter().cloned().fold(0.0, f64::max);
     let inapp_median = median(&mut inapp.clone());
 
+    let metric_median = |v: &[f64]| {
+        let mut v = v.to_vec();
+        (!v.is_empty()).then(|| median(&mut v))
+    };
     let results = Results {
         startup_median_ms: startup_median,
         idle_footprint_mb: idle_fp,
         idle_cpu_pct: idle_cpu,
+        first_page_ms: metric_median(&first_page_ms),
+        goto_ms: metric_median(&goto_ms),
+        search_mps: metric_median(&search_mps),
+        scroll_p95_ms: metric_median(&scroll_p95_ms),
     };
-    let violations = evaluate(&results, &o.budgets);
+    let mut violations = evaluate(&results, &o.budgets);
+    match o.workload.as_deref() {
+        Some("open") if results.first_page_ms.is_none() => {
+            violations.push("open workload emitted no first_text_paint_ms".into())
+        }
+        Some("goto") if results.goto_ms.is_none() => {
+            violations.push("goto workload emitted no goto_resolve_ms".into())
+        }
+        Some("search") if results.search_mps.is_none() => {
+            violations.push("search workload emitted no search_matches_per_sec".into())
+        }
+        Some("scroll") if results.scroll_p95_ms.is_none() => {
+            violations.push("scroll workload emitted no scroll_p95_ms".into())
+        }
+        _ => {}
+    }
     let pass = violations.is_empty();
 
     println!("backend={backend}");
@@ -554,6 +731,27 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
     println!("idle_rss_peak_mb={idle_rss_peak:.1}");
     println!("idle_virtual_mb={idle_virt:.1}");
     println!("idle_cpu_pct={idle_cpu:.2}");
+    if let Some(workload) = &o.workload {
+        println!("bench_workload={workload}");
+    }
+    if let Some(v) = results.first_page_ms {
+        println!("first_text_paint_median_ms={v:.2}");
+    }
+    if let Some(v) = results.goto_ms {
+        println!("goto_resolve_median_ms={v:.2}");
+    }
+    if let Some(v) = metric_median(&open_ms) {
+        println!("open_median_ms={v:.2}");
+    }
+    if let Some(v) = metric_median(&search_first_ms) {
+        println!("search_first_match_median_ms={v:.2}");
+    }
+    if let Some(v) = results.search_mps {
+        println!("search_matches_per_sec_median={v:.2}");
+    }
+    if let Some(v) = metric_median(&scroll_p95_ms) {
+        println!("scroll_p95_median_ms={v:.2}");
+    }
 
     let j = serde_json::json!({
         "label": o.label, "os": std::env::consts::OS, "arch": std::env::consts::ARCH,
@@ -563,10 +761,20 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
         "idle_secs": o.idle_secs, "idle_footprint_mb": idle_fp, "idle_footprint_metric": FOOTPRINT_METRIC,
         "idle_footprint_peak_mb": idle_fp_peak, "idle_private_mb": idle_private, "idle_rss_mb": idle_rss, "idle_rss_peak_mb": idle_rss_peak, "idle_virtual_mb": idle_virt,
         "idle_cpu_pct": idle_cpu,
+        "workload": o.workload, "open_median_ms": metric_median(&open_ms),
+        "first_text_paint_median_ms": results.first_page_ms,
+        "goto_resolve_median_ms": results.goto_ms,
+        "search_first_match_median_ms": metric_median(&search_first_ms),
+        "search_matches_per_sec_median": results.search_mps,
+        "scroll_p95_median_ms": metric_median(&scroll_p95_ms),
         "budgets": {
             "max_startup_ms": o.budgets.max_startup_ms,
             "max_rss_mb": o.budgets.max_rss_mb,
             "max_idle_cpu": o.budgets.max_idle_cpu,
+            "max_first_page_ms": o.budgets.max_first_page_ms,
+            "max_goto_ms": o.budgets.max_goto_ms,
+            "min_search_mps": o.budgets.min_search_mps,
+            "max_scroll_p95_ms": o.budgets.max_scroll_p95_ms,
         },
         "violations": violations, "pass": pass,
     });
@@ -609,11 +817,13 @@ mod tests {
             max_startup_ms: Some(300.0),
             max_rss_mb: Some(70.0),
             max_idle_cpu: Some(1.0),
+            ..Budgets::default()
         };
         let ok = Results {
             startup_median_ms: 250.0,
             idle_footprint_mb: 50.0,
             idle_cpu_pct: 0.5,
+            ..Results::default()
         };
         assert!(evaluate(&ok, &b).is_empty());
         assert_eq!(
@@ -653,8 +863,66 @@ mod tests {
             startup_median_ms: 1e9,
             idle_footprint_mb: 1e9,
             idle_cpu_pct: 1e9,
+            ..Results::default()
         };
         assert!(evaluate(&huge, &Budgets::default()).is_empty());
+    }
+
+    #[test]
+    fn workload_budgets_fail_on_exceeded_or_missing_measurements() {
+        let b = Budgets {
+            max_first_page_ms: Some(100.0),
+            max_goto_ms: Some(50.0),
+            min_search_mps: Some(1000.0),
+            max_scroll_p95_ms: Some(30.0),
+            ..Budgets::default()
+        };
+        let pass = Results {
+            first_page_ms: Some(90.0),
+            goto_ms: Some(40.0),
+            search_mps: Some(1200.0),
+            scroll_p95_ms: Some(20.0),
+            ..Results::default()
+        };
+        assert!(evaluate(&pass, &b).is_empty());
+        let over = Results {
+            first_page_ms: Some(101.0),
+            goto_ms: Some(51.0),
+            search_mps: Some(999.0),
+            scroll_p95_ms: Some(31.0),
+            ..Results::default()
+        };
+        assert_eq!(evaluate(&over, &b).len(), 4);
+        let missing = Results::default();
+        assert_eq!(evaluate(&missing, &b).len(), 4);
+    }
+
+    #[test]
+    fn bench_args_forward_only_selected_workload() {
+        let mut o = Opts {
+            workload: Some("goto".into()),
+            goto_line: Some(42),
+            ..Opts {
+                bin: None,
+                file: Some(PathBuf::from("log.txt")),
+                runs: 1,
+                idle_secs: 1,
+                timeout_secs: 5,
+                budgets: Budgets::default(),
+                label: "test".into(),
+                extra: Vec::new(),
+                workload: None,
+                goto_line: None,
+                query: None,
+                scroll_frames: None,
+            }
+        };
+        assert_eq!(
+            bench_app_args(&o),
+            vec!["--bench-workload", "goto", "--bench-goto-line", "42"]
+        );
+        o.workload = None;
+        assert!(bench_app_args(&o).is_empty());
     }
 
     #[test]

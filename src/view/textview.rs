@@ -10,8 +10,11 @@ use crate::fonts::FontFallback;
 use crate::ime::ImeProbe;
 use crate::lineindex::{Exactness, LineIndex};
 use crate::scroll::{self, Segment};
+use crate::search::SearchMatch;
 use crate::selection::{self, Selection};
 use crate::source::{SourceError, TextSource, read_clamped};
+#[cfg(feature = "syntax")]
+use crate::syntax::{self, Highlighter};
 use crate::text::{self, Decoded, decode_segment_with};
 use crate::theme;
 use crate::view::scrollbar::{self, Axis, HBAR_H, VBAR_W};
@@ -323,10 +326,23 @@ pub(crate) struct VisibleRow {
     pub mark: GutterMark,
 }
 
+/// A syntax color range in decoded display-text bytes. Keeping this local type
+/// lets the text view compile unchanged when the optional `syntax` feature is
+/// off (the range list is simply empty).
+#[derive(Clone, Copy, Debug)]
+struct HighlightSpan {
+    start: usize,
+    end: usize,
+    color: egui::Color32,
+}
+
 pub struct TextView {
     pub wrap: bool,
     pub line_numbers: bool,
     pub scroll_epoch: u64,
+    /// True when the last visible row reaches the document's final segment.
+    /// Tail follows only while this is true; scrolling up pauses it.
+    pub at_bottom: bool,
 
     anchor: u64,
     sub_px: f32,
@@ -341,6 +357,12 @@ pub struct TextView {
     ime: ImeProbe,
     focus_requested: bool,
     visible_rows: usize,
+    language: Option<String>,
+    search_marks: Vec<SearchMatch>,
+    active_search: Option<usize>,
+    search_marks_key: Option<(u64, u64, Option<usize>, usize)>,
+    #[cfg(feature = "syntax")]
+    highlighter: Option<Highlighter>,
 }
 
 impl Default for TextView {
@@ -355,6 +377,7 @@ impl TextView {
             wrap: true,
             line_numbers: true,
             scroll_epoch: 0,
+            at_bottom: true,
             anchor: 0,
             sub_px: 0.0,
             hscroll_px: 0.0,
@@ -368,10 +391,17 @@ impl TextView {
             ime: ImeProbe::new(),
             focus_requested: false,
             visible_rows: 1,
+            language: None,
+            search_marks: Vec::new(),
+            active_search: None,
+            search_marks_key: None,
+            #[cfg(feature = "syntax")]
+            highlighter: None,
         }
     }
 
     pub fn reset(&mut self) {
+        self.at_bottom = true;
         self.anchor = 0;
         self.sub_px = 0.0;
         self.hscroll_px = 0.0;
@@ -382,6 +412,58 @@ impl TextView {
         self.cache_order.clear();
         self.last_good.clear();
         self.focus_requested = false;
+        self.reset_syntax();
+    }
+
+    /// Sets the language used for viewport highlighting. Called by the app from
+    /// the document path; changing it drops cached layouts and parser state.
+    pub fn set_language_hint(&mut self, language: Option<&str>) {
+        let next = language.map(str::to_owned);
+        if self.language == next {
+            return;
+        }
+        self.language = next;
+        self.reset_syntax();
+    }
+
+    fn reset_syntax(&mut self) {
+        #[cfg(feature = "syntax")]
+        {
+            // Defer loading syntect until a visible line needs it and the file
+            // is under the size gate; opening a 20 GiB log must not pay the
+            // syntax-pack load at all.
+            self.highlighter = None;
+        }
+        self.layout_key = None;
+        self.cache.clear();
+        self.cache_order.clear();
+    }
+
+    /// Copies the current per-tab search results for painting match overlays.
+    /// The app refreshes this when results or the active match change; the text
+    /// view never re-runs the regex in the painter.
+    pub fn set_search_marks(&mut self, marks: Vec<SearchMatch>, active: Option<usize>) {
+        self.search_marks = marks;
+        self.active_search = active;
+        self.search_marks_key = None;
+    }
+
+    /// Snapshot key used by the app to avoid cloning a large result set on every
+    /// frame. `generation` changes when the query/document snapshot changes;
+    /// `active` changes on F3/navigation; `len` changes when batches arrive.
+    pub fn search_marks_key(&self) -> Option<(u64, u64, Option<usize>, usize)> {
+        self.search_marks_key
+    }
+
+    pub fn set_search_marks_keyed(
+        &mut self,
+        key: (u64, u64, Option<usize>, usize),
+        marks: Vec<SearchMatch>,
+        active: Option<usize>,
+    ) {
+        self.search_marks = marks;
+        self.active_search = active;
+        self.search_marks_key = Some(key);
     }
 
     /// Drops every cached layout so the next frame re-decodes and re-lays-out
@@ -397,6 +479,22 @@ impl TextView {
 
     pub fn top(&self) -> u64 {
         self.anchor
+    }
+
+    pub fn is_at_bottom(&self) -> bool {
+        self.at_bottom
+    }
+
+    /// Jumps to the final segment and re-enables following.
+    pub fn scroll_to_end(&mut self, src: &dyn TextSource) -> Result<(), SourceError> {
+        let len = src.len();
+        if len > 0 {
+            self.jump_to(src, len.saturating_sub(1))?;
+        } else {
+            self.anchor = 0;
+        }
+        self.at_bottom = true;
+        Ok(())
     }
 
     /// Jumps to the segment containing `off`. Does NOT bump `scroll_epoch` (Q8).
@@ -554,6 +652,7 @@ impl TextView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn get_or_layout(
         &mut self,
         ui: &egui::Ui,
@@ -561,6 +660,7 @@ impl TextView {
         seg: Segment,
         content_w: f32,
         enc: Encoding,
+        line0: u64,
         notice: &mut Option<&'static str>,
     ) -> Result<ParaLayout, SourceError> {
         if let Some(hit) = self.cache.get(&seg.start) {
@@ -575,7 +675,46 @@ impl TextView {
             *notice = Some(msg);
         }
 
-        let job = build_layout_job(&decoded, font, self.wrap, content_w);
+        #[cfg(feature = "syntax")]
+        let mut spans = Vec::new();
+        #[cfg(not(feature = "syntax"))]
+        let spans: Vec<HighlightSpan> = Vec::new();
+        #[cfg(not(feature = "syntax"))]
+        let _ = line0;
+        #[cfg(feature = "syntax")]
+        {
+            if !syntax::file_size_allowed(src.len()) {
+                *notice = Some("Syntax highlighting is off for very large files");
+            } else {
+                if self.highlighter.is_none()
+                    && let Some(language) = self.language.as_deref()
+                {
+                    self.highlighter = Highlighter::for_language(language);
+                }
+                if let Some(highlighter) = self.highlighter.as_mut() {
+                    // A logical line longer than the segment cap is split into
+                    // hard continuations; block highlight it too, not just the
+                    // first 10k-byte chunk.
+                    let long_line = decoded.char_count() > syntax::MAX_LINE_CHARS
+                        || seg.hard_continuation
+                        || (seg.end < src.len() && !seg.newline_end);
+                    if long_line {
+                        *notice = Some("Syntax highlighting is off for very long lines");
+                    } else {
+                        spans = highlighter
+                            .spans_for_line(line0, &decoded.text)
+                            .into_iter()
+                            .map(|span| HighlightSpan {
+                                start: span.start,
+                                end: span.end,
+                                color: span.color,
+                            })
+                            .collect();
+                    }
+                }
+            }
+        }
+        let job = build_layout_job(&decoded, font, self.wrap, content_w, &spans);
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         let rows = spans_from_galley(&galley, decoded.char_count());
         let row_w = galley.size().x;
@@ -901,6 +1040,8 @@ impl TextView {
                 &font,
                 &self.last_good,
                 sel,
+                &self.search_marks,
+                self.active_search,
                 false,
                 ui,
             );
@@ -1028,6 +1169,17 @@ impl TextView {
 
         if read_err.is_none() {
             self.last_good = built;
+            self.at_bottom = if len == 0 {
+                true
+            } else {
+                match scroll::last_segment_start(cx.source) {
+                    Ok(last) => self
+                        .last_good
+                        .iter()
+                        .any(|r| r.seg.start <= last && last < r.seg.end.max(r.seg.start + 1)),
+                    Err(_) => self.at_bottom,
+                }
+            };
         }
 
         // Mouse click / drag / double-click word / triple-click paragraph selection.
@@ -1080,6 +1232,8 @@ impl TextView {
             &font,
             &self.last_good,
             sel,
+            &self.search_marks,
+            self.active_search,
             focused,
             ui,
         );
@@ -1210,7 +1364,15 @@ impl TextView {
         let mut line1 = first_line0.saturating_add(1);
 
         let mut seg = scroll::segment_at(cx.source, first_seg_s)?;
-        let mut para = self.get_or_layout(ui, cx.source, seg, content_w, cx.encoding, notice)?;
+        let mut para = self.get_or_layout(
+            ui,
+            cx.source,
+            seg,
+            content_w,
+            cx.encoding,
+            line1.saturating_sub(1),
+            notice,
+        )?;
         let mut row_in_seg = row_index_for_byte(&seg, &para.decoded, &para.rows, anchor);
 
         let mut out = Vec::with_capacity(max_rows);
@@ -1242,7 +1404,15 @@ impl TextView {
                     line1 = line1.saturating_add(1);
                 }
                 seg = scroll::segment_at(cx.source, seg.end)?;
-                para = self.get_or_layout(ui, cx.source, seg, content_w, cx.encoding, notice)?;
+                para = self.get_or_layout(
+                    ui,
+                    cx.source,
+                    seg,
+                    content_w,
+                    cx.encoding,
+                    line1.saturating_sub(1),
+                    notice,
+                )?;
                 row_in_seg = 0;
             }
         }
@@ -1269,7 +1439,7 @@ impl RowLayouter for EguiLayouter<'_> {
         {
             *self.notice = Some(msg);
         }
-        let job = build_layout_job(decoded, font, self.view.wrap, self.content_w);
+        let job = build_layout_job(decoded, font, self.view.wrap, self.content_w, &[]);
         let galley = self.ui.fonts_mut(|f| f.layout_job(job));
         let rows = spans_from_galley(&galley, decoded.char_count());
         let row_w = galley.size().x;
@@ -1331,7 +1501,13 @@ fn collect_edit_events(ui: &egui::Ui, ime: &mut ImeProbe, edits: &mut Vec<TextEd
     }
 }
 
-fn build_layout_job(decoded: &Decoded, font: FontId, wrap: bool, content_w: f32) -> LayoutJob {
+fn build_layout_job(
+    decoded: &Decoded,
+    font: FontId,
+    wrap: bool,
+    content_w: f32,
+    spans: &[HighlightSpan],
+) -> LayoutJob {
     let mut job = LayoutJob {
         wrap: if wrap {
             TextWrapping::wrap_at_width(content_w)
@@ -1348,41 +1524,56 @@ fn build_layout_job(decoded: &Decoded, font: FontId, wrap: bool, content_w: f32)
         ..Default::default()
     };
 
-    if decoded.dim.is_empty() {
-        job.append(&decoded.text, 0.0, fmt(theme::TEXT));
+    let total_chars = decoded.char_count();
+    if total_chars == 0 {
         return job;
     }
 
-    // Build byte boundaries in `decoded.text` corresponding to char indices in `decoded.dim`.
-    let char_bytes: Vec<usize> = decoded
+    // Syntax ranges and dim ranges are both expressed in display characters.
+    // Build a color per character so overlapping spans (a string inside a
+    // comment, an invalid control inside a keyword) resolve predictably: dim
+    // markers always win, then the last syntax span wins, then body text.
+    let mut colors = vec![theme::TEXT; total_chars];
+    let boundaries: Vec<usize> = decoded
         .text
         .char_indices()
         .map(|(b, _)| b)
         .chain(std::iter::once(decoded.text.len()))
         .collect();
-    let total_chars = char_bytes.len() - 1;
-    let mut cur = 0usize;
-    for r in &decoded.dim {
-        let s = r.start.min(total_chars);
-        let e = r.end.min(total_chars);
-        if s > cur {
-            job.append(
-                &decoded.text[char_bytes[cur]..char_bytes[s]],
-                0.0,
-                fmt(theme::TEXT),
-            );
+    let char_for_byte = |byte: usize| {
+        boundaries
+            .partition_point(|&edge| edge < byte.min(decoded.text.len()))
+            .min(total_chars)
+    };
+    for span in spans {
+        let start = char_for_byte(span.start);
+        let end = char_for_byte(span.end);
+        for color in &mut colors[start..end] {
+            *color = span.color;
         }
-        if e > s {
-            job.append(
-                &decoded.text[char_bytes[s]..char_bytes[e]],
-                0.0,
-                fmt(theme::MUTED_DIM),
-            );
-        }
-        cur = e;
     }
-    if cur < total_chars {
-        job.append(&decoded.text[char_bytes[cur]..], 0.0, fmt(theme::TEXT));
+    for range in &decoded.dim {
+        let start = range.start.min(total_chars);
+        let end = range.end.min(total_chars);
+        for color in &mut colors[start..end] {
+            *color = theme::MUTED_DIM;
+        }
+    }
+
+    if spans.is_empty() && decoded.dim.is_empty() {
+        job.append(&decoded.text, 0.0, fmt(theme::TEXT));
+        return job;
+    }
+
+    let mut i = 0usize;
+    while i < total_chars {
+        let color = colors[i];
+        let mut j = i + 1;
+        while j < total_chars && colors[j] == color {
+            j += 1;
+        }
+        job.append(&decoded.text[boundaries[i]..boundaries[j]], 0.0, fmt(color));
+        i = j;
     }
     job
 }
@@ -1419,6 +1610,8 @@ fn paint_rows(
     font: &FontId,
     rows: &[VisibleRow],
     sel: &Selection,
+    search_marks: &[SearchMatch],
+    active_search: Option<usize>,
     focused: bool,
     ui: &egui::Ui,
 ) {
@@ -1451,6 +1644,41 @@ fn paint_rows(
         while idx < rows.len() && rows[idx].seg.start == first.seg.start {
             let r = &rows[idx];
             let ry = snap::row_y(text_rect.top(), idx, theme::ROW_HEIGHT, ppp);
+            if !search_marks.is_empty()
+                && let Some(placed) = r.galley.rows.get(r.row_in_seg)
+            {
+                let first_match = search_marks.partition_point(|m| m.end <= r.seg.start);
+                for (match_idx, m) in search_marks.iter().enumerate().skip(first_match) {
+                    if m.start >= r.seg.end {
+                        break;
+                    }
+                    let rel_s = m.start.max(r.seg.start).saturating_sub(r.seg.start) as u32;
+                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start) as u32;
+                    let c_start = text::char_for_byte(&r.decoded, rel_s);
+                    let c_end = text::char_for_byte(&r.decoded, rel_e);
+                    let mut row_first_c = 0usize;
+                    for prev in r.galley.rows.iter().take(r.row_in_seg) {
+                        let c: usize = prev.row.char_count_excluding_newline().into();
+                        row_first_c += c;
+                    }
+                    let row_len: usize = placed.row.char_count_excluding_newline().into();
+                    let row_end_c = row_first_c + row_len;
+                    let lo = c_start.max(row_first_c).min(row_end_c) - row_first_c;
+                    let hi = c_end.max(row_first_c).min(row_end_c) - row_first_c;
+                    let x0 = text_rect.left() - hscroll_px + placed.row.x_offset(lo.into());
+                    let x1 = text_rect.left() - hscroll_px + placed.row.x_offset(hi.into());
+                    if x1 > x0 {
+                        let fill = if active_search == Some(match_idx) {
+                            theme::ACCENT.gamma_multiply(0.55)
+                        } else {
+                            theme::ACCENT.gamma_multiply(0.22)
+                        };
+                        let mrect =
+                            Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
+                        text_painter.rect_filled(mrect, 0.0, fill);
+                    }
+                }
+            }
             if !sel_range.is_empty()
                 && sel_range.start < r.seg.end
                 && sel_range.end > r.seg.start
@@ -1698,6 +1926,132 @@ mod tests {
     }
 
     #[test]
+    fn syntax_colors_reach_the_layout_job() {
+        let decoded = crate::text::decode_segment(b"let x = 1;", false);
+        let spans = [
+            HighlightSpan {
+                start: 0,
+                end: 3,
+                color: egui::Color32::RED,
+            },
+            HighlightSpan {
+                start: 8,
+                end: 9,
+                color: egui::Color32::GREEN,
+            },
+        ];
+        let job = build_layout_job(
+            &decoded,
+            FontId::monospace(theme::MONO_SIZE),
+            false,
+            800.0,
+            &spans,
+        );
+        assert!(job.sections.len() >= 3);
+        assert!(
+            job.sections
+                .iter()
+                .any(|s| s.format.color == egui::Color32::RED)
+        );
+        assert!(
+            job.sections
+                .iter()
+                .any(|s| s.format.color == egui::Color32::GREEN)
+        );
+        assert_eq!(job.text, "let x = 1;");
+    }
+
+    #[test]
+    fn search_snapshot_key_avoids_duplicate_updates() {
+        let mut view = TextView::new();
+        view.set_search_marks_keyed(
+            (7, 9, Some(1), 2),
+            vec![SearchMatch { start: 1, end: 2 }],
+            Some(1),
+        );
+        assert_eq!(view.search_marks_key(), Some((7, 9, Some(1), 2)));
+        assert_eq!(view.search_marks.len(), 1);
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn huge_file_skips_highlighting_with_a_notice() {
+        let bytes: Vec<u8> = b"x\n"
+            .iter()
+            .copied()
+            .cycle()
+            .take(crate::syntax::MAX_HIGHLIGHT_BYTES as usize + 2)
+            .collect();
+        let idx = LineIndex::new(
+            bytes.len() as u64,
+            &bytes[..65_536],
+            crate::lineindex::NewlineScan::Bytes,
+        );
+        let src = MemSource::new(bytes);
+        let mut view = TextView::new();
+        view.set_language_hint(Some("rs"));
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut notice = None;
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: false,
+                encoding: Encoding::Utf8,
+            };
+            notice = view.show(ui, &cx, &mut sel).notice;
+        });
+        full.textures_delta.clear();
+        assert_eq!(
+            notice,
+            Some("Syntax highlighting is off for very large files")
+        );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn long_line_skips_highlighting_with_a_notice() {
+        let mut bytes: Vec<u8> = vec![b'x'; crate::syntax::MAX_LINE_CHARS + 1];
+        bytes.push(b'\n');
+        let idx = LineIndex::new(
+            bytes.len() as u64,
+            &bytes,
+            crate::lineindex::NewlineScan::Bytes,
+        );
+        let src = MemSource::new(bytes);
+        let mut view = TextView::new();
+        view.set_language_hint(Some("rs"));
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut notice = None;
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: false,
+                encoding: Encoding::Utf8,
+            };
+            notice = view.show(ui, &cx, &mut sel).notice;
+        });
+        full.textures_delta.clear();
+        assert_eq!(
+            notice,
+            Some("Syntax highlighting is off for very long lines")
+        );
+    }
+
+    #[test]
     fn egui_smoke() {
         let ctx = egui::Context::default();
         let input = egui::RawInput {
@@ -1848,5 +2202,19 @@ mod tests {
         assert_eq!(p5.y, p0.y);
         let p_row2 = view.caret_screen_pos(text_rect, 16, 1.0).unwrap();
         assert!(p_row2.y > p0.y);
+    }
+
+    #[test]
+    fn tail_bottom_tracking_scrolls_to_the_last_segment() {
+        let bytes: Vec<u8> = (0..200)
+            .flat_map(|i| format!("line {i}\n").into_bytes())
+            .collect();
+        let src = MemSource::new(bytes);
+        let mut view = TextView::new();
+        assert!(view.is_at_bottom());
+        view.jump_to(&src, 0).unwrap();
+        view.scroll_to_end(&src).unwrap();
+        assert!(view.is_at_bottom());
+        assert!(view.top() > 0, "moved to the last segment");
     }
 }

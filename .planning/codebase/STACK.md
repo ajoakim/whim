@@ -48,8 +48,10 @@
 **Critical:**
 - `encoding_rs` 0.8.44 - Codec tables and streaming decode/encode for UTF-8, UTF-16 LE/BE and legacy single/multibyte encodings (`src/encoding.rs`).
 - `chardetng` 1.0.0 - Statistical encoding detection after BOM and strict UTF-8 checks (`src/encoding.rs`).
-- `memchr` 2.8.3 - Fast newline scanning (`src/lineindex.rs`), binary sniffing (`src/open.rs`) and literal search fast path (planned `src/search.rs`).
-- `regex` 1.13.2 - Added by the **uncommitted** Phase 6 work in `Cargo.toml` and pulled into `Cargo.lock` on the next build; `src/lib.rs` declares the module but `src/search.rs` does not exist yet. Pure Rust, `default-features = false, features = ["std", "perf", "unicode"]`, no Oniguruma/fancy-regex.
+- `memchr` 2.8.3 - Fast newline scanning (`src/lineindex.rs`), binary sniffing (`src/open.rs`) and the literal search fast path (`src/search.rs`).
+- `regex` 1.13.2 - Phase 6 search dependency, committed with `src/search.rs`. Pure Rust, `default-features = false, features = ["std", "perf", "unicode"]`, no Oniguruma; the stream scanner uses `regex::bytes`/decoded UTF-8 and maps matches back to file offsets.
+- `parquet` 60.2 (optional, default-on `parquet-all`) - Read-only CSV/TSV/Parquet table previews; `parquet-snap` is the constrained codec build.
+- `syntect` 5.3 (optional `syntax` feature) - Plan 1 size seam only; it loads bundled syntaxes/themes for the probe and is not yet a highlighter.
 - `windows-sys` 0.61.2 (declared `0.61` in `Cargo.toml`) - Console attach (`src/main.rs`), atomic replace (`src/save.rs`), process-liveness probe for recovery journals (`src/journal.rs`). Lockfile also carries transitive `windows-sys` 0.52/0.59 from other crates.
 - `libc` 0.2.191 - `kill(pid, 0)` liveness check and PSS/footprint measurement support.
 
@@ -89,4 +91,4 @@
 
 ---
 
-*Stack analysis: 2026-12-06*
+*Stack analysis: 2026-12-06; refreshed 2026-12-07 by the Plan 9 truth pass.*

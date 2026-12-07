@@ -10,6 +10,13 @@ use std::sync::mpsc;
 pub const HEAD_BYTES: usize = 65_536;
 pub const SNIFF_BYTES: usize = 8_192;
 
+/// Options for the open pipeline. The configured default is a fallback only:
+/// BOM, strict UTF-8 and chardetng signal always win.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenOptions {
+    pub default_encoding: Option<Encoding>,
+}
+
 #[derive(Debug)]
 pub enum OpenError {
     NotRegular { name: String },
@@ -81,6 +88,14 @@ pub fn classify(path: &Path) -> Result<u64, OpenError> {
 /// Classifies, opens a [`FileSource`], reads at most [`HEAD_BYTES`], and computes the initial
 /// heuristics. Run on a worker thread via [`spawn_open`] so the UI thread never blocks (D-19).
 pub fn open_blocking(path: &Path) -> Result<Opened, OpenError> {
+    open_blocking_with(path, OpenOptions::default())
+}
+
+/// Config-aware form of [`open_blocking`]. Reads at most three bounded samples
+/// (head, middle, tail) when the head is ASCII-only or has no detection signal,
+/// so a legacy body beyond the first 64 KiB can still be recognised without
+/// ever reading the whole file.
+pub fn open_blocking_with(path: &Path, options: OpenOptions) -> Result<Opened, OpenError> {
     let name = display_name(path);
     let _ = classify(path)?;
     let source = FileSource::open(path).map_err(|e| OpenError::Io {
@@ -93,7 +108,35 @@ pub fn open_blocking(path: &Path) -> Result<Opened, OpenError> {
         reason: e.to_string(),
     })?;
     let binary = looks_binary(&head);
-    let (encoding, encoding_source, has_bom) = encoding::detect(&head);
+    let (mut encoding, mut encoding_source, has_bom) =
+        encoding::detect_with_default(&head, options.default_encoding);
+    let needs_body_sample = len > head.len() as u64
+        && (encoding_source == EncodingSource::Default
+            || (encoding_source == EncodingSource::Utf8Validated && head.is_ascii()));
+    if needs_body_sample {
+        let middle_at = len / 2;
+        let tail_at = len.saturating_sub(HEAD_BYTES as u64);
+        let mut samples = vec![head.clone()];
+        if middle_at >= head.len() as u64
+            && let Ok(sample) = read_clamped(&source, middle_at, HEAD_BYTES)
+        {
+            samples.push(sample);
+        }
+        if tail_at > 0
+            && tail_at != middle_at
+            && let Ok(sample) = read_clamped(&source, tail_at, HEAD_BYTES)
+        {
+            samples.push(sample);
+        }
+        let refs: Vec<&[u8]> = samples.iter().map(Vec::as_slice).collect();
+        if let Some(found) =
+            encoding::guess_from_samples(&refs, encoding_source == EncodingSource::Utf8Validated)
+            && (encoding_source != EncodingSource::Utf8Validated || found != Encoding::Utf8)
+        {
+            encoding = found;
+            encoding_source = EncodingSource::Detected;
+        }
+    }
     // EOL detection is byte-level and encoding-independent for 8-bit codecs;
     // UTF-16 needs code-unit alignment (ENC-03, ENC-04).
     let eol = if encoding.is_utf16() {
@@ -231,9 +274,19 @@ pub fn spawn_open(
     path: PathBuf,
     notify: Box<dyn Fn() + Send>,
 ) -> mpsc::Receiver<OpenResult> {
+    spawn_open_with(generation, path, OpenOptions::default(), notify)
+}
+
+/// Config-aware form of [`spawn_open`].
+pub fn spawn_open_with(
+    generation: u64,
+    path: PathBuf,
+    options: OpenOptions,
+    notify: Box<dyn Fn() + Send>,
+) -> mpsc::Receiver<OpenResult> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let res = open_blocking(&path);
+        let res = open_blocking_with(&path, options);
         if tx.send((generation, path, res)).is_ok() {
             notify();
         }
@@ -419,6 +472,53 @@ mod tests {
         assert!(o.head.is_empty());
         assert!(!o.binary);
         assert_eq!(o.eol, EolKind::Unknown);
+    }
+
+    #[test]
+    fn configured_default_applies_only_without_signal() {
+        let dir = TempDir::new();
+        let empty = dir.file("empty.txt", b"");
+        let o = open_blocking_with(
+            &empty,
+            OpenOptions {
+                default_encoding: Some(Encoding::Utf16Le),
+            },
+        )
+        .unwrap();
+        assert_eq!(o.encoding, Encoding::Utf16Le);
+        assert_eq!(o.encoding_source, EncodingSource::Default);
+
+        let sjis_text = "\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30b9}\u{30c8}".repeat(40);
+        let sjis_bytes = Encoding::ShiftJis.encoding_rs().encode(&sjis_text).0;
+        let sjis = dir.file("sjis.txt", &sjis_bytes);
+        let o = open_blocking_with(
+            &sjis,
+            OpenOptions {
+                default_encoding: Some(Encoding::Utf16Le),
+            },
+        )
+        .unwrap();
+        assert_eq!(o.encoding, Encoding::ShiftJis, "detected legacy codec wins");
+        assert_eq!(o.encoding_source, EncodingSource::Detected);
+    }
+
+    #[test]
+    fn ascii_header_with_legacy_body_is_sampled() {
+        let dir = TempDir::new();
+        let mut bytes = vec![b'a'; 120 * 1024];
+        bytes.push(b'\n');
+        let body = "\u{65e5}\u{672c}\u{8a9e}\u{30c6}\u{30b9}\u{30c8}".repeat(2_000);
+        bytes.extend_from_slice(&Encoding::ShiftJis.encoding_rs().encode(&body).0);
+        let path = dir.file("ascii-head-sjis-body.txt", &bytes);
+        assert!(path.metadata().unwrap().len() > HEAD_BYTES as u64);
+
+        let o = open_blocking(&path).unwrap();
+        assert_eq!(
+            o.encoding,
+            Encoding::ShiftJis,
+            "the legacy body beyond the first 64 KiB is recognized"
+        );
+        assert_eq!(o.encoding_source, EncodingSource::Detected);
     }
 
     #[test]

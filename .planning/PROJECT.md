@@ -17,8 +17,8 @@ Any file, of any size, opens instantly and can be viewed and edited without the 
 ### Active
 
 **Large-file core**
-- [ ] Open files of tens of GB+ with the first page visible in < 1 s (memory-mapped / chunked, never full load)
-- [ ] Edit huge files (insert/delete/replace text) and save them, without loading the whole file into RAM (piece table / rope over mmap)
+- [ ] Open files of tens of GB+ with the first page visible in < 1 s (positional reads + bounded cache, never full load)
+- [ ] Edit huge files (insert/delete/replace text) and save them, without loading the whole file into RAM (piece table over positional reads)
 - [ ] Smooth scrolling and jump-to-line/offset in huge files
 
 **Editor**
@@ -65,19 +65,19 @@ Any file, of any size, opens instantly and can be viewed and edited without the 
 
 ## Constraints
 
-- **Tech stack**: Rust — no GC, mmap-friendly, small static binaries; Go GUI options are heavier or webview-based
+- **Tech stack**: Rust — no GC, chunk-friendly positional I/O, small static binaries; Go GUI options are heavier or webview-based
 - **Platforms**: Windows, Linux, macOS — all three are first-class
 - **Performance**: < ~200 ms cold startup; < 1 s to first page of a 20 GB file; idle RAM in tens of MB (defined as the settled working set, i.e. the minimum over a window >= 20 s after launch, budget <= 70 MB; the ~90 MB startup transient is reported only; user decision 2026-10-31)
 - **Footprint**: single portable binary on Windows/Linux, target < ~15 MB, no runtime/installer dependency; macOS ships as an unsigned `.app` bundle (Apple requires a bundle for "Open with"; signing deferred to v2)
-- **Memory model**: never read a whole file into memory; all views (text, hex, search) must work over mmap/chunks
+- **Memory model**: never read a whole file into memory; all views (text, hex, search) must work over positional reads and bounded chunks (no mmap)
 - **UI**: minimal — tabs + editor + status bar, menus for everything else
 
 ## Key Decisions
 
 | Decision | Rationale | Outcome |
 |----------|-----------|---------|
-| Rust over Go | Fastest/lightest option: no GC, mature mmap, small binaries, better native GUI options than Go | — Pending |
-| Support editing (not just viewing) huge files | User wants to edit lines in tens-of-GB files; requires piece table / rope over mmap | — Pending |
+| Rust over Go | Fastest/lightest option: no GC, mature native I/O, small binaries, better native GUI options than Go | Adopted |
+| Support editing (not just viewing) huge files | User wants to edit lines in tens-of-GB files; requires a piece table over positional reads | Adopted |
 | Markdown: source/rendered toggle (not split) | User preference; simpler and lighter | — Pending |
 | Hex v1 = view + byte overwrite | Covers the user's need; full hex editor deferred | — Pending |
 | Binary files open as text first | User preference; manual switch to hex | — Pending |
@@ -93,9 +93,9 @@ Any file, of any size, opens instantly and can be viewed and edited without the 
 | Phase 2 | Core Storage & Read-Only Viewers | ✅ Complete (2026-11-20) |
 | Phase 3 | Editing, Undo & Hex Overwrite | ✅ Complete (2026-11-20) |
 | Phase 4 | Safe Save & Recovery | ✅ Complete (2026-12-05) |
-| Phase 5 | Encoding, Tabs & File-Change Safety | ✅ Complete (2026-12-05) |
-| Phase 6 | Search, Replace & Tail | 🔄 In Progress |
-| Phase 7 | Syntax Highlighting & Markdown | ⏳ Pending |
+| Phase 5 | Encoding, Tabs & File-Change Safety | ✅ Complete (automated 2026-12-05; manual UAT pending) |
+| Phase 6 | Search, Replace & Tail | 🔄 In Progress (2/6; UI/tail pending) |
+| Phase 7 | Syntax Highlighting & Markdown | ◐ Partial (Markdown/table/Mermaid shipped; syntax pending) |
 | Phase 8 | OS Integration, Preferences & Release | ⏳ Pending |
 
 ## Evolution
@@ -116,4 +116,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-10-31 after initialization*
+*Last updated: 2026-12-07 after the Plan 9 truth pass (memory model and phase status reconciled).*

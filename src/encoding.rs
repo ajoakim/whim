@@ -157,6 +157,8 @@ pub enum EncodingSource {
     /// configured default encoding.
     #[default]
     Default,
+    /// The user chose this codec without rewriting the file bytes.
+    Manual,
 }
 
 /// Detects the encoding of `head` (the first ~64 KiB of a file):
@@ -168,6 +170,16 @@ pub enum EncodingSource {
 ///
 /// Returns `(encoding, source, has_bom)`.
 pub fn detect(head: &[u8]) -> (Encoding, EncodingSource, bool) {
+    detect_with_default(head, None)
+}
+
+/// Like [`detect`], but applies `fallback` only when detection has no signal
+/// (no BOM and no chardetng result). A configured default never overrides a
+/// confident detection.
+pub fn detect_with_default(
+    head: &[u8],
+    fallback: Option<Encoding>,
+) -> (Encoding, EncodingSource, bool) {
     // 1. BOMs.
     if let [0xEF, 0xBB, 0xBF, ..] = head {
         return (Encoding::Utf8, EncodingSource::Bom, true);
@@ -184,7 +196,11 @@ pub fn detect(head: &[u8]) -> (Encoding, EncodingSource, bool) {
     }
     if head.is_empty() {
         // No content, no signal.
-        return (Encoding::Latin1, EncodingSource::Default, false);
+        return (
+            fallback.unwrap_or(Encoding::Latin1),
+            EncodingSource::Default,
+            false,
+        );
     }
 
     // 2. Strict UTF-8 (an incomplete trailing sequence is still UTF-8:
@@ -205,8 +221,38 @@ pub fn detect(head: &[u8]) -> (Encoding, EncodingSource, bool) {
         return (enc, EncodingSource::Detected, false);
     }
 
-    // 4. No signal: Latin-1 never fails to decode.
-    (Encoding::Latin1, EncodingSource::Default, false)
+    // 4. No signal: the user's configured default, else Latin-1 (which never
+    // fails to decode).
+    (
+        fallback.unwrap_or(Encoding::Latin1),
+        EncodingSource::Default,
+        false,
+    )
+}
+
+/// Runs chardetng over bounded regions from several parts of a file. The head
+/// has already passed BOM/UTF-8 checks; these extra samples only refine an
+/// ASCII head or a no-signal head. `allow_utf8` keeps a genuinely UTF-8 body
+/// from being reclassified while still letting a legacy body win over an ASCII
+/// header. Returns `None` when the samples add no usable signal.
+pub fn guess_from_samples(samples: &[&[u8]], allow_utf8: bool) -> Option<Encoding> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
+    let last = samples.len() - 1;
+    for (index, sample) in samples.iter().enumerate() {
+        detector.feed(sample, index == last);
+    }
+    let guessed = detector.guess(
+        None,
+        if allow_utf8 {
+            chardetng::Utf8Detection::Allow
+        } else {
+            chardetng::Utf8Detection::Deny
+        },
+    );
+    map_chardetng(guessed)
 }
 
 /// Maps a `chardetng` guess onto Whim's [`Encoding`] set; `None` when the

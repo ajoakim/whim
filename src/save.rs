@@ -218,6 +218,26 @@ pub fn spawn_save(
     snapshot: PieceSnapshot,
     notify: Box<dyn Fn() + Send>,
 ) -> SaveJob {
+    spawn_save_with_fault(generation, plan, snapshot, notify, None)
+}
+
+/// Failure injected by the test-only save fault hook. Production callers always pass
+/// `None`; no environment variable or public API can enable it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum SaveFault {
+    DiskFull,
+    PermissionDenied,
+    DestinationOpen,
+}
+
+fn spawn_save_with_fault(
+    generation: u64,
+    plan: SavePlan,
+    snapshot: PieceSnapshot,
+    notify: Box<dyn Fn() + Send>,
+    fault: Option<SaveFault>,
+) -> SaveJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = Arc::clone(&cancel);
     let (tx, rx) = mpsc::channel();
@@ -262,10 +282,10 @@ pub fn spawn_save(
                     generation,
                     path,
                     needed_bytes,
-                    transform,
                     snapshot,
                     &cancel_w,
                     &send,
+                    RewriteOptions { transform, fault },
                 );
             }
         }
@@ -286,15 +306,21 @@ enum SaveFail {
     Failed(String),
 }
 
+struct RewriteOptions {
+    transform: Option<ConvertTransform>,
+    fault: Option<SaveFault>,
+}
+
 fn rewrite_save(
     generation: u64,
     path: PathBuf,
     needed_bytes: u64,
-    transform: Option<ConvertTransform>,
     snapshot: PieceSnapshot,
     cancel: &AtomicBool,
     send: &dyn Fn(SaveMsg) -> bool,
+    options: RewriteOptions,
 ) {
+    let RewriteOptions { transform, fault } = options;
     let dir = parent_dir(&path);
 
     // Free-space pre-check (D-02). An unqueryable volume is not fatal: the OS surfaces
@@ -336,7 +362,12 @@ fn rewrite_save(
     let total = snapshot.len();
     let mut stream = transform.map(|t| ConvertStream::new(&t));
     let mut outcome: Result<(), SaveFail> = Ok(());
-    if total > 0 || stream.is_some() {
+    if fault == Some(SaveFault::DiskFull) {
+        outcome = Err(SaveFail::Failed(
+            "cannot write the temporary save file: not enough disk space".to_owned(),
+        ));
+    }
+    if outcome.is_ok() && (total > 0 || stream.is_some()) {
         let chunk_len = usize::try_from(total.min(SAVE_CHUNK as u64)).unwrap_or(SAVE_CHUNK);
         let mut buf = vec![0u8; chunk_len];
         let mut out_buf: Vec<u8> = Vec::new();
@@ -395,7 +426,11 @@ fn rewrite_save(
                 )));
             }
         }
-        if outcome.is_ok()
+        if outcome.is_ok() && fault == Some(SaveFault::PermissionDenied) {
+            outcome = Err(SaveFail::Failed(
+                "cannot flush the saved data to disk: permission denied".to_owned(),
+            ));
+        } else if outcome.is_ok()
             && let Err(e) = file.sync_all()
         {
             outcome = Err(SaveFail::Failed(describe_io(
@@ -424,6 +459,15 @@ fn rewrite_save(
             });
         }
         Ok(()) => {
+            if fault == Some(SaveFault::DestinationOpen) {
+                let _ = fs::remove_file(&tmp);
+                send(SaveMsg::Failed {
+                    generation,
+                    error: "cannot replace the saved file: it is open in another program"
+                        .to_owned(),
+                });
+                return;
+            }
             if let Err(e) = atomic_replace(&tmp, &path) {
                 let _ = fs::remove_file(&tmp);
                 send(SaveMsg::Failed {
@@ -1173,6 +1217,42 @@ mod tests {
             tmp_files_left(dir.path()).is_empty(),
             "cancel must delete the temp file"
         );
+    }
+
+    #[test]
+    fn injected_staging_faults_preserve_destination_and_clean_temp() {
+        for (fault, needle) in [
+            (SaveFault::DiskFull, "not enough disk space"),
+            (SaveFault::PermissionDenied, "permission denied"),
+            (SaveFault::DestinationOpen, "open in another program"),
+        ] {
+            let dir = TempDir::new();
+            let path = dir.file("fault.bin", b"old content");
+            let mut pt = PieceTable::new_empty();
+            pt.insert(0, b"new content");
+            let job = spawn_save_with_fault(
+                30,
+                rewrite_plan(&path, pt.len(), None),
+                pt.snapshot(),
+                Box::new(|| {}),
+                Some(fault),
+            );
+            match wait_for(&job) {
+                SaveMsg::Failed { error, .. } => {
+                    assert!(error.contains(needle), "{fault:?} gave: {error}")
+                }
+                other => panic!("{fault:?} unexpectedly succeeded: {other:?}"),
+            }
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                b"old content",
+                "{fault:?} must leave the destination untouched"
+            );
+            assert!(
+                tmp_files_left(dir.path()).is_empty(),
+                "{fault:?} must remove its temp file"
+            );
+        }
     }
 
     #[test]

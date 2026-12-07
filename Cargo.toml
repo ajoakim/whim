@@ -12,14 +12,18 @@ license = "MIT OR Apache-2.0"
 description = "Whim - a lightweight editor for files of any size"
 
 [features]
-default = ["glow", "bundled-mono"]
+default = ["glow", "bundled-mono", "parquet-all"]
 glow = ["eframe/glow"]
 wgpu = ["eframe/wgpu"]
 bundled-mono = []
+parquet = ["dep:parquet", "dep:bytes"]                 # reader only; no compression codecs
+parquet-all = ["parquet", "parquet/snap", "parquet/brotli", "parquet/flate2-zlib-rs", "parquet/lz4", "parquet/zstd", "parquet/simdutf8"]
+parquet-snap = ["parquet", "parquet/snap"]               # Snappy-only for constrained builds
+syntax = ["dep:syntect"]                                 # Plan 1 size seam; Plan 4 wires the viewport highlighter
 accesskit = ["eframe/accesskit"]   # NOT default; measurement-only (plan 05 records the size delta)
 
 [dependencies]
-bytes = "1"
+bytes = { version = "1", optional = true }
 chardetng = "1"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "x11", "wayland", "clipboard"] }
 egui-mermaid = { path = "vendor/egui-mermaid", default-features = false }
@@ -28,7 +32,8 @@ encoding_rs = "0.8"
 lexopt = "0.3.2"
 memchr = "2.8"
 pulldown-cmark = { version = "0.13", default-features = false }
-parquet = { version = "60.2", default-features = false, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd", "simdutf8"] }
+parquet = { version = "60.2", default-features = false, optional = true }
+syntect = { version = "5.3", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "parsing"], optional = true }
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode"] }
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 egui_system_font_provider = { version = "0.37.0", default-features = false }
@@ -42,7 +47,8 @@ strip = "symbols"
 debug = 0
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", default-features = false, features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", default-features = false, features = ["Win32_System_Console", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes"] }
+winreg = "0.55"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

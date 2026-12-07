@@ -1103,12 +1103,46 @@ fn render_code_block(ui: &mut Ui, lang: Option<&str>, text: &str, index: usize) 
             egui::ScrollArea::horizontal()
                 .id_salt(("md_code", index))
                 .show(ui, |ui| {
-                    render_code_text(ui, text);
+                    render_code_text(ui, lang, text);
                 });
         });
 }
 
-fn render_code_text(ui: &mut Ui, text: &str) {
+fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str) {
+    #[cfg(not(feature = "syntax"))]
+    let _ = lang;
+    #[cfg(feature = "syntax")]
+    if let Some(spans) = crate::syntax::highlight_block_cached(lang, text) {
+        use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
+
+        let trimmed = text.trim_end_matches('\n');
+        let mut job = LayoutJob {
+            wrap: TextWrapping::no_max_width(),
+            ..Default::default()
+        };
+        let fmt = |color| TextFormat {
+            font_id: egui::FontId::monospace(13.0),
+            color,
+            ..Default::default()
+        };
+        let mut cursor = 0usize;
+        for span in spans.iter() {
+            let start = span.start.min(trimmed.len());
+            let end = span.end.min(trimmed.len());
+            if start > cursor {
+                job.append(&trimmed[cursor..start], 0.0, fmt(theme::TEXT));
+            }
+            if end > start {
+                job.append(&trimmed[start..end], 0.0, fmt(span.color));
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < trimmed.len() {
+            job.append(&trimmed[cursor..], 0.0, fmt(theme::TEXT));
+        }
+        ui.add(egui::Label::new(job));
+        return;
+    }
     ui.add(egui::Label::new(
         RichText::new(text.trim_end_matches('\n'))
             .monospace()
@@ -1579,7 +1613,7 @@ fn render_mermaid_fallback(ui: &mut Ui, index: usize, message: &str, text: &str)
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("md_mermaid_fallback_code", index))
-                .show(ui, |ui| render_code_text(ui, text));
+                .show(ui, |ui| render_code_text(ui, None, text));
         });
 }
 
@@ -2731,6 +2765,138 @@ mod tests {
         assert!(!sanitized.contains("click A"));
     }
 
+    fn render_markdown_frames(
+        doc: &MarkdownDoc,
+        width: f32,
+        height: f32,
+        frames: usize,
+    ) -> Vec<egui::FullOutput> {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            ..Default::default()
+        };
+        (0..frames)
+            .map(|_| {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    show(ui, doc, 1, MarkdownMargins::default());
+                });
+                output.textures_delta.clear();
+                output
+            })
+            .collect()
+    }
+
+    fn assert_shapes_are_finite(frame: &egui::FullOutput) {
+        assert!(
+            !frame.shapes.is_empty(),
+            "a rendered document paints no shapes"
+        );
+        assert!(
+            frame.shapes.len() < 20_000,
+            "Markdown rendering created an unbounded number of widgets"
+        );
+        for clipped in &frame.shapes {
+            let rect = clipped.shape.visual_bounding_rect();
+            // `Rect::NOTHING` is the deliberately empty shape (egui uses infinities as
+            // sentinels); it paints nothing and is not geometry from the renderer.
+            if rect == egui::Rect::NOTHING {
+                continue;
+            }
+            assert!(
+                rect.min.x.is_finite()
+                    && rect.min.y.is_finite()
+                    && rect.max.x.is_finite()
+                    && rect.max.y.is_finite(),
+                "non-finite shape bounds: {rect:?}"
+            );
+            assert!(
+                rect.width() >= 0.0 && rect.height() >= 0.0,
+                "inverted shape bounds: {rect:?}"
+            );
+        }
+    }
+
+    /// Every Mermaid family the vendored renderer claims is exercised through the real
+    /// Markdown view, not only through the crate's layout API. These are structural
+    /// assertions over the painted shapes; no PNG snapshots are kept because the
+    /// headless egui harness does not provide a byte-stable software rasterizer here.
+    #[test]
+    fn mermaid_render_matrix_covers_every_supported_kind() {
+        let fixtures = [
+            (
+                "flowchart",
+                "flowchart TD\n  A[Start] --> B{Choice}\n  B -->|yes| C[Done]\n  B -->|no| A\n",
+            ),
+            (
+                "state",
+                "stateDiagram-v2\n  [*] --> Still\n  Still --> Moving : push\n  Moving --> [*]\n",
+            ),
+            (
+                "class",
+                "classDiagram\n  class Animal {\n    +String name\n    +eat()\n  }\n  Animal <|-- Duck\n",
+            ),
+            (
+                "er",
+                "erDiagram\n  CUSTOMER ||--o{ ORDER : places\n  ORDER {\n    int id PK\n  }\n",
+            ),
+            (
+                "mindmap",
+                "mindmap\n  root((Plan))\n    Build\n      Kernels\n    Test\n",
+            ),
+            (
+                "sequence",
+                "sequenceDiagram\n  participant A as Alice\n  actor B as Bob\n  A->>B: Hello\n  B-->>A: Hi\n  loop Every minute\n    A->>A: think\n  end\n  Note over A,B: both\n",
+            ),
+            (
+                "pie",
+                "pie title Pets\n  \"Dogs\" : 386\n  \"Cats\" : 85.5\n",
+            ),
+            (
+                "gantt",
+                "gantt\n  title Release\n  dateFormat YYYY-MM-DD\n  section Build\n  Design :done, a1, 2026-01-01, 10d\n  Code :active, a2, after a1, 2w\n",
+            ),
+            (
+                "journey",
+                "journey\n  title My day\n  section Morning\n    Make tea: 5: Me\n    Commute: 2: Me, Cat\n  section Evening\n    Read: 4: Me\n",
+            ),
+            (
+                "git",
+                "gitGraph\n  commit\n  commit id: \"A\"\n  branch develop\n  checkout develop\n  commit\n  checkout main\n  merge develop\n",
+            ),
+        ];
+        for (_kind, source) in fixtures {
+            let doc = parse(&format!("```mermaid\n{source}```\n"), false);
+            let frames = render_markdown_frames(&doc, 900.0, 700.0, 2);
+            let frame = frames.last().expect("two rendered frames");
+            assert_shapes_are_finite(frame);
+        }
+    }
+
+    #[test]
+    fn render_unsupported_mermaid_paints_an_inert_fallback() {
+        let doc = parse(
+            "```mermaid\nquadrantChart\n  title Reach\n  x-axis Low --> High\n```",
+            false,
+        );
+        let frames = render_markdown_frames(&doc, 800.0, 600.0, 2);
+        let frame = frames.last().expect("two rendered frames");
+        assert_shapes_are_finite(frame);
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|(text, ..)| text.contains("not supported")),
+            "unsupported diagrams should explain the fallback: {texts:?}"
+        );
+    }
+
     #[test]
     fn mermaid_render_smoke_is_bounded() {
         let doc = parse(
@@ -2754,7 +2920,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_mermaid_falls_back_to_source_without_panicking() {
+    fn render_oversized_mermaid_falls_back_to_source_without_panicking() {
         let body = "A --> B\n".repeat(MAX_MERMAID_BYTES / 4);
         let doc = parse(&format!("```mermaid\ngraph TD\n{body}```"), false);
         let ctx = egui::Context::default();
@@ -2765,12 +2931,23 @@ mod tests {
             )),
             ..Default::default()
         };
+        let mut last = None;
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
                 show(ui, &doc, 1, MarkdownMargins::default());
             });
             frame.textures_delta.clear();
+            last = Some(frame);
         }
+        let frame = last.expect("rendered frames");
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|(text, ..)| text.contains("32 KiB")),
+            "the oversized diagram should show its fallback notice: {texts:?}"
+        );
     }
 
     #[test]

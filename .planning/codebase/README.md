@@ -12,6 +12,6 @@
 | `STRUCTURE.md` | Directory layout, key file locations, where to add code |
 | `CONVENTIONS.md` | Naming, style, imports, errors, comments, module design |
 | `TESTING.md` | Framework, test layout, patterns, CI matrix, gaps |
-| `CONCERNS.md` | Current blocker, tech debt, bugs, security, performance, risks |
+| `CONCERNS.md` | Current risks, tech debt, bugs, security, performance |
 
-**Current blocker (2026-12-06):** the working tree does not compile — `src/lib.rs` declares `pub mod search;` but `src/search.rs` is missing (half-applied, uncommitted Phase 6 work). See `CONCERNS.md` → Known Bugs.
+**Current status (2026-12-07):** the workspace builds and tests pass. `src/search.rs` and `src/replace.rs` are committed; the Phase 6 search/replace engines are not yet wired into the UI, and tail mode is pending. See `CONCERNS.md` for current gaps.

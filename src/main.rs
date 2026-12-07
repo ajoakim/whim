@@ -38,6 +38,13 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() -> eframe::Result {
+    #[cfg(feature = "syntax")]
+    if std::env::var_os("WHIM_SYNTAX_PROBE").is_some()
+        && let Err(error) = whim::syntax::size_probe()
+    {
+        eprintln!("syntax probe failed: {error}");
+        std::process::exit(1);
+    }
     let t0 = std::time::Instant::now();
     let args = match parse_args(std::env::args_os().skip(1)) {
         Ok(a) => a,
@@ -63,7 +70,23 @@ fn main() -> eframe::Result {
             std::process::exit(0);
         });
     }
-    let initial_path = args.path;
+    let bench_options = args.bench_options();
+    let initial_paths = args.paths;
+    // A second launch forwards into the running instance. Bench runs bypass this
+    // so CI can start many processes at once; help/version already returned.
+    let incoming = if args.bench || args.bench_exit_after.is_some() {
+        None
+    } else {
+        match whim::instance::acquire(&initial_paths) {
+            Ok(whim::instance::Startup::Forwarded) => return Ok(()),
+            Ok(whim::instance::Startup::Primary(rx)) => Some(rx),
+            Err(error) => {
+                attach_parent_console();
+                eprintln!("whim: single-instance forwarding unavailable: {error}");
+                None
+            }
+        }
+    };
     let options = eframe::NativeOptions {
         renderer: whim::backend::renderer(),
         viewport: eframe::egui::ViewportBuilder::default()
@@ -84,10 +107,12 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             Ok(Box::new(whim::app::WhimApp::new(
                 cc,
-                initial_path,
+                initial_paths,
+                incoming,
                 StartupClock::new(t0, bench),
                 bench,
                 ppp,
+                bench_options,
             )))
         }),
     )

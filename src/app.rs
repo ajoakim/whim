@@ -1,9 +1,9 @@
 //! App shell: menu bar, tab strip, binary banner, Go-to box, dialogs, status bar and central view.
 
 use crate::backend::BACKEND;
-use crate::bench::StartupClock;
+use crate::bench::{self, BenchMarks, BenchOptions, StartupClock, Workload};
 use crate::config::{
-    Config, DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V, MAX_MARKDOWN_MARGIN,
+    Config, DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V, MAX_MARKDOWN_MARGIN, SessionTab,
 };
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
@@ -12,7 +12,7 @@ use crate::dialogs::{
     save_dialog_worker,
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, PollResult, SaveOutcome, ViewMode};
-use crate::encoding::Encoding;
+use crate::encoding::{self, Encoding};
 use crate::filesource::{self, FileIdentity, ProbeError};
 use crate::goto;
 use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
@@ -20,6 +20,7 @@ use crate::lineindex::Exactness;
 use crate::markdown;
 use crate::open::{self, OpenResult};
 use crate::save::SaveMsg;
+use crate::search::{self, CompiledQuery, ScanConfig};
 use crate::selection::Selection;
 use crate::source::{EolKind, TextSource, read_clamped};
 use crate::status::{self, Status, StatusCtx, copy_size_text};
@@ -27,11 +28,14 @@ use crate::table;
 use crate::theme;
 use crate::undo::EditOrigin;
 use crate::view::hexview::HexEditIntent;
+use crate::view::searchpanel::{self, SearchAction, SearchPanelCtx, SearchState};
 use crate::view::textview::{TextEditIntent, TextViewCtx};
 use eframe::egui::{
     self, Align, Align2, Key, KeyboardShortcut, Layout, Modifiers, RichText, Stroke, vec2,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -59,6 +63,8 @@ struct Tab {
     doc: Option<Doc>,
     pending_open: Option<PendingOpen>,
     markdown_table_states: markdown::TableUiStates,
+    /// Per-tab Find/Replace panel and streaming results (SRCH-01/03).
+    search: SearchState,
 }
 
 /// In-flight close confirmation for a dirty tab (05-02, OPEN-01).
@@ -122,6 +128,22 @@ pub struct WhimApp {
     goto_just_opened: bool,
     clock: StartupClock,
     bench: bool,
+    /// End-to-end workload requested on the command line (`--bench-workload`).
+    bench_options: BenchOptions,
+    bench_marks: BenchMarks,
+    /// Start of the initial file open, for `open_ms`/`first_text_paint_ms`.
+    bench_open_start: Option<Instant>,
+    /// Start of the non-open workload, after the first text frame is painted.
+    bench_workload_start: Option<Instant>,
+    bench_search_start: Option<Instant>,
+    bench_finished: bool,
+    /// A workload completed on frame 1, before `startup_ms` is emitted on frame 2.
+    /// Hold `bench_ready` until the base contract lines exist.
+    bench_pending_finish: bool,
+    bench_scroll_active: bool,
+    bench_scroll_seen: u32,
+    bench_scroll_frames: Vec<f64>,
+    bench_frame_start: Option<Instant>,
     /// Persisted preferences, loaded at startup and updated by Settings.
     config: Config,
     show_settings: bool,
@@ -140,21 +162,34 @@ pub struct WhimApp {
     pending_reload: Option<PendingReload>,
     /// In-flight save-conflict dialog (SAVE-06).
     save_conflict: Option<SaveConflictPending>,
+    /// Last height of the bottom Find panel, preserved for the session.
+    search_panel_height: f32,
+    /// Paths forwarded by a second launch (Phase 8). Drained on the UI thread.
+    incoming: Option<Receiver<Vec<PathBuf>>>,
+    /// Session positions waiting for a tab's background open to finish.
+    restore_pending: HashMap<u64, (u64, u64)>,
+    /// Tests and bench runs must not write the real user config/session.
+    persist_session: bool,
 }
 
 impl WhimApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        initial_path: Option<PathBuf>,
+        initial_paths: Vec<PathBuf>,
+        incoming: Option<Receiver<Vec<PathBuf>>>,
         clock: StartupClock,
         bench: bool,
         ppp: Option<f32>,
+        bench_options: BenchOptions,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
         if let Some(p) = ppp {
             cc.egui_ctx.set_pixels_per_point(p);
         }
         let mut app = Self::bare(clock, bench);
+        app.incoming = incoming;
+        app.persist_session = !bench;
+        app.bench_options = bench_options;
         app.config = crate::config::load();
         // Crash recovery (D-11): leftover journals from a previous crash drive the
         // startup recovery banner. Journals are removed on clean exit, so an empty
@@ -170,7 +205,12 @@ impl WhimApp {
                 .filter(|s| !journal_from_live_process(&s.journal_path))
                 .collect();
         }
-        if let Some(path) = initial_path {
+        if initial_paths.is_empty() && !bench {
+            // Phase 8: restore only on a no-argument launch, so an explicit open
+            // never silently adds unrelated tabs.
+            app.restore_session(&cc.egui_ctx);
+        }
+        for path in initial_paths {
             // 05-02: `whim <path>` opens into its own tab alongside any others.
             app.add_opening_tab(&cc.egui_ctx, path);
         }
@@ -202,6 +242,17 @@ impl WhimApp {
             goto_just_opened: false,
             clock,
             bench,
+            bench_options: BenchOptions::default(),
+            bench_marks: BenchMarks::default(),
+            bench_open_start: None,
+            bench_workload_start: None,
+            bench_search_start: None,
+            bench_finished: false,
+            bench_pending_finish: false,
+            bench_scroll_active: false,
+            bench_scroll_seen: 0,
+            bench_scroll_frames: Vec::new(),
+            bench_frame_start: None,
             config: Config::default(),
             show_settings: false,
             show_about: false,
@@ -211,7 +262,209 @@ impl WhimApp {
             reload_prompt: None,
             pending_reload: None,
             save_conflict: None,
+            search_panel_height: 180.0,
+            incoming: None,
+            restore_pending: HashMap::new(),
+            persist_session: false,
         }
+    }
+
+    /// Opens the bounded last-session file list. Missing files are skipped; a
+    /// failed open still creates a tab with the normal error, so the user can see
+    /// what happened.
+    fn restore_session(&mut self, ctx: &egui::Context) {
+        let entries = self.config.session_tabs.clone();
+        for entry in entries {
+            let path = PathBuf::from(&entry.path);
+            if !path.is_file() {
+                continue;
+            }
+            let idx = self.add_opening_tab(ctx, path);
+            if let Some(tab) = self.tabs.get(idx) {
+                self.restore_pending
+                    .insert(tab.id, (entry.scroll, entry.caret));
+            }
+        }
+    }
+
+    /// Records paths only, never content. Untitled tabs are not restorable.
+    fn capture_session(&mut self) {
+        let mut session = Vec::new();
+        for tab in &self.tabs {
+            let Some(doc) = tab.doc.as_ref() else {
+                continue;
+            };
+            let Some(path) = doc.path.as_ref() else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let Some(text) = path.to_str() else {
+                continue;
+            };
+            session.push(SessionTab {
+                path: text.to_owned(),
+                scroll: doc.text_view.top(),
+                caret: doc.sel.head,
+            });
+        }
+        self.config.set_session_tabs(session);
+    }
+
+    // ---- End-to-end bench workloads (Plan 5) ----
+
+    fn bench_active_workload(&self) -> Option<Workload> {
+        if self.bench && !self.bench_finished {
+            self.bench_options.workload
+        } else {
+            None
+        }
+    }
+
+    fn bench_mark_paint(&mut self, started: Instant) -> f64 {
+        started.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// Called only after the text view has painted at least one frame. This is
+    /// deliberately separate from `startup_ms`: a window can appear long before
+    /// a file's first row is laid out and painted.
+    fn bench_after_text_paint(&mut self, ctx: &egui::Context) {
+        let Some(workload) = self.bench_active_workload() else {
+            return;
+        };
+        let Some(open_start) = self.bench_open_start else {
+            return;
+        };
+        if self.bench_marks.first_text_paint_ms.is_none() {
+            self.bench_marks.first_text_paint_ms = Some(self.bench_mark_paint(open_start));
+        }
+        match workload {
+            Workload::Open => {
+                if self.bench_marks.open_ms.is_none() {
+                    self.bench_marks.open_ms = Some(self.bench_mark_paint(open_start));
+                }
+                self.bench_finish();
+            }
+            Workload::Goto | Workload::Search | Workload::Scroll => {
+                if self.bench_workload_start.is_some() {
+                    return;
+                }
+                self.bench_workload_start = Some(Instant::now());
+                match workload {
+                    Workload::Goto => self.bench_start_goto(),
+                    Workload::Search => self.bench_start_search(ctx),
+                    Workload::Scroll => self.bench_start_scroll(ctx),
+                    Workload::Open => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn bench_start_goto(&mut self) {
+        let Some(start) = self.bench_workload_start else {
+            return;
+        };
+        let line = self.bench_options.goto_line.max(1);
+        let jumped = self.active_doc_mut().is_some_and(|doc| {
+            let Ok(target) = goto::parse_goto(&line.to_string(), false) else {
+                return false;
+            };
+            let Ok(resolved) = goto::resolve(target, &doc.buffer, &doc.index) else {
+                return false;
+            };
+            doc.text_view.jump_to(&doc.buffer, resolved.offset).is_ok()
+        });
+        if jumped {
+            self.bench_marks.goto_resolve_ms = Some(self.bench_mark_paint(start));
+        } else {
+            self.status
+                .show_error("bench goto: could not resolve the requested line");
+        }
+        self.bench_finish();
+    }
+
+    fn bench_start_search(&mut self, ctx: &egui::Context) {
+        self.bench_search_start = Some(Instant::now());
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.search.open = true;
+            tab.search.replace_open = false;
+            tab.search.query = self.bench_options.query.clone();
+            tab.search.options = search::SearchOptions::default();
+        }
+        self.restart_search(ctx);
+    }
+
+    fn bench_start_scroll(&mut self, ctx: &egui::Context) {
+        if self.active_doc().is_some_and(|doc| !doc.is_empty()) {
+            self.bench_scroll_active = true;
+            self.bench_scroll_seen = 0;
+            self.bench_scroll_frames.clear();
+            self.bench_jump_scroll();
+            ctx.request_repaint();
+        } else {
+            self.status.show_error("bench scroll: the fixture is empty");
+            self.bench_finish();
+        }
+    }
+
+    fn bench_jump_scroll(&mut self) {
+        let seen = self.bench_scroll_seen;
+        // Spread the requested frames across the rest of the file instead of
+        // saturating at EOF after a handful of jumps.
+        let frames = u64::from(self.bench_options.scroll_frames.max(1));
+        if let Some(doc) = self.active_doc_mut() {
+            let len = doc.len();
+            if len == 0 {
+                return;
+            }
+            let step = (len / (frames.saturating_add(1))).max(1);
+            let offset = (len / 8)
+                .saturating_add(step.saturating_mul(u64::from(seen)))
+                .min(len - 1);
+            let _ = doc.text_view.jump_to(&doc.buffer, offset);
+        }
+    }
+
+    /// Records one real UI frame while the scroll workload is running, then
+    /// advances to the next anchor and requests another frame. The sample is the
+    /// whole update (text layout + paint + chrome), not a synthetic input event.
+    fn bench_after_frame(&mut self, ctx: &egui::Context) {
+        if !self.bench_scroll_active || self.bench_finished {
+            return;
+        }
+        let Some(frame_start) = self.bench_frame_start.take() else {
+            return;
+        };
+        let frame_ms = self.bench_mark_paint(frame_start);
+        self.bench_scroll_frames.push(frame_ms);
+        self.bench_scroll_seen = self.bench_scroll_seen.saturating_add(1);
+        if self.bench_scroll_seen >= self.bench_options.scroll_frames.max(1) {
+            self.bench_marks.scroll_p95_ms = bench::p95(&self.bench_scroll_frames);
+            self.bench_finish();
+        } else {
+            self.bench_jump_scroll();
+            ctx.request_repaint();
+        }
+    }
+
+    fn bench_finish(&mut self) {
+        if self.bench_finished {
+            return;
+        }
+        let Some(workload) = self.bench_options.workload else {
+            return;
+        };
+        // `StartupClock` writes `startup_ms`/`first_frame_unix_us` on frame 2.
+        // A very small file can reach first paint on frame 1; hold the workload
+        // record so the parser always sees the base lines first.
+        if self.clock.startup_ms().is_none() {
+            self.bench_pending_finish = true;
+            return;
+        }
+        bench::emit(&self.bench_marks, workload);
+        self.bench_finished = true;
+        self.bench_pending_finish = false;
     }
 
     // ---- Tab model (05-02, OPEN-01) ----
@@ -231,6 +484,396 @@ impl WhimApp {
 
     fn active_doc_mut(&mut self) -> Option<&mut Doc> {
         self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
+    }
+
+    // ---- Find/Replace panel (06-03/06-04, SRCH-01..05) ----
+
+    /// Opens the bottom panel. A rendered Markdown/CSV view is switched back to
+    /// Source first, with a notice: searching a hidden representation would make
+    /// a visible match look wrong. Parquet has no source text view.
+    fn open_search(&mut self, replace: bool) {
+        if self.active_doc().is_none() || !self.commit_table_edit(self.active) {
+            return;
+        }
+        let mut switched = false;
+        if let Some(doc) = self.active_doc_mut() {
+            if doc.showing_markdown() {
+                doc.toggle_markdown();
+                switched = true;
+            } else if doc.showing_table() {
+                if doc.is_parquet() {
+                    self.status
+                        .show_error("Find is unavailable in the Parquet preview (no source text)");
+                    return;
+                }
+                doc.toggle_table();
+                switched = true;
+            }
+        }
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.search.open_find(replace);
+        }
+        if switched {
+            self.status.show(
+                "Switched to Source to search \u{2014} find matches the text",
+                None,
+            );
+        }
+    }
+
+    /// Recompiles the current query and starts a fresh streaming worker. An
+    /// invalid regex is reported inline and starts no worker.
+    fn restart_search(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let query = tab.search.query.clone();
+        let options = tab.search.options;
+        let generation = tab.search.query_changed();
+        tab.search.compiled = None;
+        if query.is_empty() {
+            return;
+        }
+        let compiled = match CompiledQuery::new(&query, options) {
+            Ok(q) => q,
+            Err(error) => {
+                tab.search.error = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(doc) = tab.doc.as_ref() else {
+            return;
+        };
+        let version = doc.buffer.version();
+        let source: Arc<dyn TextSource> = Arc::new(doc.buffer.snapshot());
+        let encoding = doc.encoding;
+        let has_bom = doc.has_bom;
+        tab.search.begin(generation, version);
+        tab.search.compiled = Some(compiled.clone());
+        let ctx_c = ctx.clone();
+        tab.search.job = Some(search::spawn_search(
+            generation,
+            source,
+            encoding,
+            compiled,
+            searchpanel::RESULT_CAP,
+            ScanConfig::default().with_bom(has_bom),
+            Box::new(move || ctx_c.request_repaint()),
+        ));
+    }
+
+    fn close_search(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.search.cancel_running();
+            tab.search.close();
+        }
+    }
+
+    fn handle_search_action(&mut self, ctx: &egui::Context, action: SearchAction) {
+        match action {
+            SearchAction::None | SearchAction::ReplacementEdited => {}
+            SearchAction::Close => self.close_search(),
+            SearchAction::OpenReplace => {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    tab.search.replace_open = true;
+                    tab.search.focus_query = true;
+                }
+            }
+            SearchAction::QueryEdited
+            | SearchAction::ToggleCase
+            | SearchAction::ToggleWholeWord
+            | SearchAction::ToggleRegex => self.restart_search(ctx),
+            SearchAction::FindNext => self.search_nav(ctx, true),
+            SearchAction::FindPrev => self.search_nav(ctx, false),
+            SearchAction::ReplaceOne => self.replace_one(ctx),
+            SearchAction::ReplaceAll => self.replace_all(ctx),
+            SearchAction::JumpTo(offset) => self.jump_to_search_match(offset),
+        }
+    }
+
+    /// F3/Shift+F3. Waits for more batches while the scan can still reach the
+    /// caret; wraps only after the worker has finished, and reports it once.
+    fn search_nav(&mut self, _ctx: &egui::Context, forward: bool) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(doc) = tab.doc.as_mut() else {
+            return;
+        };
+        let caret = doc.sel.head;
+        let has_candidate = if forward {
+            tab.search.results.iter().any(|m| m.start >= caret)
+        } else {
+            tab.search.results.iter().any(|m| m.start < caret)
+        };
+        if !has_candidate && tab.search.running {
+            return;
+        }
+        let (index, wrapped) = searchpanel::nav_index(&tab.search.results, caret, forward);
+        let Some(index) = index else {
+            if !tab.search.running {
+                self.status.show("No matches", None);
+            }
+            return;
+        };
+        let Some(m) = tab.search.results.get(index).copied() else {
+            return;
+        };
+        doc.sel = Selection {
+            anchor: m.start,
+            head: m.end,
+        };
+        let _ = doc.text_view.jump_to(&doc.buffer, m.start);
+        doc.hex_view.jump_to(m.start);
+        tab.search.active = Some(index);
+        if wrapped {
+            let notify = tab.search.note_wrap();
+            if notify {
+                self.status.show("Wrapped", Some(NOTICE_TTL));
+            }
+        } else {
+            tab.search.reset_wrap();
+        }
+    }
+
+    fn jump_to_search_match(&mut self, offset: u64) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(doc) = tab.doc.as_mut() else {
+            return;
+        };
+        let Some(index) = tab.search.results.iter().position(|m| m.start == offset) else {
+            return;
+        };
+        let Some(m) = tab.search.results.get(index).copied() else {
+            return;
+        };
+        doc.sel = Selection {
+            anchor: m.start,
+            head: m.end,
+        };
+        let _ = doc.text_view.jump_to(&doc.buffer, m.start);
+        doc.hex_view.jump_to(m.start);
+        tab.search.active = Some(index);
+        tab.search.reset_wrap();
+    }
+
+    /// Replaces the match under the caret, or advances to the next one first.
+    /// Later result offsets are shifted by the byte delta so click-to-jump stays
+    /// correct after a shorter/longer replacement.
+    fn replace_one(&mut self, _ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(doc) = tab.doc.as_mut() else {
+            return;
+        };
+        if doc.save_in_progress() || doc.replace_running() || doc.tail {
+            self.status.show(
+                "Replace is unavailable while saving, replacing or tailing",
+                None,
+            );
+            return;
+        }
+        if tab.search.query.is_empty() {
+            self.status.show("No matches", None);
+            return;
+        }
+        let index = match searchpanel::match_at(&tab.search.results, doc.sel) {
+            Some(index) => index,
+            None => match searchpanel::next_index(&tab.search.results, doc.sel.head) {
+                Some(index) if !tab.search.running => index,
+                Some(_) => {
+                    self.status
+                        .show("Search is still running; try again in a moment", None);
+                    return;
+                }
+                None => {
+                    self.status.show("No matches", None);
+                    return;
+                }
+            },
+        };
+        let Some(m) = tab.search.results.get(index).copied() else {
+            return;
+        };
+        let compiled = match tab.search.compiled.clone() {
+            Some(q) => q,
+            None => match CompiledQuery::new(&tab.search.query, tab.search.options) {
+                Ok(q) => q,
+                Err(error) => {
+                    tab.search.error = Some(error.to_string());
+                    return;
+                }
+            },
+        };
+        let len = match usize::try_from(m.end.saturating_sub(m.start)) {
+            Ok(len) => len,
+            Err(_) => {
+                self.status.show_error("Match is too large to replace");
+                return;
+            }
+        };
+        let raw = match read_clamped(&doc.buffer, m.start, len) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.status.show_error(error.to_string());
+                return;
+            }
+        };
+        let matched = encoding::decode_bytes(&raw, doc.encoding);
+        let expanded = compiled.expand_replacement(&matched, &tab.search.replacement);
+        let bytes = doc.encode_input(&expanded);
+        match doc.replace_current(m.start..m.end, &bytes) {
+            Ok(delta) => {
+                tab.search.results.remove(index);
+                searchpanel::shift_results_after(&mut tab.search.results, m.end, delta);
+                tab.search.total = tab.search.total.saturating_sub(1);
+                tab.search.started_version = Some(doc.buffer.version());
+                tab.search.active = if tab.search.results.is_empty() {
+                    None
+                } else {
+                    Some(index.min(tab.search.results.len() - 1))
+                };
+                tab.search.reset_wrap();
+                let _ = doc
+                    .text_view
+                    .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                self.status.show("Replaced 1 occurrence", Some(NOTICE_TTL));
+            }
+            Err(error) => self.status.show_error(error.to_string()),
+        }
+    }
+
+    fn replace_all(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(doc) = tab.doc.as_mut() else {
+            return;
+        };
+        if tab.search.query.is_empty() {
+            self.status.show("No matches", None);
+            return;
+        }
+        if tab.search.running {
+            self.status.show("Wait for the search to finish", None);
+            return;
+        }
+        if doc.save_in_progress() || doc.replace_running() || doc.tail {
+            self.status.show(
+                "Replace All is unavailable while saving, replacing or tailing",
+                None,
+            );
+            return;
+        }
+        let compiled = match CompiledQuery::new(&tab.search.query, tab.search.options) {
+            Ok(q) => q,
+            Err(error) => {
+                tab.search.error = Some(error.to_string());
+                return;
+            }
+        };
+        let replacement = tab.search.replacement.clone();
+        let ctx_c = ctx.clone();
+        match doc.start_replace_all(
+            compiled,
+            replacement,
+            Box::new(move || ctx_c.request_repaint()),
+        ) {
+            Ok(()) => {
+                tab.search.error = None;
+                tab.search.active = None;
+                tab.search.reset_wrap();
+            }
+            Err(error) => self.status.show_error(error),
+        }
+    }
+
+    /// Drains search and Replace All workers for every tab. Search rows are
+    /// cleared if the document version no longer matches the snapshot.
+    fn drain_search_jobs(&mut self, ctx: &egui::Context) {
+        let mut bench_search_first = None;
+        let mut bench_search_rate = None;
+        let mut bench_search_done = false;
+        for idx in 0..self.tabs.len() {
+            let tab = &mut self.tabs[idx];
+            let Some(doc) = tab.doc.as_mut() else {
+                continue;
+            };
+            let version = doc.buffer.version();
+            if tab.search.barrier_for(version) {
+                tab.search.clear_results();
+            }
+            let mut search_msgs = Vec::new();
+            if let Some(job) = &tab.search.job {
+                while let Ok(msg) = job.try_recv() {
+                    search_msgs.push(msg);
+                }
+            }
+            let mut repaint = false;
+            for msg in search_msgs {
+                repaint |= tab.search.on_msg(msg);
+            }
+            if !tab.search.running {
+                tab.search.job = None;
+            }
+            if repaint && idx == self.active {
+                ctx.request_repaint();
+            }
+            if idx == self.active
+                && self.bench
+                && !self.bench_finished
+                && self.bench_options.workload == Some(Workload::Search)
+                && let Some(start) = self.bench_search_start
+            {
+                if tab.search.total > 0 {
+                    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                    bench_search_first.get_or_insert(elapsed_ms);
+                }
+                if !tab.search.running {
+                    let secs = start.elapsed().as_secs_f64().max(0.001);
+                    bench_search_rate = Some(tab.search.total as f64 / secs);
+                    bench_search_done = true;
+                }
+            }
+
+            let mut replace_msgs = Vec::new();
+            if let Some(job) = &doc.replace_job {
+                while let Ok(msg) = job.rx.try_recv() {
+                    replace_msgs.push(msg);
+                }
+            }
+            for msg in replace_msgs {
+                match doc.handle_replace_msg(msg) {
+                    Some(Ok(summary)) => {
+                        tab.search.clear_results();
+                        if idx == self.active {
+                            self.status.show(
+                                format!("Replaced {} occurrence(s)", summary.count),
+                                Some(NOTICE_TTL),
+                            );
+                            ctx.request_repaint_after(NOTICE_TTL);
+                        }
+                    }
+                    Some(Err(error)) => {
+                        tab.search.clear_results();
+                        if idx == self.active {
+                            self.status.show_error(error);
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        if bench_search_done {
+            if self.bench_marks.search_first_match_ms.is_none() {
+                self.bench_marks.search_first_match_ms = bench_search_first;
+            }
+            self.bench_marks.search_matches_per_sec = bench_search_rate;
+            self.bench_finish();
+        }
     }
 
     /// Commits an in-progress table cell edit for a tab. Returns false only when
@@ -287,6 +930,7 @@ impl WhimApp {
                 doc: Some(Doc::new_empty(self.open_gen)),
                 pending_open: None,
                 markdown_table_states: markdown::TableUiStates::default(),
+                search: SearchState::default(),
             },
         );
         self.activate(idx);
@@ -308,10 +952,16 @@ impl WhimApp {
         {
             self.last_dir = Some(parent.to_path_buf());
         }
+        if self.bench && self.bench_options.workload.is_some() && self.bench_open_start.is_none() {
+            self.bench_open_start = Some(Instant::now());
+        }
         self.open_error = None;
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let ctx_c = ctx.clone();
+        let open_options = open::OpenOptions {
+            default_encoding: self.config.default_encoding(),
+        };
         let idx = (self.active + 1).min(self.tabs.len());
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
@@ -323,13 +973,15 @@ impl WhimApp {
                 pending_open: Some(PendingOpen {
                     path: path.clone(),
                     generation,
-                    rx: open::spawn_open(
+                    rx: open::spawn_open_with(
                         generation,
                         path,
+                        open_options,
                         Box::new(move || ctx_c.request_repaint()),
                     ),
                 }),
                 markdown_table_states: markdown::TableUiStates::default(),
+                search: SearchState::default(),
             },
         );
         self.activate(idx);
@@ -345,6 +997,11 @@ impl WhimApp {
         }
         let idx = idx.min(self.tabs.len() - 1);
         if idx != self.active {
+            // Per-tab state survives a switch, but the worker belongs to the tab
+            // that is no longer visible: cancel it and keep the matches found so far.
+            if let Some(prev) = self.tabs.get_mut(self.active) {
+                prev.search.cancel_running();
+            }
             self.active = idx;
             self.status.clear();
         }
@@ -448,6 +1105,11 @@ impl WhimApp {
         let Some(doc) = self.active_doc() else {
             return;
         };
+        if doc.tail {
+            self.status
+                .show("Tailing \u{2014} read-only; turn off Tail to edit", None);
+            return;
+        }
         if doc.save_in_progress() || !doc.is_dirty() {
             return;
         }
@@ -534,10 +1196,18 @@ impl WhimApp {
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let ctx_c = ctx.clone();
+        let open_options = open::OpenOptions {
+            default_encoding: self.config.default_encoding(),
+        };
         self.pending_reload = Some(PendingReload {
             tab: tab_id,
             generation,
-            rx: open::spawn_open(generation, path, Box::new(move || ctx_c.request_repaint())),
+            rx: open::spawn_open_with(
+                generation,
+                path,
+                open_options,
+                Box::new(move || ctx_c.request_repaint()),
+            ),
         });
     }
 
@@ -545,6 +1215,11 @@ impl WhimApp {
     /// dialog on a background worker.
     fn trigger_save_as(&mut self, ctx: &egui::Context) {
         if !self.commit_table_edit(self.active) {
+            return;
+        }
+        if self.active_doc().is_some_and(|doc| doc.tail) {
+            self.status
+                .show("Tailing \u{2014} read-only; turn off Tail to edit", None);
             return;
         }
         if self.pending_save_dialog.is_some() {
@@ -626,12 +1301,26 @@ impl WhimApp {
                 // Untitled tab alongside whatever is open.
                 let total = session.records.len();
                 let idx = self.new_tab();
-                let applied = self
+                let replay = self
                     .tabs
                     .get_mut(idx)
                     .and_then(|t| t.doc.as_mut())
-                    .map(|d| d.replay_journal(&session.records))
-                    .unwrap_or(0);
+                    .map(|d| d.replay_journal_checked(&session.records));
+                let applied = match replay {
+                    Some(Ok(applied)) => applied,
+                    Some(Err(error)) => {
+                        // WR-1: never delete a rejected journal. Put it back in the
+                        // banner so the user can inspect or discard it deliberately.
+                        let message = format!(
+                            "Recovery journal was not applied: {error}. It is kept for inspection."
+                        );
+                        self.recovery_sessions.push(session);
+                        self.status.show_error(message);
+                        ctx.request_repaint_after(NOTICE_TTL);
+                        return;
+                    }
+                    None => 0,
+                };
                 if applied == total {
                     // Full replay: the journal has served its purpose (WR-1). A
                     // partial replay keeps the file on disk as a manual fallback.
@@ -1029,6 +1718,9 @@ impl WhimApp {
             self.drain_tab_open(ctx, idx);
         }
 
+        // 2b. Search and Replace All workers (SRCH-01/03/04).
+        self.drain_search_jobs(ctx);
+
         // 3-5. Background workers of ALL tabs (indexer, copy, save) are drained
         // every frame (05-02); status messages follow the active tab, except
         // terminal save failures, which surface as "{tab name}: {error}".
@@ -1237,27 +1929,59 @@ impl WhimApp {
                     if let Some(session) = self.pending_replay.take() {
                         if session.base_path.as_deref() == doc.path.as_deref() {
                             let total = session.records.len();
-                            let n = doc.replay_journal(&session.records);
-                            if idx == self.active {
-                                self.status.show(
-                                    format!(
-                                        "Recovered {n} of {total} unsaved edit(s) \u{2014} review and save"
-                                    ),
-                                    Some(NOTICE_TTL),
-                                );
-                                ctx.request_repaint_after(NOTICE_TTL);
-                            }
-                            if n == total {
-                                let _ = std::fs::remove_file(&session.journal_path);
+                            match doc.replay_journal_checked(&session.records) {
+                                Ok(n) => {
+                                    if idx == self.active {
+                                        self.status.show(
+                                            format!(
+                                                "Recovered {n} of {total} unsaved edit(s) \u{2014} review and save"
+                                            ),
+                                            Some(NOTICE_TTL),
+                                        );
+                                        ctx.request_repaint_after(NOTICE_TTL);
+                                    }
+                                    if n == total {
+                                        let _ = std::fs::remove_file(&session.journal_path);
+                                    }
+                                }
+                                Err(error) => {
+                                    // The journal is invalid or stale. Do not delete it:
+                                    // resurface the session so it can be retried/discarded.
+                                    let message = format!(
+                                        "Recovery journal was not applied: {error}. It is kept for inspection."
+                                    );
+                                    self.recovery_sessions.push(session);
+                                    if idx == self.active {
+                                        self.status.show_error(message);
+                                        ctx.request_repaint_after(NOTICE_TTL);
+                                    }
+                                }
                             }
                         } else {
                             self.recovery_sessions.push(session);
                         }
                     }
                 }
+                if let Some((scroll, caret)) = self.restore_pending.remove(&tab_id) {
+                    let len = doc.len();
+                    let _ = doc
+                        .text_view
+                        .jump_to(&doc.buffer, scroll.min(len.saturating_sub(1)));
+                    doc.sel = Selection::caret(caret.min(len));
+                }
+                if let Some(path) = doc.path.clone() {
+                    self.config.remember_recent(&path);
+                }
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     tab.doc = Some(doc);
                     tab.markdown_table_states.clear();
+                }
+                if self.bench
+                    && self.bench_options.workload == Some(Workload::Open)
+                    && self.bench_marks.open_ms.is_none()
+                    && let Some(start) = self.bench_open_start
+                {
+                    self.bench_marks.open_ms = Some(self.bench_mark_paint(start));
                 }
             }
             Err(e) => {
@@ -1377,9 +2101,28 @@ fn truncate_middle(name: &str, max_chars: usize) -> String {
 impl eframe::App for WhimApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.bench_scroll_active && !self.bench_finished {
+            self.bench_frame_start = Some(Instant::now());
+        }
         self.clock.on_frame(&ctx);
+        if self.bench_pending_finish {
+            self.bench_finish();
+        }
         self.status.poll();
         self.drain_workers(&ctx);
+
+        // Phase 8: a second launch forwards paths over the per-user endpoint.
+        let mut forwarded_all = Vec::new();
+        if let Some(rx) = self.incoming.as_ref() {
+            while let Ok(paths) = rx.try_recv() {
+                forwarded_all.push(paths);
+            }
+        }
+        for paths in forwarded_all {
+            for path in paths {
+                self.add_opening_tab(&ctx, path);
+            }
+        }
 
         // SAVE-06/07: external-change polling. Every tab's doc probes its file's
         // metadata at most every 2 s (the throttle lives in Doc::poll_change, so
@@ -1396,6 +2139,48 @@ impl eframe::App for WhimApp {
         self.was_focused = focused;
         let now = Instant::now();
         let active_idx = self.active;
+        let mut any_tailing = false;
+        let mut tail_truncated = false;
+        let mut tail_gone = false;
+        for idx in 0..self.tabs.len() {
+            let Some(doc) = self.tabs.get_mut(idx).and_then(|t| t.doc.as_mut()) else {
+                continue;
+            };
+            if !doc.tail {
+                continue;
+            }
+            any_tailing = true;
+            match doc.poll_tail(now) {
+                crate::doc::TailPoll::Appended(_) => {
+                    if idx == active_idx && doc.tail_follow {
+                        let _ = doc.text_view.scroll_to_end(&doc.buffer);
+                    }
+                }
+                crate::doc::TailPoll::Truncated => {
+                    if idx == active_idx {
+                        tail_truncated = true;
+                    }
+                }
+                crate::doc::TailPoll::Gone => {
+                    if idx == active_idx {
+                        tail_gone = true;
+                    }
+                }
+                crate::doc::TailPoll::NA | crate::doc::TailPoll::Unchanged => {}
+            }
+        }
+        if tail_truncated {
+            self.status
+                .show("File truncated \u{2014} tail stopped", None);
+        }
+        if tail_gone {
+            self.status
+                .show_error("File unavailable \u{2014} tail stopped");
+        }
+        if any_tailing {
+            ctx.request_repaint_after(crate::doc::Doc::TAIL_POLL);
+        }
+
         for idx in 0..self.tabs.len() {
             let Some(doc) = self.tabs.get_mut(idx).and_then(|t| t.doc.as_mut()) else {
                 continue;
@@ -1471,7 +2256,10 @@ impl eframe::App for WhimApp {
         let paste_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
         let select_all_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
         let goto_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
-        let hex_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
+        let find_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
+        let replace_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
+        // Ctrl+H now opens Replace; hex view moves to Ctrl+Shift+H.
+        let hex_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::H);
         let wrap_sc = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
         let markdown_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
         let settings_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
@@ -1500,6 +2288,15 @@ impl eframe::App for WhimApp {
                 self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
             }
             if self.active_doc().is_some() {
+                if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
+                    && let Some(doc) = self.active_doc_mut()
+                {
+                    doc.toggle_mode();
+                } else if ui.input_mut(|i| i.consume_shortcut(&replace_sc)) {
+                    self.open_search(true);
+                } else if ui.input_mut(|i| i.consume_shortcut(&find_sc)) {
+                    self.open_search(false);
+                }
                 if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
                     save_after_ui = true;
                 }
@@ -1509,11 +2306,6 @@ impl eframe::App for WhimApp {
                 if ui.input_mut(|i| i.consume_shortcut(&goto_sc)) {
                     self.goto_visible = true;
                     self.goto_just_opened = true;
-                }
-                if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
-                    && let Some(doc) = self.active_doc_mut()
-                {
-                    doc.toggle_mode();
                 }
                 if ui.input_mut(|i| i.consume_shortcut(&wrap_sc))
                     && let Some(doc) = self.active_doc_mut()
@@ -1541,7 +2333,9 @@ impl eframe::App for WhimApp {
                     // A focused cell editor owns Ctrl+Z/Ctrl+Y/Ctrl+C, so only run the
                     // document-level command when no widget has keyboard focus.
                     let widget_focused = ctx.memory(|memory| memory.focused().is_some());
-                    let can_undo_document = !table_view && !widget_focused;
+                    let can_undo_document = !table_view
+                        && !widget_focused
+                        && !self.active_doc().is_some_and(|doc| doc.tail);
                     if can_undo_document
                         && ui.input_mut(|i| {
                             i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
@@ -1572,6 +2366,7 @@ impl eframe::App for WhimApp {
                     }
                     if !table_view
                         && !markdown_view
+                        && !self.active_doc().is_some_and(|doc| doc.tail)
                         && ui.input_mut(|i| i.consume_shortcut(&cut_sc))
                     {
                         self.trigger_cut(&ctx);
@@ -1580,8 +2375,26 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Esc priority (D-12): Go-to box > Settings > About > cancel save > cancel
-        // copy > cancel indexing.
+        // F3 / Shift+F3 search navigation (SRCH-02). Enter belongs to the query
+        // field; the global path only handles Enter when no widget is focused, so
+        // the editor's normal newline is never swallowed.
+        let search_open = self.active_tab().is_some_and(|tab| tab.search.open);
+        if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+            self.search_nav(&ctx, false);
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+            self.search_nav(&ctx, true);
+        } else if search_open && ctx.memory(|memory| memory.focused().is_none()) {
+            if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
+                self.search_nav(&ctx, false);
+            } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                self.search_nav(&ctx, true);
+            }
+        }
+
+        // Esc priority (D-12): Go-to box > Settings > About > cancel Replace All >
+        // cancel search > close search panel > cancel save > cancel copy > cancel
+        // indexing. A first Esc while searching cancels but keeps the panel; a
+        // second closes it.
         if !self.copy_dialog.shown() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.goto_visible {
                 self.goto_visible = false;
@@ -1589,6 +2402,22 @@ impl eframe::App for WhimApp {
                 self.show_settings = false;
             } else if self.show_about {
                 self.show_about = false;
+            } else if self.active_tab().is_some_and(|tab| {
+                tab.search.open
+                    || tab.search.running
+                    || tab.doc.as_ref().is_some_and(Doc::replace_running)
+            }) {
+                if let Some(tab) = self.tabs.get_mut(self.active) {
+                    if tab.doc.as_ref().is_some_and(Doc::replace_running) {
+                        if let Some(doc) = tab.doc.as_mut() {
+                            doc.cancel_replace_all();
+                        }
+                    } else if tab.search.running {
+                        tab.search.cancel_running();
+                    } else {
+                        tab.search.close();
+                    }
+                }
             } else if let Some(doc) = self.active_doc_mut() {
                 if doc.save_job.is_some() {
                     doc.cancel_save();
@@ -1613,6 +2442,8 @@ impl eframe::App for WhimApp {
         let paste_text_sc = ctx.format_shortcut(&paste_sc);
         let select_all_text = ctx.format_shortcut(&select_all_sc);
         let goto_text = ctx.format_shortcut(&goto_sc);
+        let find_text = ctx.format_shortcut(&find_sc);
+        let replace_text = ctx.format_shortcut(&replace_sc);
         let hex_text = ctx.format_shortcut(&hex_sc);
         let wrap_text = ctx.format_shortcut(&wrap_sc);
         let markdown_text = ctx.format_shortcut(&markdown_sc);
@@ -1652,12 +2483,13 @@ impl eframe::App for WhimApp {
                         let save_enabled = self
                             .active_doc()
                             .map(|d| {
-                                save_menu_enabled(
-                                    true,
-                                    d.is_dirty() || pending_table_edit,
-                                    d.save_in_progress(),
-                                    d.path_gone,
-                                )
+                                !d.tail
+                                    && save_menu_enabled(
+                                        true,
+                                        d.is_dirty() || pending_table_edit,
+                                        d.save_in_progress(),
+                                        d.path_gone,
+                                    )
                             })
                             .unwrap_or(false);
                         // SAVE-07: explain why in-place Save is unavailable while
@@ -1681,7 +2513,8 @@ impl eframe::App for WhimApp {
                         // Save As stays ENABLED while path_gone: the open handle
                         // survives unlink on Windows/Unix, so the snapshot can
                         // usually still be streamed to a new location (SAVE-07).
-                        let save_as_enabled = self.active_doc().is_some();
+                        let save_as_enabled =
+                            self.active_doc().is_some_and(|d| !d.tail);
                         if ui
                             .add_enabled(
                                 save_as_enabled,
@@ -1690,6 +2523,14 @@ impl eframe::App for WhimApp {
                             .clicked()
                         {
                             save_as_after_ui = true;
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Set as Default App...").clicked() {
+                            match crate::assoc::register_default_app() {
+                                Ok(message) => self.status.show(message, None),
+                                Err(error) => self.status.show_error(error),
+                            }
                             ui.close();
                         }
                         ui.separator();
@@ -1702,6 +2543,28 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.menu_button("Edit", |ui| {
+                        let has_doc = self.active_doc().is_some();
+                        if ui
+                            .add_enabled(
+                                has_doc,
+                                egui::Button::new("Find...").shortcut_text(find_text),
+                            )
+                            .clicked()
+                        {
+                            self.open_search(false);
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(
+                                has_doc,
+                                egui::Button::new("Replace...").shortcut_text(replace_text),
+                            )
+                            .clicked()
+                        {
+                            self.open_search(true);
+                            ui.close();
+                        }
+                        ui.separator();
                         let (can_undo, can_redo, can_copy, can_cut, can_select_all) = self
                             .active_doc()
                             .map(|d| {
@@ -1710,13 +2573,14 @@ impl eframe::App for WhimApp {
                                 // though the surrounding text remains read-only.
                                 let can_undo_text = !d.showing_table();
                                 (
-                                    d.undo.can_undo() && !d.frozen && can_undo_text,
-                                    d.undo.can_redo() && !d.frozen && can_undo_text,
+                                    d.undo.can_undo() && !d.frozen && can_undo_text && !d.tail,
+                                    d.undo.can_redo() && !d.frozen && can_undo_text && !d.tail,
                                     !d.sel.is_empty() && !d.frozen && !read_only,
                                     d.mode == ViewMode::Text
                                         && !d.sel.is_empty()
                                         && !d.frozen
-                                        && !read_only,
+                                        && !read_only
+                                        && !d.tail,
                                     !d.frozen && !read_only,
                                 )
                             })
@@ -1908,6 +2772,22 @@ impl eframe::App for WhimApp {
                         {
                             if let Some(doc) = self.active_doc_mut() {
                                 doc.toggle_mode();
+                            }
+                            ui.close();
+                        }
+                        let tail_on = self.active_doc().is_some_and(|doc| doc.tail);
+                        let tail_lbl = if tail_on {
+                            "\u{2713} Tail (Follow File)"
+                        } else {
+                            "   Tail (Follow File)"
+                        };
+                        if ui.add_enabled(has_doc, egui::Button::new(tail_lbl)).clicked() {
+                            let result = self
+                                .active_doc_mut()
+                                .map(|doc| doc.set_tail(!doc.tail))
+                                .unwrap_or(Ok(()));
+                            if let Err(error) = result {
+                                self.status.show_error(error);
                             }
                             ui.close();
                         }
@@ -2274,6 +3154,7 @@ impl eframe::App for WhimApp {
             offset,
             len,
             encoding,
+            encoding_manual,
             eol,
             indexing_pct,
         ) = if let Some(doc) = self.active_doc() {
@@ -2297,6 +3178,7 @@ impl eframe::App for WhimApp {
                 off,
                 doc.len(),
                 enc,
+                doc.encoding_source == crate::encoding::EncodingSource::Manual,
                 doc.eol,
                 pct,
             )
@@ -2310,6 +3192,7 @@ impl eframe::App for WhimApp {
                 0,
                 0,
                 "UTF-8",
+                false,
                 EolKind::Unknown,
                 None,
             )
@@ -2317,6 +3200,11 @@ impl eframe::App for WhimApp {
 
         let copying_text = self.active_doc().and_then(|d| d.copying_label.as_deref());
         let saving_text = self.active_doc().and_then(|d| d.saving_label.as_deref());
+        let search_state_text = self.active_tab().and_then(|t| t.search.status_text());
+        let search_text = search_state_text.as_deref();
+        let search_cancel = self.active_tab().is_some_and(|t| t.search.running);
+        let tail_on = self.active_doc().is_some_and(|d| d.tail);
+        let tail_paused = self.active_doc().is_some_and(|d| d.tail && !d.tail_follow);
         let convert_offer = self.active_doc().and_then(|d| d.convert_offer.as_deref());
         let status_action = egui::Panel::bottom("status")
             .exact_size(24.0)
@@ -2335,10 +3223,15 @@ impl eframe::App for WhimApp {
                     offset,
                     len,
                     encoding,
+                    encoding_manual,
                     eol,
                     indexing_pct,
                     copying_text,
                     saving_text,
+                    search_text,
+                    search_cancel,
+                    tail: tail_on,
+                    tail_paused,
                     transient: self.status.transient.as_ref(),
                     bench: self.bench,
                     startup_ms: self.clock.startup_ms(),
@@ -2359,7 +3252,70 @@ impl eframe::App for WhimApp {
             if status_action.cancel_saving {
                 doc.cancel_save();
             }
+            if status_action.follow_clicked {
+                doc.tail_follow = true;
+                let _ = doc.text_view.scroll_to_end(&doc.buffer);
+            }
         }
+        if status_action.cancel_search
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            tab.search.cancel_running();
+        }
+
+        // Bottom Find/Replace panel: created after the status panel so it stacks
+        // directly above it, and before CentralPanel so the editor gets the rest.
+        let mut search_action = SearchAction::None;
+        if self
+            .tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.search.open)
+        {
+            let default_height = self.search_panel_height;
+            let mut new_height = default_height;
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                let Tab {
+                    doc,
+                    search: search_state,
+                    ..
+                } = tab;
+                if let Some(doc) = doc.as_mut() {
+                    let disabled_reason = if doc.tail {
+                        Some("Tailing is read-only; turn off Tail to replace")
+                    } else if doc.save_in_progress() {
+                        Some("A save is in progress")
+                    } else if doc.replace_running() {
+                        Some("A Replace All is already in progress")
+                    } else {
+                        None
+                    };
+                    let panel_ctx = SearchPanelCtx {
+                        source: &doc.buffer,
+                        index: &doc.index,
+                        encoding: doc.encoding,
+                        doc_len: doc.len(),
+                        can_replace: disabled_reason.is_none(),
+                        can_replace_all: disabled_reason.is_none(),
+                        disabled_reason,
+                    };
+                    let resp = egui::Panel::bottom("search_panel")
+                        .resizable(true)
+                        .default_size(default_height)
+                        .min_size(110.0)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(theme::SECONDARY)
+                                .inner_margin(egui::Margin::symmetric(8, 2)),
+                        )
+                        .show(ui, |ui| searchpanel::show(ui, &panel_ctx, search_state));
+                    new_height = resp.response.rect.height().max(110.0);
+                    search_state.height = new_height;
+                    search_action = resp.inner;
+                }
+            }
+            self.search_panel_height = new_height;
+        }
+        self.handle_search_action(&ctx, search_action);
 
         // ---- 05-01 Task 7: encoding / EOL controls (ENC-02, ENC-03) ----
         if status_action.open_encoding_menu {
@@ -2396,7 +3352,9 @@ impl eframe::App for WhimApp {
         };
 
         if self.encoding_menu_open {
-            let mut sel: Option<Encoding> = None;
+            let can_reinterpret = self.active_doc().is_some_and(|doc| !doc.save_in_progress());
+            let mut reinterpret: Option<Encoding> = None;
+            let mut convert: Option<Encoding> = None;
             let mut def: Option<Encoding> = None;
             egui::Window::new("encoding_menu")
                 .collapsible(false)
@@ -2404,33 +3362,89 @@ impl eframe::App for WhimApp {
                 .anchor(Align2::LEFT_BOTTOM, vec2(8.0, -32.0))
                 .open(&mut self.encoding_menu_open)
                 .show(&ctx, |ui| {
+                    ui.label(
+                        RichText::new("Re-interpret (file bytes stay unchanged)")
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
                     for enc in Encoding::ALL {
-                        if ui.selectable_label(enc == cur_enc, enc.label()).clicked() {
-                            sel = Some(enc);
+                        if ui
+                            .add_enabled(
+                                can_reinterpret && enc != cur_enc,
+                                egui::Button::new(format!("Re-interpret as {}", enc.label())),
+                            )
+                            .on_hover_text("Decode the existing bytes with this encoding; nothing is written")
+                            .clicked()
+                        {
+                            reinterpret = Some(enc);
                         }
                     }
+                    ui.separator();
+                    ui.collapsing("Convert & Save (rewrites the file)", |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Re-encode the document and replace the file on disk. This changes the original.",
+                            )
+                            .size(11.0)
+                            .color(theme::MUTED),
+                        );
+                        for enc in Encoding::ALL {
+                            if enc != cur_enc
+                                && ui
+                                    .button(format!("Convert & Save as {}", enc.label()))
+                                    .clicked()
+                            {
+                                convert = Some(enc);
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button("Set as default").clicked() {
                         def = Some(cur_enc);
                     }
                 });
-            if let Some(enc) = sel {
+            if let Some(enc) = reinterpret {
                 self.encoding_menu_open = false;
-                if enc != cur_enc {
-                    // Selecting offers a streaming rewrite from the file's current
-                    // encoding to `enc`; the view updates when the conversion lands.
-                    if let Some(doc) = self.active_doc_mut() {
-                        doc.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
-                        doc.convert_target = Some((enc, None));
+                if self.commit_table_edit(self.active) {
+                    // A codec swap invalidates every offset in the result set.
+                    // Cancel the worker and clear rows before the document changes,
+                    // so no stale batch can land against the new decoding.
+                    if let Some(tab) = self.tabs.get_mut(self.active) {
+                        tab.search.cancel_running();
+                        tab.search.clear_results();
                     }
-                    self.status.show(
-                        format!(
-                            "Selected {} â€” click Convert & Save to rewrite.",
-                            enc.label()
+                    let ctx_c = ctx.clone();
+                    let result = self.active_doc_mut().map(|doc| {
+                        doc.reinterpret_with_notify(enc, Box::new(move || ctx_c.request_repaint()))
+                    });
+                    match result {
+                        Some(Ok(())) => self.status.show(
+                            format!(
+                                "Re-interpreted as {} \u{2014} file bytes unchanged",
+                                enc.label()
+                            ),
+                            Some(NOTICE_TTL),
                         ),
-                        None,
-                    );
+                        Some(Err(e)) => self
+                            .status
+                            .show_error(format!("Could not re-interpret: {e}")),
+                        None => {}
+                    }
                 }
+            }
+            if let Some(enc) = convert {
+                self.encoding_menu_open = false;
+                if let Some(doc) = self.active_doc_mut() {
+                    doc.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
+                    doc.convert_target = Some((enc, None));
+                }
+                self.status.show(
+                    format!(
+                        "Selected {} \u{2014} click Convert & Save to rewrite.",
+                        enc.label()
+                    ),
+                    None,
+                );
             }
             if let Some(enc) = def {
                 self.encoding_menu_open = false;
@@ -2489,6 +3503,7 @@ impl eframe::App for WhimApp {
         };
         let mut view_error: Option<String> = None;
         let mut font_notice: Option<&'static str> = None;
+        let mut text_painted = false;
         let mut text_edits: Vec<TextEditIntent> = Vec::new();
         let mut hex_edits: Vec<HexEditIntent> = Vec::new();
         let mut table_action: Option<markdown::TableAction> = None;
@@ -2498,6 +3513,23 @@ impl eframe::App for WhimApp {
             .get_mut(self.active)
             .map(|tab| std::mem::take(&mut tab.markdown_table_states))
             .unwrap_or_default();
+        // Search marks are painted by the text view, not re-run in the painter.
+        // Only clone the result snapshot when its key (query generation, active
+        // row, count) actually changed; a 50k-row scan must not allocate a copy
+        // on every frame.
+        let search_snapshot = self.tabs.get(self.active).and_then(|tab| {
+            let key = (
+                tab.search.generation,
+                tab.search.started_version.unwrap_or(0),
+                tab.search.active,
+                tab.search.results.len(),
+            );
+            let current = tab
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.text_view.search_marks_key());
+            (current != Some(key)).then(|| (key, tab.search.results.clone(), tab.search.active))
+        });
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -2544,6 +3576,20 @@ impl eframe::App for WhimApp {
                                     );
                                 }
                             } else {
+                                let language = doc
+                                    .path
+                                    .as_ref()
+                                    .and_then(|path| path.extension())
+                                    .and_then(|ext| ext.to_str())
+                                    .map(str::to_owned);
+                                doc.text_view.set_language_hint(language.as_deref());
+                                if let Some((key, marks, active)) = &search_snapshot {
+                                    doc.text_view.set_search_marks_keyed(
+                                        *key,
+                                        marks.clone(),
+                                        *active,
+                                    );
+                                }
                                 let cx = TextViewCtx {
                                     source: &doc.buffer,
                                     index: &doc.index,
@@ -2552,6 +3598,7 @@ impl eframe::App for WhimApp {
                                     encoding: doc.encoding,
                                 };
                                 let out = doc.text_view.show(ui, &cx, &mut doc.sel);
+                                text_painted = true;
                                 if let Some(err) = out.error {
                                     view_error = Some(err.to_string());
                                 }
@@ -2600,6 +3647,29 @@ impl eframe::App for WhimApp {
 
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.markdown_table_states = table_states;
+        }
+        if text_painted {
+            self.bench_after_text_paint(&ctx);
+        }
+        self.bench_after_frame(&ctx);
+
+        // Tail is read-only: a user scroll can pause follow, and any edit intent
+        // is dropped with a visible reason rather than silently mutating the file.
+        if let Some(doc) = self.active_doc_mut()
+            && doc.tail
+            && doc.tail_follow
+            && !doc.text_view.is_at_bottom()
+        {
+            doc.tail_follow = false;
+        }
+        if self.active_doc().is_some_and(|doc| doc.tail)
+            && (!text_edits.is_empty() || !hex_edits.is_empty() || table_action.is_some())
+        {
+            text_edits.clear();
+            hex_edits.clear();
+            table_action = None;
+            self.status
+                .show("Tailing \u{2014} read-only; turn off Tail to edit", None);
         }
 
         // Edits collected while a save is in flight are dropped, not applied: the
@@ -2929,6 +3999,18 @@ impl eframe::App for WhimApp {
     }
 }
 
+impl Drop for WhimApp {
+    fn drop(&mut self) {
+        if !self.persist_session {
+            return;
+        }
+        self.capture_session();
+        // Best effort: a closed or read-only config directory must never turn a
+        // clean exit into a crash. The next launch simply starts fresh.
+        let _ = self.config.save();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2942,6 +4024,32 @@ mod tests {
 
     fn test_app() -> WhimApp {
         WhimApp::bare(StartupClock::new(Instant::now(), false), false)
+    }
+
+    #[test]
+    fn session_restore_applies_scroll_and_caret() {
+        let dir = TempDir::new();
+        let path = dir.file("session.txt", b"one\ntwo\nthree\n");
+        let mut app = test_app();
+        app.config.session_tabs = vec![SessionTab {
+            path: path.to_str().unwrap().to_owned(),
+            scroll: 4,
+            caret: 5,
+        }];
+        let ctx = egui::Context::default();
+        app.restore_session(&ctx);
+        assert_eq!(app.tabs.len(), 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.tabs[0].doc.is_none() && Instant::now() < deadline {
+            app.drain_tab_open(&ctx, 0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let doc = app.tabs[0].doc.as_ref().expect("restored doc");
+        assert_eq!(doc.sel.head, 5);
+        assert_eq!(doc.text_view.top(), 4);
+        app.capture_session();
+        assert_eq!(app.config.session_tabs[0].caret, 5);
+        assert_eq!(app.config.session_tabs[0].scroll, 4);
     }
 
     struct BlockingIndexSource {
@@ -3227,6 +4335,34 @@ mod tests {
     }
 
     #[test]
+    fn opening_tab_uses_configured_default_encoding() {
+        let mut app = test_app();
+        app.config.default_encoding = Some(Encoding::Utf16Le.label().to_owned());
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let path = dir.file("empty.txt", b"");
+        let idx = app.add_opening_tab(&ctx, path);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.drain_tab_open(&ctx, idx);
+            if app.tabs[idx].doc.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let doc = app.tabs[idx].doc.as_ref().expect("open completes");
+        assert_eq!(
+            doc.encoding,
+            Encoding::Utf16Le,
+            "saved default used for no-signal file"
+        );
+        assert_eq!(
+            doc.encoding_source,
+            crate::encoding::EncodingSource::Default
+        );
+    }
+
+    #[test]
     fn stale_open_generation_is_dropped() {
         let mut app = test_app();
         let dir = TempDir::new();
@@ -3241,6 +4377,7 @@ mod tests {
                 rx,
             }),
             markdown_table_states: markdown::TableUiStates::default(),
+            search: SearchState::default(),
         });
         app.next_tab_id += 1;
         app.active = 0;
@@ -3300,6 +4437,7 @@ mod tests {
             doc: Some(Doc::new_empty(app.open_gen)),
             pending_open: None,
             markdown_table_states: markdown::TableUiStates::default(),
+            search: SearchState::default(),
         });
         app.close_prompt = Some(ClosePrompt::Asking { tab: 42, rx });
         app.replay_tab = Some(42);
@@ -3370,6 +4508,7 @@ mod tests {
             doc: Some(doc),
             pending_open: None,
             markdown_table_states: markdown::TableUiStates::default(),
+            search: SearchState::default(),
         });
         app.next_tab_id += 1;
         app.active = 0;
@@ -3410,6 +4549,83 @@ mod tests {
         app.tabs[0].doc.as_mut().unwrap().cancel_save();
     }
 
+    /// Structural GUI-flow coverage: a real file is opened through the app's async
+    /// open path, switched into its rendered/table view, painted by the same view
+    /// functions the app uses, and closed. PNG snapshots are intentionally not
+    /// asserted here: the headless egui harness has no byte-stable software
+    /// rasterizer, so the stable gate is the shape geometry plus the visible text
+    /// asserted by the Markdown/table render matrices.
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn render_app_flow_markdown_csv_and_parquet_and_closes_tabs() {
+        let dir = TempDir::new();
+        let markdown_path = dir.file(
+            "notes.md",
+            b"# Notes\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+        );
+        let csv_path = dir.file(
+            "data.csv",
+            b"name,note\nalice,\"hello, world\"\nbob,\"line1\nline2\"\n",
+        );
+        let parquet_path = dir.file("data.parquet", b"");
+        crate::table::write_test_parquet_fixture(&parquet_path);
+
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+
+        for path in [markdown_path, csv_path, parquet_path] {
+            let idx = app.add_opening_tab(&ctx, path);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while app.tabs[idx].doc.is_none() && Instant::now() < deadline {
+                app.drain_tab_open(&ctx, idx);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let doc = app.tabs[idx].doc.as_mut().expect("opened document");
+            if doc.is_markdown() {
+                doc.toggle_markdown();
+                doc.ensure_markdown().expect("markdown model");
+            }
+            if doc.is_tabular() {
+                doc.table_rendered = true;
+                doc.ensure_table(Box::new(|| {})).expect("table model");
+                if doc.is_parquet() {
+                    let deadline = Instant::now() + Duration::from_secs(10);
+                    while doc.table().is_none() && Instant::now() < deadline {
+                        doc.poll_table_job();
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    assert!(doc.table().is_some(), "Parquet preview did not load");
+                }
+            }
+
+            let kind = doc.table_kind();
+            let markdown_doc = doc.markdown().cloned();
+            let table_doc = doc.table().cloned();
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                if let Some(markdown) = markdown_doc.as_ref() {
+                    markdown::show(ui, markdown, 1, markdown::MarkdownMargins::default());
+                } else if let (Some(table), Some(kind)) = (table_doc.as_ref(), kind) {
+                    table::show(ui, table, 1, kind);
+                }
+            });
+            frame.textures_delta.clear();
+            assert!(!frame.shapes.is_empty(), "the active view painted nothing");
+
+            app.close_tab(idx);
+            assert!(
+                app.tabs.is_empty(),
+                "clean tab should close without a prompt"
+            );
+        }
+    }
+
     #[test]
     fn close_tab_clears_reload_and_conflict_prompts() {
         let mut app = test_app();
@@ -3421,6 +4637,7 @@ mod tests {
             doc: Some(Doc::new_empty(app.open_gen)),
             pending_open: None,
             markdown_table_states: markdown::TableUiStates::default(),
+            search: SearchState::default(),
         });
         app.reload_prompt = Some(ReloadPrompt { tab: 7, rx: rx1 });
         app.pending_reload = Some(PendingReload {

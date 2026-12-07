@@ -5,3 +5,6 @@
 
 #[path = "integration/encoding_tabs_safety.rs"]
 mod encoding_tabs_safety;
+
+#[path = "integration/search_replace_tail.rs"]
+mod search_replace_tail;

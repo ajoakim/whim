@@ -1,6 +1,8 @@
 # Architecture
 
-**Analysis Date:** 2026-12-06
+**Analysis Date:** 2026-12-06; **refreshed:** 2026-12-07 by the Plan 9 truth pass.
+
+**Current truth:** storage is positional `FileSource` reads plus a bounded LRU (no mmap); the search/replace engines (`src/search.rs`, `src/replace.rs`) and Markdown/table/Mermaid rendering are implemented; the Phase 6 UI/tail and syntax highlighting are not. The line counts below are approximate and were refreshed for the two largest controllers.
 
 ## Pattern Overview
 
@@ -25,14 +27,14 @@
 
 **App shell / controller layer:**
 - Purpose: menus, tab strip, shortcuts, dialogs, status bar, worker draining, external-change banners and recovery prompts.
-- Location: `src/app.rs` (2,785 lines), `src/dialogs.rs`, `src/status.rs`, `src/theme.rs`, `src/fonts.rs`, `src/ime.rs`, `src/config.rs`
+- Location: `src/app.rs` (~3,437 lines), `src/dialogs.rs`, `src/status.rs`, `src/theme.rs`, `src/fonts.rs`, `src/ime.rs`, `src/config.rs`
 - Contains: `WhimApp`, `Tab`, `PendingOpen`, `ClosePrompt`, `ReloadPrompt`, `PendingReload`, `SaveConflictPending`, `Status`, `CopyDialog`, native-dialog workers.
 - Depends on: every model module and egui.
 - Used by: `src/main.rs` via `eframe::run_native`; unit tests inside `src/app.rs`.
 
 **Document model layer:**
 - Purpose: per-tab document state and all content transformations.
-- Location: `src/doc.rs` (1,872 lines) plus `src/piecetable.rs`, `src/undo.rs`, `src/encoding.rs`, `src/open.rs`, `src/save.rs`, `src/journal.rs`, `src/copy.rs`, `src/lineindex.rs`, `src/selection.rs`, `src/scroll.rs`, `src/goto.rs`, `src/text.rs`
+- Location: `src/doc.rs` (~3,812 lines) plus `src/piecetable.rs`, `src/undo.rs`, `src/encoding.rs`, `src/open.rs`, `src/save.rs`, `src/journal.rs`, `src/copy.rs`, `src/lineindex.rs`, `src/selection.rs`, `src/scroll.rs`, `src/goto.rs`, `src/text.rs`, `src/search.rs`, `src/replace.rs`
 - Contains: `Doc`, `SavePlan`, `SaveOutcome`, `UndoStack`, `Encoding`/`ConvertStream`, `Opened`/`OpenError`, `RecoveryJournal`, `LineIndex`, `Selection`, segment decoding.
 - Depends on: `TextSource`/`FileSource`, std only (plus `encoding_rs`, `chardetng`, `memchr`).
 - Used by: `WhimApp`, views, integration tests.

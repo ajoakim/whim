@@ -6,13 +6,19 @@
 //! the UI and the read-only guarantees stay identical.
 
 use crate::theme;
+#[cfg(feature = "parquet")]
 use bytes::Bytes;
 use eframe::egui::{self, RichText, Ui};
+#[cfg(feature = "parquet")]
 use parquet::basic::Repetition;
+#[cfg(feature = "parquet")]
 use parquet::file::reader::{ChunkReader, FileReader, Length};
+#[cfg(feature = "parquet")]
 use parquet::schema::types::{Type, TypePtr};
 use std::borrow::Cow;
+#[cfg(feature = "parquet")]
 use std::fs::File;
+#[cfg(feature = "parquet")]
 use std::io::{self, Read};
 use std::path::Path;
 use std::sync::Arc;
@@ -26,12 +32,16 @@ pub const MAX_CELL_BYTES: usize = 512;
 /// Maximum bytes of a CSV/TSV file parsed for the preview.
 pub const CSV_PREFIX_BYTES: usize = 2 * 1024 * 1024;
 /// Total cell text budget for a Parquet preview.
+#[cfg(feature = "parquet")]
 pub const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
 /// Parquet files with more leaf columns than this are refused instead of decoded.
+#[cfg(feature = "parquet")]
 const MAX_PARQUET_LEAVES: usize = MAX_COLUMNS;
 /// Values decoded ahead by the row API; smaller batches keep large strings bounded.
+#[cfg(feature = "parquet")]
 const PARQUET_BATCH: usize = 128;
 /// Hard cap on one random read from the document snapshot (footer/page byte fetch).
+#[cfg(feature = "parquet")]
 const MAX_SOURCE_CHUNK: usize = 16 * 1024 * 1024;
 /// Long cells are shortened in the grid; the full bounded value is in the hover text.
 const MAX_DISPLAY_CHARS: usize = 80;
@@ -257,6 +267,7 @@ fn push_csv_field(
 /// the Parquet reader; no whole-file buffer is created. Repeated/nested-list schemas are refused
 /// because the format's row API cannot represent them reliably, and would also defeat the cell
 /// bound. Other nested (group/struct) fields are displayed as their compact text form.
+#[cfg(feature = "parquet")]
 pub fn parse_parquet(path: &Path) -> TableDoc {
     let file = match File::open(path) {
         Ok(file) => file,
@@ -267,10 +278,61 @@ pub fn parse_parquet(path: &Path) -> TableDoc {
 
 /// Parses a Parquet image from the current document snapshot, so unsaved Hex edits are
 /// reflected in the preview without writing the file first.
+#[cfg(feature = "parquet")]
 pub fn parse_parquet_source(source: Arc<dyn crate::source::TextSource>) -> TableDoc {
     parse_parquet_reader(SourceChunkReader { source })
 }
 
+/// Build without the `parquet` feature: keep the table UI and tell the user why this
+/// file cannot be previewed instead of compiling a second table model.
+#[cfg(not(feature = "parquet"))]
+const PARQUET_DISABLED: &str = "Parquet support is not enabled in this build.";
+
+#[cfg(not(feature = "parquet"))]
+pub fn parse_parquet(_path: &Path) -> TableDoc {
+    TableDoc::error(PARQUET_DISABLED)
+}
+
+#[cfg(not(feature = "parquet"))]
+pub fn parse_parquet_source(_source: Arc<dyn crate::source::TextSource>) -> TableDoc {
+    TableDoc::error(PARQUET_DISABLED)
+}
+
+#[cfg(feature = "parquet")]
+fn validate_parquet_envelope<R: ChunkReader>(source: &R) -> Result<(), String> {
+    let len = source.len();
+    if len < 12 {
+        return Err("Parquet file is too short to contain a footer.".to_owned());
+    }
+    let head = source
+        .get_bytes(0, 4)
+        .map_err(|error| format!("could not read Parquet header: {error}"))?;
+    if &head[..] != b"PAR1" {
+        return Err("Not a Parquet file (missing PAR1 header).".to_owned());
+    }
+    let tail = source
+        .get_bytes(len - 8, 8)
+        .map_err(|error| format!("could not read Parquet footer: {error}"))?;
+    if &tail[4..] != b"PAR1" {
+        return Err("Parquet footer is truncated or corrupt (missing PAR1 trailer).".to_owned());
+    }
+    let metadata_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    let footer_start = len
+        .checked_sub(8)
+        .and_then(|end| end.checked_sub(metadata_len))
+        .ok_or_else(|| "Parquet footer length points before the start of the file.".to_owned())?;
+    if footer_start < 4 {
+        return Err("Parquet footer overlaps the file header.".to_owned());
+    }
+    if metadata_len > MAX_SOURCE_CHUNK as u64 {
+        return Err(format!(
+            "Parquet metadata is {metadata_len} bytes; preview limit is {MAX_SOURCE_CHUNK}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "parquet")]
 fn parse_parquet_reader<R>(source: R) -> TableDoc
 where
     R: ChunkReader + 'static,
@@ -283,10 +345,14 @@ where
     }
 }
 
+#[cfg(feature = "parquet")]
 fn parse_parquet_inner<R>(source: R) -> TableDoc
 where
     R: ChunkReader + 'static,
 {
+    if let Err(error) = validate_parquet_envelope(&source) {
+        return TableDoc::error(error);
+    }
     let reader = match parquet::file::reader::SerializedFileReader::new(source) {
         Ok(reader) => reader,
         Err(error) => return TableDoc::error(format!("could not read Parquet metadata: {error}")),
@@ -434,21 +500,25 @@ where
     }
 }
 
+#[cfg(feature = "parquet")]
 struct SourceChunkReader {
     source: Arc<dyn crate::source::TextSource>,
 }
 
+#[cfg(feature = "parquet")]
 struct SourceReader {
     source: Arc<dyn crate::source::TextSource>,
     pos: u64,
 }
 
+#[cfg(feature = "parquet")]
 impl Length for SourceChunkReader {
     fn len(&self) -> u64 {
         self.source.len()
     }
 }
 
+#[cfg(feature = "parquet")]
 impl ChunkReader for SourceChunkReader {
     type T = SourceReader;
 
@@ -478,6 +548,7 @@ impl ChunkReader for SourceChunkReader {
     }
 }
 
+#[cfg(feature = "parquet")]
 impl Read for SourceReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if buf.is_empty() {
@@ -496,6 +567,7 @@ impl Read for SourceReader {
     }
 }
 
+#[cfg(feature = "parquet")]
 fn has_repeated_leaf(field: &Type) -> bool {
     if field.get_basic_info().repetition() == Repetition::REPEATED {
         return true;
@@ -509,6 +581,7 @@ fn has_repeated_leaf(field: &Type) -> bool {
         .any(|child| has_repeated_leaf(child))
 }
 
+#[cfg(feature = "parquet")]
 fn leaf_count(field: &Type) -> usize {
     if field.is_primitive() {
         1
@@ -521,6 +594,7 @@ fn leaf_count(field: &Type) -> usize {
     }
 }
 
+#[cfg(feature = "parquet")]
 fn format_parquet_field(field: parquet::record::Field) -> String {
     match field {
         parquet::record::Field::Str(value) => cap_cell(value),
@@ -529,6 +603,7 @@ fn format_parquet_field(field: parquet::record::Field) -> String {
     }
 }
 
+#[cfg(feature = "parquet")]
 fn cap_cell(value: String) -> String {
     if value.len() <= MAX_CELL_BYTES {
         return value;
@@ -687,6 +762,49 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
         });
 }
 
+#[cfg(all(test, feature = "parquet"))]
+pub(crate) fn write_test_parquet_fixture(path: &Path) {
+    use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use std::sync::Arc;
+
+    let schema = Arc::new(
+        parse_message_type(
+            "message schema {
+                REQUIRED INT32 id;
+                REQUIRED BYTE_ARRAY name (UTF8);
+            }",
+        )
+        .unwrap(),
+    );
+    let file = File::create(path).unwrap();
+    let mut writer = SerializedFileWriter::new(file, schema, Default::default()).unwrap();
+    let mut row_group = writer.next_row_group().unwrap();
+
+    let mut id = row_group.next_column().unwrap().unwrap();
+    id.typed::<Int32Type>()
+        .write_batch(&[1, 2, 3], None, None)
+        .unwrap();
+    id.close().unwrap();
+
+    let mut name = row_group.next_column().unwrap().unwrap();
+    name.typed::<ByteArrayType>()
+        .write_batch(
+            &[
+                ByteArray::from("alpha"),
+                ByteArray::from("beta"),
+                ByteArray::from("gamma"),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+    name.close().unwrap();
+    row_group.close().unwrap();
+    writer.close().unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,6 +874,141 @@ mod tests {
         assert_eq!(delimiter_for("x.csv", "single\n"), b',');
     }
 
+    fn collect_table_text(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_table_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn render_table_frames(doc: &TableDoc, kind: TableKind) -> egui::FullOutput {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut last = None;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, doc, 44, kind);
+            });
+            frame.textures_delta.clear();
+            assert!(
+                frame.shapes.len() < 20_000,
+                "table preview created an unbounded number of widgets"
+            );
+            last = Some(frame);
+        }
+        last.expect("two rendered frames")
+    }
+
+    #[test]
+    fn csv_and_tsv_render_quoted_newlines_and_wide_cells() {
+        let csv = parse_csv(
+            "name,note\n\"alice\",\"hello, world\"\n\"bob\",\"line1\nline2\"\n",
+            b',',
+            false,
+        );
+        let tsv = parse_csv(
+            "name\tnote\n\"alice\"\t\"hello\tworld\"\n\"wide\"\t\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"\n",
+            b'\t',
+            false,
+        );
+        for (doc, kind) in [(csv, TableKind::Csv), (tsv, TableKind::Tsv)] {
+            let frame = render_table_frames(&doc, kind);
+            assert!(!frame.shapes.is_empty());
+            let mut texts = Vec::new();
+            for clipped in &frame.shapes {
+                collect_table_text(&clipped.shape, &mut texts);
+            }
+            assert!(
+                texts.iter().any(|text| text == "name"),
+                "table headers should be painted: {texts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_empty_and_malformed_tables_without_panicking() {
+        let empty = parse_csv("", b',', false);
+        let frame = render_table_frames(&empty, TableKind::Csv);
+        assert!(!frame.shapes.is_empty());
+
+        let malformed = parse_csv("a,b\n\"unterminated", b',', true);
+        let frame = render_table_frames(&malformed, TableKind::Csv);
+        assert!(!frame.shapes.is_empty());
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn render_parquet_wide_long_and_truncated_fixtures() {
+        let dir = crate::testutil::TempDir::new();
+        let wide_path = dir.file("wide.parquet", b"");
+        write_wide_parquet(&wide_path, MAX_COLUMNS + 8);
+        let wide = parse_parquet(&wide_path);
+        assert!(wide.error.is_none(), "{:?}", wide.error);
+        let frame = render_table_frames(&wide, TableKind::Parquet);
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_table_text(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|text| text == "c0"), "{texts:?}");
+        assert!(
+            texts.iter().any(|text| text.contains("32")),
+            "the capped-column note should be visible: {texts:?}"
+        );
+
+        let long_path = dir.file("long.parquet", b"");
+        write_long_value_parquet(&long_path);
+        let long = parse_parquet(&long_path);
+        assert!(long.error.is_none(), "{:?}", long.error);
+        let frame = render_table_frames(&long, TableKind::Parquet);
+        assert!(!frame.shapes.is_empty());
+
+        let bad_path = dir.file("bad.parquet", b"not parquet!");
+        let bad = parse_parquet(&bad_path);
+        assert!(bad.error.is_some());
+        let frame = render_table_frames(&bad, TableKind::Parquet);
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_table_text(&clipped.shape, &mut texts);
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("PAR1")),
+            "a corrupt file must render its error, not a blank table: {texts:?}"
+        );
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn render_parquet_in_the_headless_table_view() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.file("sample.parquet", b"");
+        write_test_parquet(&path);
+        let doc = parse_parquet(&path);
+        assert!(doc.error.is_none(), "{:?}", doc.error);
+        let frame = render_table_frames(&doc, TableKind::Parquet);
+        assert!(!frame.shapes.is_empty());
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_table_text(&clipped.shape, &mut texts);
+        }
+        for expected in ["Parquet preview", "id", "alpha"] {
+            assert!(
+                texts.iter().any(|text| text.contains(expected)),
+                "missing {expected:?}: {texts:?}"
+            );
+        }
+    }
+
     #[test]
     fn table_renders_without_edit_controls() {
         let doc = parse_csv("name,value\nalpha,1\nbeta,2\n", b',', false);
@@ -775,6 +1028,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "parquet")]
     fn write_wide_parquet(path: &Path, columns: usize) {
         use parquet::data_type::Int32Type;
         use parquet::file::writer::SerializedFileWriter;
@@ -802,6 +1056,7 @@ mod tests {
         writer.close().unwrap();
     }
 
+    #[cfg(feature = "parquet")]
     fn write_repeated_parquet(path: &Path) {
         use parquet::data_type::Int32Type;
         use parquet::file::writer::SerializedFileWriter;
@@ -834,6 +1089,7 @@ mod tests {
         writer.close().unwrap();
     }
 
+    #[cfg(feature = "parquet")]
     fn write_long_value_parquet(path: &Path) {
         use parquet::data_type::{ByteArray, ByteArrayType};
         use parquet::file::writer::SerializedFileWriter;
@@ -857,48 +1113,25 @@ mod tests {
         writer.close().unwrap();
     }
 
+    #[cfg(feature = "parquet")]
     fn write_test_parquet(path: &Path) {
-        use parquet::data_type::{ByteArray, ByteArrayType, Int32Type};
-        use parquet::file::writer::SerializedFileWriter;
-        use parquet::schema::parser::parse_message_type;
-        use std::sync::Arc;
-
-        let schema = Arc::new(
-            parse_message_type(
-                "message schema {
-                    REQUIRED INT32 id;
-                    REQUIRED BYTE_ARRAY name (UTF8);
-                }",
-            )
-            .unwrap(),
-        );
-        let file = File::create(path).unwrap();
-        let mut writer = SerializedFileWriter::new(file, schema, Default::default()).unwrap();
-        let mut row_group = writer.next_row_group().unwrap();
-
-        let mut id = row_group.next_column().unwrap().unwrap();
-        id.typed::<Int32Type>()
-            .write_batch(&[1, 2, 3], None, None)
-            .unwrap();
-        id.close().unwrap();
-
-        let mut name = row_group.next_column().unwrap().unwrap();
-        name.typed::<ByteArrayType>()
-            .write_batch(
-                &[
-                    ByteArray::from("alpha"),
-                    ByteArray::from("beta"),
-                    ByteArray::from("gamma"),
-                ],
-                None,
-                None,
-            )
-            .unwrap();
-        name.close().unwrap();
-        row_group.close().unwrap();
-        writer.close().unwrap();
+        super::write_test_parquet_fixture(path);
     }
 
+    #[cfg(not(feature = "parquet"))]
+    #[test]
+    fn parquet_preview_explains_when_the_feature_is_disabled() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.file("sample.parquet", b"");
+        let doc = parse_parquet(&path);
+        assert!(
+            doc.error
+                .as_deref()
+                .is_some_and(|error| error.contains("not enabled"))
+        );
+    }
+
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_reads_a_bounded_row_prefix() {
         let dir = crate::testutil::TempDir::new();
@@ -914,6 +1147,7 @@ mod tests {
         assert!(!doc.truncated);
     }
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_projects_a_wide_file_to_the_column_cap() {
         let dir = crate::testutil::TempDir::new();
@@ -928,6 +1162,7 @@ mod tests {
         assert!(doc.note.as_deref().is_some_and(|note| note.contains("32")));
     }
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_skips_repeated_columns_with_a_notice() {
         let dir = crate::testutil::TempDir::new();
@@ -945,6 +1180,28 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_rejects_truncated_and_corrupt_footers_before_allocating() {
+        let dir = crate::testutil::TempDir::new();
+        let path = dir.file("bad.parquet", b"not parquet!");
+        let doc = parse_parquet(&path);
+        assert!(doc.error.as_deref().is_some_and(|e| e.contains("PAR1")));
+
+        let path = dir.file("short.parquet", b"PAR1");
+        assert!(parse_parquet(&path).error.is_some());
+
+        // Header + an impossible metadata length + trailer: rejected without
+        // asking the Parquet reader to allocate a footer-sized buffer.
+        let mut evil = b"PAR1".to_vec();
+        evil.extend_from_slice(&u32::MAX.to_le_bytes());
+        evil.extend_from_slice(b"PAR1");
+        let path = dir.file("evil.parquet", &evil);
+        let doc = parse_parquet(&path);
+        assert!(doc.error.as_deref().is_some_and(|e| e.contains("footer")));
+    }
+
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_caps_oversized_string_cells() {
         let dir = crate::testutil::TempDir::new();
@@ -957,6 +1214,7 @@ mod tests {
         assert!(doc.truncated);
     }
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_snapshot_reader_rejects_oversized_chunk_requests() {
         let reader = SourceChunkReader {
@@ -966,6 +1224,7 @@ mod tests {
         assert_eq!(reader.len(), 8);
     }
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_reads_from_a_document_snapshot() {
         let dir = crate::testutil::TempDir::new();
@@ -979,6 +1238,7 @@ mod tests {
         assert_eq!(doc.rows[0], ["1", "alpha"]);
     }
 
+    #[cfg(feature = "parquet")]
     #[test]
     fn parquet_invalid_file_is_an_error_not_a_panic() {
         let dir = crate::testutil::TempDir::new();

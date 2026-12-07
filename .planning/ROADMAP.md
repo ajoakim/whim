@@ -106,7 +106,7 @@ Plans:
 **Success Criteria** (what must be TRUE):
   1. User saves an edited huge file and the original stays intact until the new file is complete; free disk space is checked first, and the save shows progress and can be cancelled
   2. User saves same-length hex byte overwrites quickly, patching the file in place
-  3. User can Save As to a new path, and saving works on Windows even though the file is memory-mapped
+  3. User can Save As to a new path, and saving works on Windows with positional reads and an open destination handle
   4. After saving, unedited bytes are identical to the original, including line endings, BOM and invalid byte sequences
   5. User sees a clear message for read-only files and permission errors instead of a silent failure
   6. After killing the app mid-edit, user is offered recovery of unsaved edits from the journal on next launch
@@ -158,7 +158,7 @@ Plans:
   5. Code blocks inside rendered Markdown are syntax-highlighted, and standalone code files are highlighted on open based on their extension
   6. User can add custom syntax definitions (e.g. Sublime `.sublime-syntax` from a config directory) and apply them to a file
   7. All occurrences of the current search query are highlighted in the editor (marking), driven by the Phase 6 search engine
-**Plans**: TBD
+**Plans**: Markdown/table/Mermaid shipped (VIEW-01/02); syntax plans TBD (VIEW-03…06, SRCH-06)
 **UI hint**: yes
 
 ### Phase 8: OS Integration, Preferences & Release
@@ -171,7 +171,7 @@ Plans:
   3. User can reopen files from a recent-files list, and the last session's tabs and scroll positions are restored on launch
   4. User can choose light, dark or OS theme, pick editor font and size, and zoom
   5. Windows and Linux ship as a single portable binary under about 15 MB with no installer, and macOS ships as an unsigned `.app` bundle, with a final footprint audit passing
-**Plans**: TBD
+**Plans**: TBD — not started; the release/forwarding slice is Plan 3
 **UI hint**: yes
 
 ## Progress
@@ -179,7 +179,7 @@ Plans:
 **Execution Order:**
 Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Phase 7 depends only on Phase 2 and may slip without blocking others)
 
-**Phase 6 Status**: 🔄 Executing (06-01 and 06-02 complete; 4 plans remaining)
+**Phase 6 Status**: 🔄 Executing (06-01 and 06-02 complete; 4 plans remaining). The 2026-12-07 Plan 9 docs truth pass did not add Phase 6 code.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -187,7 +187,7 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 2. Core Storage & Read-Only Viewers | 12/12 | Complete   | 2026-11-20 |
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
-| 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete   | 2026-12-05 |
+| 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete (manual UAT pending) | 2026-12-05 |
 | 6. Search, Replace & Tail | 2/6 | Executing | - |
-| 7. Syntax Highlighting & Markdown | 0/TBD | Not started | - |
+| 7. Syntax Highlighting & Markdown | 1/1 Markdown slice | Partial — Markdown/table/Mermaid shipped; syntax pending | - |
 | 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |

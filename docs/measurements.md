@@ -5,9 +5,9 @@ MB = MiB (1,048,576 bytes) everywhere in this project.
 
 ## Budgets
 
-| Metric | Project target | Phase 1 gate | CI threshold |
-|--------|----------------|--------------|--------------|
-| Stripped size | < ~15 MB | <= 10 MB | 10 MB hard |
+| Metric | Project target | Phase 1 gate (historical) | Current CI threshold |
+|--------|----------------|---------------------------|----------------------|
+| Stripped size | < ~15 MB | <= 10 MB | 15 MB hard (Plan 1) |
 | Startup | ~200 ms cold | <= 300 ms | 1300 ms soft |
 | Idle RSS | tens of MB | <= 70 MB (settled working set) | 180 MB soft |
 | Idle CPU | ~0 | < 1 % | 2 % soft |
@@ -17,7 +17,66 @@ MB = MiB (1,048,576 bytes) everywhere in this project.
 - Harness: `cargo xtask measure` (median of N runs, harness-side spawn-to-first-frame time; run 0 is reported separately as cold-ish; idle RSS is the MINIMUM working set sampled once a second over +20 s..+30 s after launch (settled window; user decision 2026-10-31), the max seen including startup is reported separately as `idle_rss_peak_mb`; idle CPU is measured over the same window. Rows dated before the harness change used the old metric: max of samples at +2 s and +12 s).
 - Size: `cargo xtask check-size` on the stripped release binary.
 - The 20 GiB test file is a sparse file created by `cargo xtask sparse`; on-disk size stays under 100 MB.
-- CI is warm-only and uses software GL on Windows (Mesa llvmpipe) and Linux (Xvfb + llvmpipe), so CI runtime numbers are not representative of user hardware. Size is a hard CI limit; runtime thresholds in CI are generous. The Windows CI measure step is report-only by design (`continue-on-error`): it uses software GL on a VM, records numbers, and cannot fail the build or feed the NO-GO decision. The wgpu jobs are also report-only (no budget flags). Only the size gate (10 MiB, glow) is hard on every OS.
+- CI is warm-only and uses software GL on Windows (Mesa llvmpipe) and Linux (Xvfb + llvmpipe), so CI runtime numbers are not representative of user hardware. Size is a hard CI limit; runtime thresholds in CI are generous. The Windows CI measure step is report-only by design (`continue-on-error`): it uses software GL on a VM, records numbers, and cannot fail the build or feed the NO-GO decision. The wgpu jobs are also report-only (no budget flags). The default size gate (15 MiB, glow) is hard on every OS; a separate Ubuntu `syntax-size` job builds `--features syntax`, runs the probe and hard-gates it at 15 MiB.
+
+## Budget policy (Plan 1, 2026-12-07)
+
+The 10 MiB Phase 1 gate was deliberately replaced after the Linux Parquet/syntax probe. The Linux glow default is now **12.59 MiB**; keeping 10 MiB would leave a permanently failing required check. The 15 MB project target is unchanged, and the hard CI ceiling is **15 MiB (15,728,640 bytes)** for stripped glow builds on every OS. The syntax variant has its own hard Ubuntu gate at the same 15 MiB.
+
+- **Default features:** `glow`, `bundled-mono`, `parquet-all`. Parquet is optional but default-on; every build keeps CSV/TSV table previews.
+- **Why 15, not 14:** 14 MiB fails the measured default+syntax feature (14.60 MiB). 15 MiB is the project target and leaves **0.40 MiB** for the real Plan 4 integration, so it is the deliberate ceiling rather than an unexamined raise. Plan 4's first step must build and size-check the real integration against that margin; if it cannot fit, curate the syntax subset instead of raising the ceiling silently.
+- **Core line:** `--no-default-features --features glow,bundled-mono` (Parquet absent) is **9.92 MiB** and stays report-only, so the portable core remains visible. That build keeps CSV/TSV previews and shows a clear "Parquet support is not enabled in this build" message for `.parquet` files instead of a broken preview.
+- **Parquet codecs:** Snappy-only is **10.68 MiB**; the Brotli/Zlib/LZ4/Zstd codec set costs **1.90 MiB**. Full codecs remain the default because 15 MiB covers them plus the measured syntax feature. `parquet-snap` remains available for constrained builds.
+- **Syntax headroom:** the optional `syntax` feature (`syntect` 5.3 with `default-syntaxes`, `default-themes`, `regex-fancy`, `parsing`) loads the bundled syntaxes and themes and runs one `HighlightLines` pass when `WHIM_SYNTAX_PROBE=1` is set. It measured **14.60 MiB** (+2.02 MiB), so it includes the syntax data, themes and fancy-regex. Reproduce with `cargo build --release --features syntax` and `WHIM_SYNTAX_PROBE=1 target/release/whim --version`; the manual `size-probe` job builds the same variant and the normal `syntax-size` job runs it plus the hard 15 MiB gate. It is not the full viewport integration; Plan 4 owns the real measurement and the 0.40 MiB margin. This spike is Linux-only; Windows and macOS syntax sizes remain Plan 4 release checks.
+- **Syntax integration (Plan 4, 2026-12-07):** the shipped viewport highlighter, Markdown fence highlighting and search overlay add **0.31 MiB** over the Plan 1 seam on Linux (15,642,960 B, **14.92 MiB**), leaving **85,680 B (0.082 MiB)** under the hard 15 MiB gate. Windows measures 12,371,968 B (11.80 MiB). The Linux number was reproduced in a clean Ubuntu 22.04 + rustc 1.99.0 container with the release profile; the normal `syntax-size` CI job remains the hard gate. macOS was not measured locally; the Linux job is the syntax gate. Because the margin is thin, any future syntax dependency growth must trim the bundled set or measure a curated pack rather than raising the ceiling.
+
+## Plan 1 Linux probe (2026-12-07)
+
+Measured in a clean Ubuntu 22.04 Docker container, x86_64, rustc 1.99.0, release profile (`lto=fat`, `codegen-units=1`, `panic=abort`, `strip=symbols`), using `cargo xtask check-size`. The `workflow_dispatch` `size-probe` job rebuilds all four variants. MB/MiB = 1,048,576 bytes.
+
+| Variant | Features | Bytes | MiB | Delta vs default |
+|---------|----------|-------|-----|------------------|
+| Default | `glow,bundled-mono,parquet-all` | 13,196,848 | 12.59 | 0 |
+| Parquet absent | `glow,bundled-mono` | 10,401,232 | 9.92 | -2.67 |
+| Snappy-only Parquet | `glow,bundled-mono,parquet-snap` | 11,202,536 | 10.68 | -1.90 |
+| Default + syntax feature | default + `syntax` | 15,313,544 | 14.60 | +2.02 |
+
+The syntax row is a dependency/seam probe, not a shipped highlighting feature: with `WHIM_SYNTAX_PROBE=1` it loads the bundled syntaxes and themes and runs one `HighlightLines` pass to force the syntax data, theme data and fancy-regex into the link. Normal `syntax` builds stay lazy. Plan 4 owns the real integration and its re-measurement.
+
+## Plan 4 syntax integration (2026-12-07)
+
+The shipped feature keeps the same optional `syntax` dependency but adds the viewport highlighter, per-line checkpoint state, Markdown fence highlighting and the search overlay. It is still lazy: the syntax set is loaded on the first eligible text view or highlighted fence, not at startup.
+
+| OS | Features | Bytes | MiB | Delta | Gate |
+|----|----------|-------|-----|-------|------|
+| Linux (clean Ubuntu 22.04, rustc 1.99.0) | default + `syntax` | 15,642,960 | 14.92 | +329,416 B vs the 15,313,544 B Plan 1 seam (+0.31 MiB) | 15 MiB: **85,680 B headroom** |
+| Windows 11 | default + `syntax` | 12,371,968 | 11.80 | +770,048 B vs the 11,601,920 B current Windows default (+0.73 MiB) | 15 MiB: pass |
+
+The Linux build was `cargo build --release --locked --features syntax` with `CARGO_TARGET_DIR=/tmp/target`; the resulting binary was measured once. The Windows build is the local release binary after the same feature. CI's `syntax-size` job builds, runs `WHIM_SYNTAX_PROBE=1 ... --version`, and enforces the ceiling on Ubuntu; macOS syntax size remains unmeasured locally.
+
+## Plan 5 core-promise metrics (2026-12-07)
+
+These are end-to-end workload marks, separate from `startup_ms` (spawn to second frame). They are emitted only under `--bench` and followed by `bench_ready=1`; `cargo xtask measure --workload ...` reads to that line. The app drives the same `TextView`, `goto::resolve` and search-engine methods the UI uses; it does not synthesize input.
+
+| Workload | Mark | What starts the clock |
+|----------|------|-----------------------|
+| `open` | `open_ms`, `first_text_paint_ms` | before the background open is spawned / before that same open; first mark is doc installed, second is after the first text rows are painted |
+| `goto` | `goto_resolve_ms` | after first text paint, immediately before `goto::resolve` plus the jump |
+| `search` | `search_first_match_ms`, `search_matches_per_sec` | after first text paint, before the query is compiled; rate is the final match count over elapsed time |
+| `scroll` | `scroll_p95_ms` | whole UI update over 120 real frames while the view jumps through the file; nearest-rank p95 |
+
+### Local release baseline
+
+Windows 11, Ryzen 9 5950X, Intel Arc B580, glow, default features, release profile, generated 7.8 MB dense log (200,000 lines, one `needle` per line), one warm run per workload. This is a regression reference, not a runner-level threshold: CI's hard gate is the macOS `core-promise` job, which runs 10 iterations per workload with the generous budgets shown.
+
+| Workload | Result | CI budget |
+|----------|--------|-----------|
+| `open` | open 43.27 ms; first text paint 46.66 ms | first text paint <= 2000 ms |
+| `goto` line 150,000 | 0.09 ms | <= 100 ms |
+| `search` literal `needle` | first match 34.70 ms; 5,764,386 matches/s | >= 1000 matches/s |
+| `scroll` 120 frames | p95 1.21 ms | p95 <= 100 ms |
+
+Linux and Windows CI use software GL (Xvfb/llvmpipe, Mesa llvmpipe) and stay report-only, matching the startup policy. The macOS job is the only hard workload gate; its budgets are intentionally loose enough to catch a >2x regression rather than driver noise. The 20 GiB sparse file remains the jump/size fixture; the dense log is generated on the fly so CI disk and time stay bounded.
 
 ## Results
 
@@ -42,6 +101,12 @@ MB = MiB (1,048,576 bytes) everywhere in this project.
 | 2026-11-19 | 3 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 5.9 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p3 | Size gate PASS: 5.92 MB (6,204,416 B), +0.06 MB over Phase 2 for PieceTable + UndoStack + editing/hex overwrite |
 | 2026-12-04 | 4 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 6.0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p4 | Size gate PASS: 6.01 MB (6,298,112 B), +0.09 MB over Phase 3 for the save engine, recovery journal and Save/Save As/recovery-banner UI wiring (`cargo xtask check-size`) |
 | 2026-12-05 | 5 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 6.40 | 241.9 | 516.8 | 232.0 | Warm | 70.4 | 0.00 | 20 GiB sparse | windows-local-glow-p5 | Size PASS 6.40 MB (6,711,808 B), +0.39 MB over Phase 4 for encoding_rs + chardetng. Settled min +20..+30 s; peak 102.1 MB; private 67.6 MB. Idle WS 70.4 MB is +0.4 MB over the 70 MB budget (second run: 72.3 MB); marginal, see the Phase 5 section |
+| 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | default (parquet-all, bundled-mono) | 12.59 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-default | Clean-container release probe; 13,196,848 B. New 15 MiB gate passes. See Plan 1 Linux probe |
+| 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | no Parquet (glow,bundled-mono) | 9.92 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-noparquet | Core table preview without Parquet; 10,401,232 B; report-only line |
+| 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | Snappy-only Parquet (glow,bundled-mono,parquet-snap) | 10.68 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-snappy | 11,202,536 B; full codec set costs 1.90 MiB over this |
+| 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | default + syntax feature | 14.60 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-syntax | `syntax` feature; syntect 5.3 bundled syntaxes + themes loaded by `WHIM_SYNTAX_PROBE=1` with one highlight pass; 15,313,544 B; +2.02 MiB over default. Not a shipped highlighter; 0.40 MiB under the 15 MiB gate |
+| 2026-12-07 | 1 (Plan 1 probe) | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all, bundled-mono) | 9.63 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-plan1-default | Local release, 10,100,224 B; passes the 15 MiB gate. Size only; no runtime re-measure |
+| 2026-12-07 | 3 (Plan 3) | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all, bundled-mono) | 11.06 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-plan3-instance | Local release after the per-user named-pipe instance module, `winreg` association support and session persistence: 11,598,848 B, +1.43 MiB over the Plan 1 Windows row; passes the 15 MiB gate. Size only; no runtime re-measure |
 
 ## Size deltas
 
@@ -53,6 +118,8 @@ MB = MiB (1,048,576 bytes) everywhere in this project.
 | wgpu,bundled-mono | 9.24 | +4.23 |
 
 Sources: `size-windows-local-glow`, `-glow-nofont`, `-glow-accesskit`, `-wgpu` in `target/measure/`.
+
+Linux Parquet/syntax deltas are in the Plan 1 probe table above; they are not comparable to this Windows baseline.
 
 ## Idle RSS diagnostic (Windows, 2026-10-31, diagnostic only, no thresholds changed)
 
@@ -135,7 +202,7 @@ Measured 2026-12-05 on the standing local machine (Windows 11, Ryzen 9 5950X, In
 | Idle CPU | 0.0 % | 0.00 % | flat |
 
 Verdict:
-- **Binary size PASS:** 6.40 MB is under the 10 MB standing CI gate and the 15 MB project budget. The +0.39 MB over Phase 4 is the `encoding_rs` (codec tables) + `chardetng` (language models) dependencies; no other size-relevant dependency was added.
+- **Binary size PASS:** 6.40 MB is under the then-standing 10 MB CI gate and the 15 MB project budget. The +0.39 MB over Phase 4 is the `encoding_rs` (codec tables) + `chardetng` (language models) dependencies; no other size-relevant dependency was added.
 - **Startup PASS:** median 241.9 ms is under the 300 ms Phase 1 gate (the ~200 ms project target is a cold-start goal; this is a warm median). The 516.8 ms first run is the cold-ish run and is reported separately by the harness.
 - **Idle CPU PASS:** 0.00 %.
 - **Idle RSS marginal:** 70.4 MB (run 1) and 72.3 MB (run 2) settled working set against the 70 MB PROJECT.md budget — 0.6 % and 3.3 % over. Phase 5 adds only static codec/model tables (~0.4 MB binary) and per-document state; there is no per-file allocation tied to `encoding_rs`/`chardetng`, and the 20 GiB file is still read lazily (peak private 67.6 MB vs working-set peak 102.1 MB is the same startup transient described in the Idle RSS diagnostic above). The earlier 59.9 MB comparable-table row was measured on a different day/driver state; the bare-eframe baseline in that table was 57.4 MB, so the toolkit+driver floor dominates. Treated as measurement drift/noise rather than a Phase 5 regression; no code change made. Re-measure at the next phase boundary; if it stays above 70 MB, revisit the budget or the driver baseline (the 70 MB line is at the edge of what egui/glow achieves on this machine — see the Idle RAM isolation recommendation).

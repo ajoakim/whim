@@ -29,20 +29,20 @@ Requirements for initial release. Each maps to roadmap phases.
 
 ### Save & File Safety (SAVE)
 
-- [ ] **SAVE-01**: User can save edits to a huge file safely: the original stays intact until the new file is complete, and free disk space is checked first
-- [ ] **SAVE-02**: Saving same-length edits (e.g. hex byte overwrites) is fast and patches the file in place
-- [ ] **SAVE-03**: User can Save As to a new path
-- [ ] **SAVE-04**: Unedited bytes are preserved exactly on save: line endings, BOM, encoding and invalid byte sequences are never silently changed
-- [ ] **SAVE-05**: Saving works on Windows even though the open file is memory-mapped
+- [x] **SAVE-01**: User can save edits to a huge file safely: the original stays intact until the new file is complete, and free disk space is checked first
+- [x] **SAVE-02**: Saving same-length edits (e.g. hex byte overwrites) is fast and patches the file in place
+- [x] **SAVE-03**: User can Save As to a new path
+- [x] **SAVE-04**: Unedited bytes are preserved exactly on save: line endings, BOM, encoding and invalid byte sequences are never silently changed
+- [x] **SAVE-05**: Saving works on Windows with the open source file held open (the implementation uses positional reads, not mmap)
 - [x] **SAVE-06**: User is warned and offered a reload when an open file changes on disk
 - [x] **SAVE-07**: App does not crash if another program truncates or deletes an open file
-- [ ] **SAVE-08**: Read-only files and permission errors are reported clearly instead of failing silently
-- [ ] **SAVE-09**: After a crash, user can recover unsaved edits from a recovery journal
+- [x] **SAVE-08**: Read-only files and permission errors are reported clearly instead of failing silently
+- [x] **SAVE-09**: After a crash, user can recover unsaved edits from a recovery journal (automated replay; real-process kill/relaunch UAT pending)
 
 ### Encoding (ENC)
 
 - [x] **ENC-01**: App detects file encoding (BOM, UTF-8 validation, statistical detection) and shows it in the status bar
-- [x] **ENC-02**: User can switch the encoding a file is interpreted as, and convert/save in another encoding
+- [ ] **ENC-02**: User can switch the encoding a file is interpreted as, and convert/save in another encoding — **partial:** Convert & Save ships; in-place Re-interpret is not implemented (see Known gaps)
 - [x] **ENC-03**: App detects line-ending style (LF/CRLF/CR/mixed), shows it in the status bar, and user can convert it
 - [x] **ENC-04**: UTF-8, UTF-16 LE/BE and single-byte encodings are fully supported on files of any size (view, index, search, edit)
 - [x] **ENC-05**: Legacy multibyte encodings (Shift-JIS, GBK, Big5, EUC-*) are fully supported; random jumps into huge files become exact once the background index has covered that region
@@ -68,17 +68,17 @@ Requirements for initial release. Each maps to roadmap phases.
 
 - [x] **VIEW-01**: User can toggle a `.md` tab between source and rendered Markdown
 - [x] **VIEW-02**: Rendered Markdown is safe for untrusted files: no raw HTML execution, remote images off by default, only safe link schemes
-- [ ] **VIEW-03**: Syntax highlighting for common languages, computed for the visible area only
-- [ ] **VIEW-04**: Highlighting is automatically disabled on very large files or very long lines, with a status-bar notice
-- [ ] **VIEW-05**: Syntax highlighting covers code blocks inside rendered Markdown, and code files are highlighted on open by file extension (both Markdown-embedded and standalone code)
+- [x] **VIEW-03**: Syntax highlighting for common languages, computed for the visible area only — `src/syntax.rs` + `src/view/textview.rs`; lazy syntax set, per-line state, visible-layout spans; tests in `syntax::tests` and `textview::tests::syntax_colors_reach_the_layout_job`
+- [x] **VIEW-04**: Highlighting is automatically disabled on very large files or very long lines, with a status-bar notice — `MAX_HIGHLIGHT_BYTES`, `MAX_LINE_CHARS`, `file_size_allowed`; `textview` reports the notice
+- [x] **VIEW-05**: Syntax highlighting covers code blocks inside rendered Markdown, and code files are highlighted on open by file extension (both Markdown-embedded and standalone code) — `language_for_path`, `highlight_block_cached`, Markdown fence wiring; `syntax::tests::fence_highlight_offsets_cover_the_block`
 - [ ] **VIEW-06**: User can add custom syntax definitions (e.g. Sublime `.sublime-syntax` files from a config directory) and select them for a file
-- [ ] **SRCH-06**: All occurrences of the current search query are highlighted in the editor (marking), wired to the Phase 6 search engine
+- [x] **SRCH-06**: All occurrences of the current search query are highlighted in the editor (marking), wired to the Phase 6 search engine — text-view overlay from `SearchState.results`; keyed snapshot avoids per-frame copies
 
 ### Tabs, Session & Opening Files (OPEN)
 
 - [x] **OPEN-01**: User can have multiple files open in tabs, with dirty indicators and close-without-saving prompts
 - [x] **OPEN-02**: User can open files by drag & drop onto the window
-- [ ] **OPEN-03**: User can open a file from the terminal with `whim <file>`
+- [x] **OPEN-03**: User can open a file from the terminal with `whim <file>` — `src/args.rs` and `src/main.rs`; release artifacts are still pending
 - [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS
 - [ ] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance)
 - [ ] **OPEN-06**: User can reopen recent files from a recent-files list
@@ -174,15 +174,15 @@ Which phases cover which requirements. Updated during roadmap creation.
 | EDIT-04 | Phase 3 | Complete |
 | HEX-02 | Phase 3 | Complete |
 | HEX-04 | Phase 3 | Complete |
-| SAVE-01 | Phase 4 | Pending |
-| SAVE-02 | Phase 4 | Pending |
-| SAVE-03 | Phase 4 | Pending |
-| SAVE-04 | Phase 4 | Pending |
-| SAVE-05 | Phase 4 | Pending |
-| SAVE-08 | Phase 4 | Pending |
-| SAVE-09 | Phase 4 | Pending |
+| SAVE-01 | Phase 4 | Complete — 04-01/04-03; atomic rewrite + free-space check tests |
+| SAVE-02 | Phase 4 | Complete — 04-01/04-03; in-place patch tests |
+| SAVE-03 | Phase 4 | Complete — 04-01/04-03; Save As re-base test |
+| SAVE-04 | Phase 4 | Complete — 04-01/04-03; bit-for-bit round-trip test |
+| SAVE-05 | Phase 4 | Complete — 04-01/04-03; positional reads + open-handle replace |
+| SAVE-08 | Phase 4 | Complete — 04-01/04-03; permission/read-only error mapping |
+| SAVE-09 | Phase 4 | Complete (automated replay) — real-process kill/relaunch UAT pending |
 | ENC-01 | Phase 5 | Complete |
-| ENC-02 | Phase 5 | Complete |
+| ENC-02 | Phase 5 | Partial — Convert & Save shipped; in-place Re-interpret pending |
 | ENC-03 | Phase 5 | Complete |
 | ENC-04 | Phase 5 | Complete |
 | ENC-05 | Phase 5 | Complete |
@@ -198,20 +198,28 @@ Which phases cover which requirements. Updated during roadmap creation.
 | OPEN-08 | Phase 6 | Pending |
 | VIEW-01 | Phase 7 | Done |
 | VIEW-02 | Phase 7 | Done |
-| VIEW-03 | Phase 7 | Pending |
-| VIEW-04 | Phase 7 | Pending |
-| VIEW-05 | Phase 7 | Pending |
+| VIEW-03 | Phase 7 | Complete — Plan 4 viewport highlighter |
+| VIEW-04 | Phase 7 | Complete — large-file/long-line disable + notice |
+| VIEW-05 | Phase 7 | Complete — extension mapping + fenced Markdown |
 | VIEW-06 | Phase 7 | Pending |
-| SRCH-06 | Phase 7 | Pending |
-| OPEN-03 | Phase 8 | Pending |
+| SRCH-06 | Phase 7 | Complete — Plan 4 search overlay |
+| OPEN-03 | Phase 8 | Complete — CLI path works; release artifacts pending |
 | OPEN-04 | Phase 8 | Pending |
 | OPEN-05 | Phase 8 | Pending |
 | OPEN-06 | Phase 8 | Pending |
 | OPEN-07 | Phase 8 | Pending |
 | UI-02 | Phase 8 | Pending |
 | UI-03 | Phase 8 | Pending |
-| PERF-03 | Phase 8 | Pending |
+| PERF-03 | Phase 8 | Pending — builds measured 9.63 (Windows) / 12.59 MiB (Linux), release artifacts pending |
 | PERF-04 | Phase 2 | Complete |
+
+## Evidence notes (2026-12-07)
+
+- **SAVE-01…05/08:** `.planning/phases/04-safe-save-recovery/04-VERIFICATION.md` and the 04-01/04-03 summaries. The Phase 4 verifier records automated PASS with manual GUI checks pending; SAVE-05 is satisfied by positional reads plus the open-handle replace path.
+- **SAVE-09:** journal write/replay/discovery tests and the startup banner are implemented; no real `kill -9`/`taskkill /F` relaunch UAT exists yet, so the manual portion is explicitly pending.
+- **ENC-02:** 05-01 delivers detection, codecs and Convert & Save; the Phase 5 verification and Known limitations record that selecting an encoding only arms Convert & Save, not an in-place reinterpretation. The checkbox stays open until that path lands.
+- **OPEN-03:** `Args.path` and `WhimApp::new` open the CLI path; this is shipped behavior, not a release-packaging claim.
+- **PERF-03:** both release builds are under the 15 MiB gate, but Windows/Linux downloadable artifacts are Phase 8 work and are not published.
 
 **Coverage:**
 - v1 requirements: 62 total
@@ -221,4 +229,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-10-31*
-*Last updated: 2026-12-06 after Phase 6 plan 06-02*
+*Last updated: 2026-12-07 after the Plan 9 truth pass (Phase 4 SAVE reconciliation, ENC-02 partial, OPEN-03 evidence)*

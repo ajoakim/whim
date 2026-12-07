@@ -5,6 +5,7 @@ compile_error!("Whim requires a 64-bit target (u64 file offsets are cast to usiz
 
 pub mod app;
 pub mod args;
+pub mod assoc;
 pub mod backend;
 pub mod bench;
 pub mod config;
@@ -17,6 +18,7 @@ pub mod fonts;
 pub mod goto;
 pub mod icon;
 pub mod ime;
+pub mod instance;
 pub mod journal;
 pub mod lineindex;
 pub mod markdown;
@@ -29,6 +31,8 @@ pub mod search;
 pub mod selection;
 pub mod source;
 pub mod status;
+#[cfg(feature = "syntax")]
+pub mod syntax;
 pub mod table;
 pub mod text;
 pub mod theme;

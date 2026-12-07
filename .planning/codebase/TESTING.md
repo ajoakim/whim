@@ -20,11 +20,11 @@ cargo test --test integration            # Phase 5 cross-module suite only
 cargo test <module>::tests               # One module, e.g. piecetable::tests
 cargo fmt --all --check                  # Format gate (CI, Linux)
 cargo clippy --workspace --all-targets --locked -- -D warnings  # Lint gate (CI, all OSes)
-cargo xtask check-size --max-mb 10        # Stripped binary size gate
+cargo xtask check-size --max-mb 15        # Stripped binary size gate
 cargo xtask measure --runs 10             # Startup / idle footprint / CPU harness
 ```
 
-**Current status (important):** As of 2026-12-06 the working tree does **not compile** (`E0583: file not found for module search` at `src/lib.rs:26`). The 263 tests below are counted statically; see `.planning/codebase/CONCERNS.md` (Known Bugs) for the cause, the exact state, and the fix options.
+**Current status (2026-12-07):** the workspace builds and the suite passes. The latest workspace run has 392 library tests, 16 integration tests, 24 xtask tests and 19 vendored `egui-mermaid` tests; clippy and fmt are clean. The Phase 6 search/replace UI and tail mode are still missing, and no GUI automation harness exists.
 
 ## Test File Organization
 
@@ -134,7 +134,7 @@ fixtures::random_text(&mut rng, 500, 10); // deterministic mixed text
 
 **Unit Tests:**
 - Scope: pure logic and module-level behavior — piece table operations and random differential edits, line-index math, encoding detection/conversion, selection/word bounds, scroll boundaries, go-to grammar, undo bounds/coalescing, save-plan decisions, journal record/replay/corruption, config JSON, status formatting, text/hex layout helpers, tab/close state.
-- Count: 263 `#[test]` functions across `src/` and `tests/` (top files: `src/doc.rs` 26, `src/save.rs` 20, `tests/integration/encoding_tabs_safety.rs` 16, `src/journal.rs` 16, `src/lineindex.rs` 15, `src/text.rs` 13, `src/encoding.rs` 13, `src/copy.rs` 12, `src/app.rs` 12, `src/piecetable.rs` 10, `src/open.rs` 10, `src/filesource.rs` 10).
+- Count: **392 library tests** in the current workspace run, plus 16 integration tests, 24 xtask tests and 19 vendored-crate tests. Search/replace coverage is in `src/search.rs` and `src/replace.rs`; Markdown/table/Mermaid render tests are included.
 
 **Integration Tests:**
 - Scope: public library surface only — `open_blocking` → `Doc` → edits → save → re-open; encoding/EOL round-trips; multi-file Lifecycle (tab-model operations at the document layer); SAVE-06/07 polling, adopt-external, path-gone and reload. See `tests/integration/encoding_tabs_safety.rs`.
@@ -163,7 +163,7 @@ assert!(err.is_changed());
 
 assert!(matches!(
     CompiledQuery::new("[", options),
-    Err(SearchError::InvalidRegex { .. }) // planned search module
+    Err(SearchError::InvalidRegex { .. })
 ));
 ```
 
@@ -174,20 +174,20 @@ assert!(matches!(
 ## CI Test Matrix
 
 - `.github/workflows/ci.yml` `test` job runs on `windows-latest`, `ubuntu-22.04`, `macos-latest`: format (Linux only), clippy all targets with `-D warnings`, `cargo test --workspace --locked`.
-- `gate` job (glow/wgpu × 3 OSes) builds release binaries, runs `cargo xtask check-size` (hard 10 MiB for glow), measures startup/RSS/CPU (`cargo xtask measure`, hard runtime budgets on macOS real GL; report-only on software-GL Windows/Linux), and measures `examples/bare.rs`.
+- `gate` job (glow/wgpu × 3 OSes) builds release binaries, runs `cargo xtask check-size` (hard 15 MiB for glow), measures startup/RSS/CPU (`cargo xtask measure`, hard runtime budgets on macOS real GL; report-only on software-GL Windows/Linux), and measures `examples/bare.rs`. A separate `syntax-size` job builds `--features syntax`, runs the probe and hard-gates 15 MiB.
 - No test uses network access; CI installs Linux GL dependencies and Mesa separately.
 
 ## Test Coverage Gaps
 
 - **GUI interaction:** no automated tests for menus, tab strip clicks, dialogs, drag & drop, keyboard shortcuts or IME composition; Phase 5 manual UAT was recorded as SKIP for the automated agent (`.planning/STATE.md`).
-- **Search/replace/tail:** `src/search.rs` and the Phase 6 UI do not exist yet.
-- **Markdown rendering/syntax highlighting:** not implemented (Phases 7).
+- **Search/replace/tail:** the engines exist and are tested; the panel/F3/Replace UI, tail mode and search marking are not implemented (Phase 6 plans 06-03…06-06).
+- **Markdown and highlighting:** Markdown/table/Mermaid rendering is shipped and smoke-tested; syntax highlighting and search marking are not implemented (Phase 7).
 - **macOS Apple Events / file associations / single instance:** not implemented or tested (Phase 8).
 - **Fuzzing:** no cargo-fuzz targets for journal parsing, piece-table invariants, encoding conversion or config parsing; corruption tests are hand-written.
 - **Failure injection:** save tests cover permissions/space/identity logically, but no fault-injection harness for mid-write crashes or disk-full during the final rename.
 - **Performance regressions:** only the `xtask measure`/`check-size` CI gates, no per-commit benchmark trend or threshold for open-to-first-page on 20 GiB.
-- **Build state:** tests currently cannot run at all due to the missing `src/search.rs` module (see above).
+- **Build state:** no blocker; `cargo test --workspace --locked` and the three-OS CI matrix run the current suite successfully.
 
 ---
 
-*Testing analysis: 2026-12-06*
+*Testing analysis: 2026-12-06; refreshed 2026-12-07 by the Plan 9 truth pass.*
