@@ -2,20 +2,43 @@
 //!
 //! Stored as JSON at `<config>/whim/config.json` (Windows `%APPDATA%`, macOS
 //! `~/Library/Application Support`, Linux `$XDG_CONFIG_HOME` or `~/.config`).
-//! Config is strictly best-effort: a missing, unreadable or unwritable file
-//! yields defaults and never errors the UI. The JSON shape is tiny and fixed
-//! (one optional string field), so it is parsed and written by hand — no
-//! serde dependency, keeping the binary footprint lean.
+//! Config is best-effort: a missing or unreadable file yields defaults, and
+//! save errors are returned so the UI can report them without failing. The
+//! JSON shape is tiny and fixed
+//! (an optional encoding label and two Markdown margin numbers), so it is
+//! parsed and written by hand — no serde dependency, keeping the binary
+//! footprint lean.
 
 use crate::encoding::Encoding;
 use std::path::Path;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Default left/right padding for rendered Markdown, in logical pixels.
+pub const DEFAULT_MARKDOWN_MARGIN_H: u32 = 32;
+/// Default top/bottom padding for rendered Markdown, in logical pixels.
+pub const DEFAULT_MARKDOWN_MARGIN_V: u32 = 24;
+/// Upper bound keeps a hostile config from squeezing the preview away entirely.
+pub const MAX_MARKDOWN_MARGIN: u32 = 120;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     /// Label of the encoding to prefer when detection has no signal
     /// (see [`Encoding::from_label`]); `None` means "fall back to Latin-1".
     pub default_encoding: Option<String>,
+    /// Left/right padding around rendered Markdown, in logical pixels.
+    pub markdown_margin_h: u32,
+    /// Top/bottom padding around rendered Markdown, in logical pixels.
+    pub markdown_margin_v: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            default_encoding: None,
+            markdown_margin_h: DEFAULT_MARKDOWN_MARGIN_H,
+            markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
+        }
+    }
 }
 
 /// OS config directory for Whim (sibling of the recovery dir convention):
@@ -63,59 +86,67 @@ impl Config {
         Self::parse(&raw).unwrap_or_default()
     }
 
-    /// Writes the config to `dir`, creating the directory best-effort.
-    /// Errors are ignored: preferences are a convenience, never a hard state.
-    pub fn save_to(&self, dir: &Path) {
-        let _ = std::fs::create_dir_all(dir);
-        let _ = std::fs::write(config_path_in(dir), self.to_json());
+    /// Writes the config to `dir`, creating the directory if needed.
+    pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        std::fs::write(config_path_in(dir), self.to_json())
     }
 
     /// Serializes to the on-disk JSON shape.
     pub fn to_json(&self) -> String {
-        match self.default_encoding.as_deref() {
-            Some(label) => format!("{{\n  \"default_encoding\": {}\n}}\n", json_escape(label)),
-            None => "{\n  \"default_encoding\": null\n}\n".to_owned(),
-        }
+        let default_encoding = match self.default_encoding.as_deref() {
+            Some(label) => json_escape(label),
+            None => "null".to_owned(),
+        };
+        format!(
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {}\n}}\n",
+            self.markdown_margin_h, self.markdown_margin_v
+        )
     }
 
     /// Parses the on-disk JSON shape; `None` when the text is not our shape.
+    ///
+    /// Older files contain only `default_encoding`; missing margin fields use
+    /// the defaults, so upgrading does not reset unrelated preferences. Fields
+    /// may appear in any order and are read strictly by name.
     pub fn parse(text: &str) -> Option<Self> {
-        // Single-field object; tolerate surrounding whitespace and ignore any
-        // other (future) keys by requiring only that `default_encoding` is
-        // followed by a string or null and that the object then closes.
         let mut rest = text.trim().strip_prefix('{')?.trim_start();
-        rest = rest.strip_prefix("\"default_encoding\"")?.trim_start();
-        rest = rest.strip_prefix(':')?.trim_start();
-        let default_encoding = if let Some(val) = rest.strip_prefix("null") {
-            rest = val;
-            None
-        } else {
-            let val = rest.strip_prefix('"')?;
-            let mut label = String::new();
-            let mut chars = val.chars();
-            loop {
-                match chars.next()? {
-                    '"' => break,
-                    '\\' => {
-                        let e = chars.next()?;
-                        label.push(match e {
-                            'n' => '\n',
-                            't' => '\t',
-                            'r' => '\r',
-                            other => other,
-                        });
-                    }
-                    other => label.push(other),
-                }
+        let mut config = Self::default();
+        loop {
+            if let Some(after) = rest.strip_prefix('}') {
+                return after.trim().is_empty().then_some(config);
             }
-            rest = chars.as_str();
-            Some(label)
-        };
-        let rest = rest.trim_start().strip_prefix('}')?;
-        if rest.trim().is_empty() {
-            Some(Self { default_encoding })
-        } else {
-            None
+            let (key, after) = parse_json_string(rest)?;
+            rest = after.trim_start().strip_prefix(':')?.trim_start();
+            match key.as_str() {
+                "default_encoding" => {
+                    if let Some(after) = rest.strip_prefix("null") {
+                        config.default_encoding = None;
+                        rest = after;
+                    } else {
+                        let (label, after) = parse_json_string(rest)?;
+                        config.default_encoding = Some(label);
+                        rest = after;
+                    }
+                }
+                "markdown_margin_h" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.markdown_margin_h = value.min(MAX_MARKDOWN_MARGIN);
+                    rest = after;
+                }
+                "markdown_margin_v" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.markdown_margin_v = value.min(MAX_MARKDOWN_MARGIN);
+                    rest = after;
+                }
+                _ => return None,
+            }
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after.trim_start();
+            } else if !rest.starts_with('}') {
+                return None;
+            }
         }
     }
 
@@ -125,6 +156,41 @@ impl Config {
             .as_deref()
             .and_then(Encoding::from_label)
     }
+}
+
+/// Parses a quoted JSON string and returns the remaining input.
+fn parse_json_string(text: &str) -> Option<(String, &str)> {
+    let val = text.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = val.char_indices();
+    while let Some((index, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &val[index + 1..])),
+            '\\' => {
+                let (_, escaped) = chars.next()?;
+                out.push(match escaped {
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+            }
+            other => out.push(other),
+        }
+    }
+    None
+}
+
+/// Parses a non-negative decimal integer and returns the remaining input.
+fn parse_u32(text: &str) -> Option<(u32, &str)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    if end == 0 {
+        return None;
+    }
+    let value = text[..end].parse().ok()?;
+    Some((value, &text[end..]))
 }
 
 /// Minimal JSON string escaping for config labels (always simple in practice).
@@ -151,10 +217,12 @@ pub fn load() -> Config {
 }
 
 impl Config {
-    /// Saves to the OS config dir (best-effort; silently ignored on failure).
-    pub fn save(&self) {
-        if let Some(dir) = config_dir() {
-            self.save_to(&dir);
+    /// Saves to the OS config dir. Returns an error so the UI can report a
+    /// read-only or unavailable preferences directory.
+    pub fn save(&self) -> std::io::Result<()> {
+        match config_dir() {
+            Some(dir) => self.save_to(&dir),
+            None => Ok(()),
         }
     }
 }
@@ -169,8 +237,10 @@ mod tests {
         let dir = TempDir::new();
         let cfg = Config {
             default_encoding: Some("UTF-16 LE".to_owned()),
+            markdown_margin_h: 44,
+            markdown_margin_v: 18,
         };
-        cfg.save_to(dir.path());
+        cfg.save_to(dir.path()).expect("save test config");
         let loaded = Config::load_from(dir.path());
         assert_eq!(loaded, cfg);
         assert_eq!(loaded.default_encoding(), Some(Encoding::Utf16Le));
@@ -188,6 +258,7 @@ mod tests {
     fn json_roundtrip_and_unknown_label() {
         let cfg = Config {
             default_encoding: Some("Shift-JIS".to_owned()),
+            ..Config::default()
         };
         let text = cfg.to_json();
         let parsed = Config::parse(&text).unwrap();
@@ -197,14 +268,54 @@ mod tests {
         // An unrecognized label parses but maps to no Encoding.
         let weird = Config {
             default_encoding: Some("Klingon".to_owned()),
+            ..Config::default()
         };
         let parsed = Config::parse(&weird.to_json()).unwrap();
         assert_eq!(parsed.default_encoding(), None);
     }
 
     #[test]
+    fn older_single_field_config_still_loads() {
+        let parsed = Config::parse("{\n  \"default_encoding\": null\n}\n").unwrap();
+        assert_eq!(parsed, Config::default());
+
+        let parsed = Config::parse("{\"default_encoding\":\"UTF-8\"}").expect("old shape parses");
+        assert_eq!(parsed.default_encoding(), Some(Encoding::Utf8));
+        assert_eq!(parsed.markdown_margin_h, DEFAULT_MARKDOWN_MARGIN_H);
+        assert_eq!(parsed.markdown_margin_v, DEFAULT_MARKDOWN_MARGIN_V);
+    }
+
+    #[test]
+    fn markdown_margins_roundtrip_and_clamp() {
+        let cfg = Config {
+            default_encoding: None,
+            markdown_margin_h: 50,
+            markdown_margin_v: 70,
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+
+        let clamped = Config::parse(&format!(
+            "{{\"default_encoding\":null,\"markdown_margin_h\":{},\"markdown_margin_v\":999}}",
+            MAX_MARKDOWN_MARGIN + 1
+        ))
+        .unwrap();
+        assert_eq!(clamped.markdown_margin_h, MAX_MARKDOWN_MARGIN);
+        assert_eq!(clamped.markdown_margin_v, MAX_MARKDOWN_MARGIN);
+
+        let reordered = Config::parse(
+            "{\"markdown_margin_v\": 18, \"default_encoding\": \"UTF-8\", \"markdown_margin_h\": 44}",
+        )
+        .unwrap();
+        assert_eq!(reordered.default_encoding(), Some(Encoding::Utf8));
+        assert_eq!(reordered.markdown_margin_h, 44);
+        assert_eq!(reordered.markdown_margin_v, 18);
+    }
+
+    #[test]
     fn garbage_is_ignored() {
         assert!(Config::parse("not json").is_none());
         assert!(Config::parse("").is_none());
+        assert!(Config::parse("{\"default_encoding\":\"unterminated}").is_none());
+        assert!(Config::parse("{\"default_encoding\":null,\"markdown_margin_h\":oops}").is_none());
     }
 }

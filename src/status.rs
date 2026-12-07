@@ -138,6 +138,8 @@ pub fn fit_segments(mut segments: Vec<Segment>, available_width: f32) -> Vec<Seg
 
 pub struct StatusCtx<'a> {
     pub has_doc: bool,
+    /// False for rendered table views, where the hidden source position is misleading.
+    pub show_position: bool,
     pub line1: u64,
     pub line_exact: Exactness,
     pub col1: u64,
@@ -200,38 +202,39 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 Exactness::Exact => format!("Ln {}", thousands(cx.line1)),
                 Exactness::Estimated => format!("Ln {} (~)", thousands(cx.line1)),
             };
-            let all = vec![
-                Segment {
+            let mut all = Vec::new();
+            if cx.show_position {
+                all.push(Segment {
                     kind: SegmentKind::Line,
                     est_width: (ln_text.len() as u32) * 7,
                     text: ln_text,
-                },
-                Segment {
+                });
+                all.push(Segment {
                     kind: SegmentKind::Col,
                     text: format!("Col {}", thousands(cx.col1)),
                     est_width: 56,
-                },
-                Segment {
+                });
+                all.push(Segment {
                     kind: SegmentKind::Offset,
                     text: format!("0x{:X}", cx.offset),
                     est_width: 84,
-                },
-                Segment {
-                    kind: SegmentKind::Size,
-                    text: copy_size_text(cx.len),
-                    est_width: 64,
-                },
-                Segment {
-                    kind: SegmentKind::Encoding,
-                    text: cx.encoding.to_owned(),
-                    est_width: 48,
-                },
-                Segment {
-                    kind: SegmentKind::Eol,
-                    text: eol_label(cx.eol).to_owned(),
-                    est_width: 42,
-                },
-            ];
+                });
+            }
+            all.push(Segment {
+                kind: SegmentKind::Size,
+                text: copy_size_text(cx.len),
+                est_width: 64,
+            });
+            all.push(Segment {
+                kind: SegmentKind::Encoding,
+                text: cx.encoding.to_owned(),
+                est_width: 48,
+            });
+            all.push(Segment {
+                kind: SegmentKind::Eol,
+                text: eol_label(cx.eol).to_owned(),
+                est_width: 42,
+            });
             let right_reserve = if cx.indexing_pct.is_some()
                 || cx.copying_text.is_some()
                 || cx.saving_text.is_some()

@@ -3,6 +3,7 @@
 use whim::args::{USAGE, parse_args};
 use whim::backend::BACKEND;
 use whim::bench::StartupClock;
+use whim::icon::window_icon;
 
 /// Release builds use the GUI subsystem, so `--help`/`--version`/usage errors would print
 /// nowhere. Attach to the parent console (if any) and point unset std handles at it.
@@ -67,6 +68,8 @@ fn main() -> eframe::Result {
         renderer: whim::backend::renderer(),
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Whim")
+            .with_app_id("whim")
+            .with_icon(window_icon())
             .with_inner_size([1024.0, 720.0])
             .with_min_inner_size([480.0, 320.0]),
         // eframe's stub provider permanently caches "no glyph"; CJK needs the real one (D-07).

@@ -4,11 +4,12 @@
 //! [`TextView`], and [`HexView`].
 
 use crate::copy::{CopyJob, CopyMsg};
-use crate::encoding::{ConvertTransform, Encoding, EncodingSource};
+use crate::encoding::{ConvertTransform, Encoding, EncodingSource, decode_bytes};
 use crate::filesource::{self, FileIdentity, FileSource, ProbeError};
 use crate::goto::{self, GotoTarget};
 use crate::journal::{JournalRecord, RecoveryJournal, recovery_dir};
 use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
+use crate::markdown::{self, MarkdownDoc};
 use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
 use crate::replace::{ReplaceJob, ReplaceMsg, ReplacePlan, ReplaceSpan, spawn_replace_plan};
@@ -16,12 +17,14 @@ use crate::save::{SaveJob, SaveMsg, SavePlan, spawn_save};
 use crate::search::{CompiledQuery, ScanConfig};
 use crate::selection::Selection;
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
+use crate::table::{self, TableDoc, TableKind};
 use crate::undo::{EditOrigin, UndoEntry, UndoItem, UndoStack};
 use crate::view::hexview::HexView;
 use crate::view::textview::TextView;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// Files larger than 64 MiB open with word wrap disabled by default (D-05).
@@ -51,6 +54,57 @@ pub enum ViewMode {
 pub struct PendingJump {
     pub target: GotoTarget,
     pub saved_scroll_epoch: u64,
+}
+
+struct MarkdownCache {
+    version: u64,
+    encoding: Encoding,
+    len: u64,
+    doc: MarkdownDoc,
+}
+
+struct TableCache {
+    version: u64,
+    encoding: Encoding,
+    len: u64,
+    identity: Option<FileIdentity>,
+    kind: TableKind,
+    doc: TableDoc,
+}
+
+struct TableJob {
+    version: u64,
+    encoding: Encoding,
+    len: u64,
+    identity: Option<FileIdentity>,
+    kind: TableKind,
+    rx: Receiver<TableDoc>,
+}
+
+fn spawn_table_job(
+    version: u64,
+    encoding: Encoding,
+    len: u64,
+    identity: Option<FileIdentity>,
+    kind: TableKind,
+    source: Arc<dyn TextSource>,
+    notify: Box<dyn Fn() + Send>,
+) -> std::io::Result<TableJob> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("whim-parquet-preview".to_owned())
+        .spawn(move || {
+            let _ = tx.send(table::parse_parquet_source(source));
+            notify();
+        })?;
+    Ok(TableJob {
+        version,
+        encoding,
+        len,
+        identity,
+        kind,
+        rx,
+    })
 }
 
 /// Outcome of finishing a save, as reported to the UI by [`Doc::handle_save_msg`].
@@ -98,6 +152,13 @@ pub struct Doc {
     pub text_view: TextView,
     pub hex_view: HexView,
     pub mode: ViewMode,
+    /// Source/rendered Markdown toggle for `.md` tabs (VIEW-01).
+    pub markdown_rendered: bool,
+    markdown_cache: Option<MarkdownCache>,
+    /// Table/source toggle for CSV and TSV tabs; Parquet always shows its table.
+    pub table_rendered: bool,
+    table_cache: Option<TableCache>,
+    table_job: Option<TableJob>,
     pub sel: Selection,
     pub binary: bool,
     /// Detected codec of the file's bytes (ENC-01); drives view decoding,
@@ -191,6 +252,11 @@ impl Doc {
             text_view: TextView::new(),
             hex_view: HexView::new(),
             mode: ViewMode::Text,
+            markdown_rendered: false,
+            markdown_cache: None,
+            table_rendered: false,
+            table_cache: None,
+            table_job: None,
             sel: Selection::caret(0),
             binary: false,
             encoding: Encoding::Utf8,
@@ -263,7 +329,7 @@ impl Doc {
         // polls compare against this (SAVE-06).
         let accepted_identity = Some(file_arc.identity());
 
-        Self {
+        let mut doc = Self {
             path: Some(opened.path),
             name: opened.name,
             file_source: Some(file_arc),
@@ -277,6 +343,11 @@ impl Doc {
             text_view,
             hex_view: HexView::new(),
             mode: ViewMode::Text,
+            markdown_rendered: false,
+            markdown_cache: None,
+            table_rendered: false,
+            table_cache: None,
+            table_job: None,
             sel: Selection::caret(0),
             binary: opened.binary,
             encoding: opened.encoding,
@@ -311,11 +382,352 @@ impl Doc {
             acknowledged_change: None,
             path_gone: false,
             last_poll: Instant::now(),
-        }
+        };
+        doc.table_rendered = doc.is_tabular();
+        doc
     }
 
     pub fn is_dirty(&self) -> bool {
         self.undo.is_dirty(self.buffer.version())
+    }
+
+    /// True when this document has a Markdown extension (VIEW-01).
+    pub fn is_markdown(&self) -> bool {
+        let ext = self
+            .path
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .or_else(|| {
+                std::path::Path::new(&self.name)
+                    .extension()
+                    .and_then(|e| e.to_str())
+            });
+        ext.is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd" | "mkdn"
+            )
+        })
+    }
+
+    /// True when this tab is currently displaying the rendered Markdown view.
+    pub fn showing_markdown(&self) -> bool {
+        self.mode == ViewMode::Text && self.markdown_rendered && self.is_markdown()
+    }
+
+    /// Toggles source versus rendered Markdown for this tab. No-op for non-Markdown files.
+    pub fn toggle_markdown(&mut self) {
+        if self.is_markdown() && self.mode == ViewMode::Text {
+            self.markdown_rendered = !self.markdown_rendered;
+        }
+    }
+
+    /// Builds (or reuses) the bounded rendered model for the current buffer version.
+    /// Only the first [`markdown::RENDER_CAP`] bytes are read; the rest stays on disk.
+    pub fn ensure_markdown(&mut self) -> Result<(), SourceError> {
+        let version = self.buffer.version();
+        let len = self.buffer.len();
+        if self.markdown_cache.as_ref().is_some_and(|cache| {
+            cache.version == version && cache.encoding == self.encoding && cache.len == len
+        }) {
+            return Ok(());
+        }
+        let bytes = read_clamped(&self.buffer, 0, markdown::RENDER_CAP)?;
+        let decoded = decode_bytes(&bytes, self.encoding);
+        // A BOM is metadata, not content: keep it out of the first heading/paragraph.
+        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        let doc = markdown::parse(text, len > markdown::RENDER_CAP as u64);
+        self.markdown_cache = Some(MarkdownCache {
+            version,
+            encoding: self.encoding,
+            len,
+            doc,
+        });
+        Ok(())
+    }
+
+    pub fn markdown(&self) -> Option<&MarkdownDoc> {
+        self.markdown_cache.as_ref().map(|cache| &cache.doc)
+    }
+
+    /// Table rewrites map parser byte offsets back to buffer offsets by encoding the
+    /// decoded prefix. That is exact for UTF-8 and UTF-16; legacy codecs can replace
+    /// unrepresentable characters during a round trip, so their tables stay read-only.
+    pub fn can_edit_markdown_tables(&self) -> bool {
+        matches!(
+            self.encoding,
+            Encoding::Utf8 | Encoding::Utf16Le | Encoding::Utf16Be
+        )
+    }
+
+    /// Applies a table rewrite returned by [`markdown::show_with_table_editing`].
+    /// `source` is a byte range in the decoded Markdown prefix; the replacement uses
+    /// `\n` line endings and is converted to the document's EOL and encoding here.
+    pub fn apply_markdown_table(
+        &mut self,
+        source: Range<usize>,
+        markdown: &str,
+    ) -> Result<(), SourceError> {
+        if !self.can_edit_markdown_tables() {
+            return Err(SourceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "table editing needs UTF-8 or UTF-16",
+            )));
+        }
+        if source.start > source.end {
+            return Err(SourceError::Changed);
+        }
+        let bytes = read_clamped(&self.buffer, 0, markdown::RENDER_CAP)?;
+        let decoded = decode_bytes(&bytes, self.encoding);
+        let text = decoded.strip_prefix('\u{feff}').unwrap_or(&decoded);
+        if source.end > text.len()
+            || !text.is_char_boundary(source.start)
+            || !text.is_char_boundary(source.end)
+        {
+            return Err(SourceError::Changed);
+        }
+        let bom_len = if self.has_bom {
+            match self.encoding {
+                Encoding::Utf8 => 3u64,
+                Encoding::Utf16Le | Encoding::Utf16Be => 2u64,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let start = bom_len + self.encoding.encode_text(&text[..source.start]).len() as u64;
+        let end = bom_len + self.encoding.encode_text(&text[..source.end]).len() as u64;
+        let eol = match self.eol {
+            EolKind::Crlf => "\r\n",
+            EolKind::Cr => "\r",
+            EolKind::Lf | EolKind::Mixed | EolKind::Unknown => "\n",
+        };
+        // A table can be nested under a blockquote or list indent. The parser's
+        // range starts after the first line's prefix but spans the prefixes on
+        // later lines, so preserve that prefix on every replacement line after
+        // the first. Refuse a prefix that would turn rows into list items.
+        let line_start = text[..source.start]
+            .rfind(['\n', '\r'])
+            .map_or(0, |index| index + 1);
+        let prefix = &text[line_start..source.start];
+        if !prefix.chars().all(|ch| ch.is_whitespace() || ch == '>') {
+            return Err(SourceError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "table nesting is not editable here",
+            )));
+        }
+        let mut prefixed = String::with_capacity(markdown.len() + prefix.len());
+        for (index, line) in markdown.split_inclusive('\n').enumerate() {
+            if index > 0 {
+                prefixed.push_str(prefix);
+            }
+            prefixed.push_str(line);
+        }
+        let replacement = prefixed.replace('\n', eol);
+        let encoded = self.encoding.encode_text(&replacement);
+        self.apply_edit(start..end, &encoded, EditOrigin::Text, false)?;
+        self.markdown_cache = None;
+        Ok(())
+    }
+
+    /// Commits a table cell editor that is still open, before the app saves or closes
+    /// the document. Returns whether a source edit was applied.
+    pub fn commit_pending_markdown_table_edit(
+        &mut self,
+        states: &mut markdown::TableUiStates,
+    ) -> Result<bool, SourceError> {
+        if !states.has_pending_edit() {
+            return Ok(false);
+        }
+        self.ensure_markdown()?;
+        let version = self.buffer.version();
+        let mut edits = self
+            .markdown()
+            .map(|doc| markdown::pending_table_edits(states, doc, version))
+            .unwrap_or_default();
+        // Apply from the bottom up: earlier byte offsets stay valid as later
+        // tables are replaced.
+        edits.sort_by_key(|edit| std::cmp::Reverse(edit.action.source.start));
+        let mut applied = false;
+        for edit in edits {
+            self.apply_markdown_table(edit.action.source, &edit.action.markdown)?;
+            states.finish_edit(edit.index);
+            applied = true;
+        }
+        if states.has_pending_edit() {
+            return Err(SourceError::Changed);
+        }
+        Ok(applied)
+    }
+
+    /// The table format implied by the tab's name (CSV, TSV or Parquet).
+    pub fn table_kind(&self) -> Option<TableKind> {
+        TableKind::from_name(&self.name)
+    }
+
+    pub fn is_tabular(&self) -> bool {
+        self.table_kind().is_some()
+    }
+
+    pub fn is_parquet(&self) -> bool {
+        self.table_kind() == Some(TableKind::Parquet)
+    }
+
+    /// True when this tab is currently displaying a read-only table view.
+    pub fn showing_table(&self) -> bool {
+        self.mode == ViewMode::Text && self.table_rendered && self.is_tabular()
+    }
+
+    /// True when the text is replaced by any read-only rendered view.
+    pub fn showing_rendered(&self) -> bool {
+        self.showing_markdown() || self.showing_table()
+    }
+
+    /// Toggles source versus the table preview for CSV/TSV. Parquet is always a table.
+    pub fn toggle_table(&mut self) {
+        if self.mode != ViewMode::Text {
+            return;
+        }
+        match self.table_kind() {
+            Some(TableKind::Csv | TableKind::Tsv) => self.table_rendered = !self.table_rendered,
+            Some(TableKind::Parquet) => self.table_rendered = true,
+            None => {}
+        }
+    }
+
+    /// Builds (or reuses) the bounded table model for the current buffer version.
+    /// CSV/TSV reads a fixed prefix synchronously. Parquet is parsed on a worker from a
+    /// snapshot of the current buffer, so a large footer or page never stalls a repaint and
+    /// unsaved Hex edits are reflected in the table.
+    pub fn ensure_table(&mut self, notify: Box<dyn Fn() + Send>) -> Result<(), SourceError> {
+        let Some(kind) = self.table_kind() else {
+            return Ok(());
+        };
+        let version = self.buffer.version();
+        let len = self.buffer.len();
+        let identity = self.accepted_identity;
+        if self.table_cache.as_ref().is_some_and(|cache| {
+            cache.version == version
+                && cache.encoding == self.encoding
+                && cache.len == len
+                && cache.identity == identity
+                && cache.kind == kind
+        }) {
+            return Ok(());
+        }
+        if kind == TableKind::Parquet {
+            if self.table_job.as_ref().is_some_and(|job| {
+                job.version == version
+                    && job.encoding == self.encoding
+                    && job.len == len
+                    && job.identity == identity
+                    && job.kind == kind
+            }) {
+                return Ok(());
+            }
+            self.table_job = None;
+            // Never keep showing a model that no longer matches the buffer while the
+            // replacement is decoded in the background.
+            self.table_cache = None;
+            let snapshot = Arc::new(self.buffer.snapshot()) as Arc<dyn TextSource>;
+            match spawn_table_job(
+                version,
+                self.encoding,
+                len,
+                identity,
+                kind,
+                snapshot,
+                notify,
+            ) {
+                Ok(job) => self.table_job = Some(job),
+                Err(error) => {
+                    self.table_cache = Some(TableCache {
+                        version,
+                        encoding: self.encoding,
+                        len,
+                        identity,
+                        kind,
+                        doc: TableDoc {
+                            error: Some(format!("could not start Parquet preview: {error}")),
+                            ..TableDoc::default()
+                        },
+                    });
+                }
+            }
+            return Ok(());
+        }
+
+        self.table_job = None;
+        let bytes = read_clamped(&self.buffer, 0, table::CSV_PREFIX_BYTES)?;
+        let decoded = decode_bytes(&bytes, self.encoding);
+        let delimiter = table::delimiter_for(&self.name, &decoded);
+        let doc = table::parse_csv(&decoded, delimiter, len > table::CSV_PREFIX_BYTES as u64);
+        self.table_cache = Some(TableCache {
+            version,
+            encoding: self.encoding,
+            len,
+            identity,
+            kind,
+            doc,
+        });
+        Ok(())
+    }
+
+    pub fn table(&self) -> Option<&TableDoc> {
+        self.table_cache.as_ref().map(|cache| &cache.doc)
+    }
+
+    pub fn table_loading(&self) -> bool {
+        self.table_job.is_some()
+    }
+
+    /// Polls the Parquet preview worker. Returns true when a job finished (including a stale
+    /// job whose result was discarded).
+    pub fn poll_table_job(&mut self) -> bool {
+        let Some(job) = self.table_job.take() else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(doc) => {
+                if job.version == self.buffer.version()
+                    && job.encoding == self.encoding
+                    && job.len == self.buffer.len()
+                    && job.identity == self.accepted_identity
+                    && job.kind == self.table_kind().unwrap_or(job.kind)
+                {
+                    self.table_cache = Some(TableCache {
+                        version: job.version,
+                        encoding: job.encoding,
+                        len: job.len,
+                        identity: job.identity,
+                        kind: job.kind,
+                        doc,
+                    });
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                self.table_job = Some(job);
+                false
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.table_cache = Some(TableCache {
+                    version: job.version,
+                    encoding: job.encoding,
+                    len: job.len,
+                    identity: job.identity,
+                    kind: job.kind,
+                    doc: TableDoc {
+                        error: Some(
+                            "Parquet preview worker stopped unexpectedly; use Hex view.".to_owned(),
+                        ),
+                        ..TableDoc::default()
+                    },
+                });
+                true
+            }
+        }
     }
 
     /// Line-ending bytes inserted by Enter key (D-04, ENC-03).
@@ -819,6 +1231,10 @@ impl Doc {
         };
         match filesource::probe_identity(path) {
             Err(ProbeError::Gone) => {
+                if !self.path_gone {
+                    self.markdown_cache = None;
+                    self.table_cache = None;
+                }
                 self.path_gone = true;
                 self.external_change = None;
                 PollResult::Gone
@@ -827,6 +1243,11 @@ impl Doc {
             Err(ProbeError::Io(_)) => PollResult::NA,
             Ok(id) => {
                 if self.accepted_identity != Some(id) && self.acknowledged_change != Some(id) {
+                    if self.external_change != Some(id) {
+                        // The cached rendered models still describe the old bytes.
+                        self.markdown_cache = None;
+                        self.table_cache = None;
+                    }
                     self.external_change = Some(id);
                     self.path_gone = false;
                     PollResult::Changed
@@ -890,6 +1311,8 @@ impl Doc {
         self.acknowledged_change = None;
         self.path_gone = false;
         self.frozen = false;
+        self.markdown_cache = None;
+        self.table_cache = None;
         self.sel.clamp(len);
         Ok(())
     }
@@ -901,6 +1324,8 @@ impl Doc {
     pub fn ignore_external(&mut self) {
         if let Some(id) = self.external_change.take() {
             self.acknowledged_change = Some(id);
+            self.markdown_cache = None;
+            self.table_cache = None;
         }
     }
 
@@ -1035,6 +1460,10 @@ impl Doc {
                 if self.path.as_deref() != Some(path.as_path()) {
                     self.path = Some(path.clone());
                     self.name = open::display_name(&path);
+                    self.markdown_cache = None;
+                    self.markdown_rendered = self.markdown_rendered && self.is_markdown();
+                    self.table_cache = None;
+                    self.table_rendered = self.is_tabular();
                 }
                 // D-01: the old handle is stale after the replace; re-open the saved
                 // file cleanly and re-base onto it.
@@ -1210,6 +1639,7 @@ impl Doc {
         }
         self.journal = None;
         let prev_top = self.current_top();
+        let table_pref = self.table_rendered;
         let file_arc = Arc::new(opened.source);
         // A reload re-baselines everything: the fresh open's identity becomes the
         // accepted one and all external-change state is obsolete (SAVE-06).
@@ -1220,6 +1650,14 @@ impl Doc {
         self.last_poll = Instant::now();
         self.path = Some(opened.path);
         self.name = opened.name;
+        self.markdown_cache = None;
+        self.markdown_rendered = self.markdown_rendered && self.is_markdown();
+        self.table_cache = None;
+        self.table_rendered = if self.is_parquet() {
+            true
+        } else {
+            table_pref && self.is_tabular()
+        };
         self.index = LineIndex::new(
             opened.len,
             &opened.head,
@@ -1555,6 +1993,503 @@ mod tests {
         doc.toggle_mode();
         assert_eq!(doc.mode, ViewMode::Text);
         assert_eq!(doc.text_view.top(), 0);
+    }
+
+    #[test]
+    fn markdown_toggle_is_limited_to_markdown_names() {
+        let dir = TempDir::new();
+        let path = dir.file("notes.md", b"# Title\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        assert!(doc.is_markdown());
+        doc.toggle_markdown();
+        assert!(doc.showing_markdown());
+        doc.toggle_markdown();
+        assert!(!doc.showing_markdown());
+
+        let path = dir.file("notes.txt", b"# Title\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut plain = Doc::new(opened, 2, Box::new(|| {}));
+        plain.toggle_markdown();
+        assert!(!plain.showing_markdown());
+    }
+
+    #[test]
+    fn csv_opens_in_the_table_view_and_can_toggle_to_source() {
+        let dir = TempDir::new();
+        let path = dir.file("data.csv", b"name,value\nalpha,1\nbeta,2\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        assert_eq!(doc.table_kind(), Some(TableKind::Csv));
+        assert!(doc.showing_table());
+        assert!(doc.showing_rendered());
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        let table = doc.table().unwrap();
+        assert_eq!(table.headers, ["name", "value"]);
+        assert_eq!(table.rows.len(), 2);
+        assert_eq!(table.rows[0], ["alpha", "1"]);
+        assert!(!table.truncated);
+
+        doc.toggle_table();
+        assert!(!doc.showing_table());
+        doc.toggle_table();
+        assert!(doc.showing_table());
+    }
+
+    #[test]
+    fn reload_preserves_a_csv_source_view_choice() {
+        let dir = TempDir::new();
+        let path = dir.file("data.csv", b"name,value\nalpha,1\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.toggle_table();
+        assert!(!doc.showing_table());
+
+        let reopened = open_blocking(&path).unwrap();
+        doc.reset_for_reload(reopened, 2, Box::new(|| {}));
+        assert!(!doc.showing_table(), "reload keeps the source view");
+    }
+
+    #[test]
+    fn parquet_table_is_always_on_and_cannot_be_toggled_off() {
+        let dir = TempDir::new();
+        let path = dir.file("data.parquet", b"");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        assert_eq!(doc.table_kind(), Some(TableKind::Parquet));
+        assert!(doc.showing_table());
+        doc.toggle_table();
+        assert!(doc.showing_table());
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        for _ in 0..200 {
+            if doc.poll_table_job() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(doc.table().is_some());
+    }
+
+    #[test]
+    fn csv_preview_reads_only_the_prefix_and_marks_truncation() {
+        let mut bytes = b"a,b\n".to_vec();
+        bytes.resize(table::CSV_PREFIX_BYTES + 16, b'x');
+        let dir = TempDir::new();
+        let path = dir.file("large.csv", &bytes);
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert!(doc.table().unwrap().truncated);
+    }
+
+    #[test]
+    fn markdown_model_is_cached_until_the_buffer_changes() {
+        let mut doc = seeded_doc(b"# One\n");
+        doc.name = "notes.md".to_owned();
+        doc.ensure_markdown().unwrap();
+        let first = doc.markdown().unwrap() as *const markdown::MarkdownDoc;
+        assert!(matches!(
+            doc.markdown().unwrap().blocks.first().map(|b| &b.kind),
+            Some(markdown::BlockKind::Heading { level: 1, .. })
+        ));
+
+        doc.ensure_markdown().unwrap();
+        assert_eq!(
+            first,
+            doc.markdown().unwrap() as *const markdown::MarkdownDoc,
+            "unchanged buffer reuses the parsed model"
+        );
+
+        let end = doc.len();
+        doc.apply_edit(end..end, b"\n## Two\n", EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        assert_eq!(
+            doc.markdown()
+                .unwrap()
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.kind, markdown::BlockKind::Heading { .. }))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn markdown_ignores_a_leading_bom() {
+        let mut doc = seeded_doc(b"\xEF\xBB\xBF# Title\n");
+        doc.name = "bom.md".to_owned();
+        doc.ensure_markdown().unwrap();
+        assert!(matches!(
+            doc.markdown().unwrap().blocks.first().map(|b| &b.kind),
+            Some(markdown::BlockKind::Heading { level: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn markdown_preview_reads_only_the_cap() {
+        let mut bytes = b"# Start\n".to_vec();
+        bytes.resize(markdown::RENDER_CAP + 8, b'x');
+        let mut doc = seeded_doc(&bytes);
+        doc.name = "large.md".to_owned();
+        doc.ensure_markdown().unwrap();
+        let rendered = doc.markdown().unwrap();
+        assert!(rendered.truncated);
+        assert!(matches!(
+            rendered.blocks.first().map(|b| &b.kind),
+            Some(markdown::BlockKind::Heading { level: 1, .. })
+        ));
+    }
+
+    struct GeneratedMarkdownSource {
+        len: u64,
+        max_requested: std::sync::atomic::AtomicU64,
+    }
+
+    impl TextSource for GeneratedMarkdownSource {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            self.max_requested
+                .fetch_max(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let prefix = b"# Big\n";
+            for (i, byte) in buf.iter_mut().enumerate() {
+                let pos = start.saturating_add(i as u64);
+                if pos < prefix.len() as u64 {
+                    *byte = prefix[pos as usize];
+                } else {
+                    *byte = b'x';
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn markdown_never_requests_more_than_the_cap_from_the_source() {
+        let source = std::sync::Arc::new(GeneratedMarkdownSource {
+            len: 4 * 1024 * 1024,
+            max_requested: std::sync::atomic::AtomicU64::new(0),
+        });
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "huge.md".to_owned();
+        doc.buffer = PieceTable::from_source(source.clone() as std::sync::Arc<dyn TextSource>);
+        doc.undo.clear(doc.buffer.version());
+        doc.ensure_markdown().unwrap();
+        assert!(doc.markdown().unwrap().truncated);
+        assert!(
+            source
+                .max_requested
+                .load(std::sync::atomic::Ordering::Relaxed)
+                <= markdown::RENDER_CAP as u64
+        );
+    }
+
+    #[test]
+    fn markdown_table_rewrite_updates_the_source_and_undoes() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "table.md".to_owned();
+        let source = "# Table\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\nafter\n";
+        doc.apply_edit(0..0, source.as_bytes(), EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A | B |\n| --- | --- |\n| 1 | 3 |\n")
+            .unwrap();
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("| 1 | 3 |"), "{text:?}");
+        assert!(text.contains("after"), "{text:?}");
+        assert!(doc.undo());
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("| 1 | 2 |"), "{text:?}");
+    }
+
+    #[test]
+    fn markdown_table_commit_applies_edits_to_multiple_tables() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "multi.md".to_owned();
+        doc.apply_edit(
+            0..0,
+            b"| A |\n| --- |\n| 1 |\n\n| C |\n| --- |\n| 3 |\n",
+            EditOrigin::Text,
+            false,
+        )
+        .unwrap();
+        doc.ensure_markdown().unwrap();
+        let version = doc.buffer.version();
+        let mut states = markdown::TableUiStates::default();
+        states.set_pending_for_test(0, version, "11", "1");
+        states.set_pending_for_test(1, version, "33", "3");
+        assert!(doc.commit_pending_markdown_table_edit(&mut states).unwrap());
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("| 11 |"), "{text:?}");
+        assert!(text.contains("| 33 |"), "{text:?}");
+        assert!(!states.has_pending_edit());
+    }
+
+    #[test]
+    fn markdown_table_failed_rewrite_keeps_pending_editor() {
+        let source = "> - | A |\n>   | --- |\n>   | 1 |\n";
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "nested.md".to_owned();
+        doc.apply_edit(0..0, source.as_bytes(), EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        assert!(
+            doc.markdown()
+                .unwrap()
+                .blocks
+                .iter()
+                .any(|block| matches!(block.kind, crate::markdown::BlockKind::Table { .. })),
+            "source must parse as a table"
+        );
+        let version = doc.buffer.version();
+        let mut states = markdown::TableUiStates::default();
+        states.set_pending_for_test(0, version, "2", "1");
+        assert!(doc.commit_pending_markdown_table_edit(&mut states).is_err());
+        assert!(states.has_pending_edit());
+        assert_eq!(states.pending_editor_for_test(0), Some(("2", "1")));
+    }
+
+    #[test]
+    fn markdown_table_rewrite_preserves_quote_prefix_with_cr_eol() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "quote-cr.md".to_owned();
+        doc.eol = EolKind::Cr;
+        doc.apply_edit(
+            0..0,
+            b"> | A |\r> | --- |\r> | 1 |\r",
+            EditOrigin::Text,
+            false,
+        )
+        .unwrap();
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("> | 2 |\r"), "{text:?}");
+        assert!(!text.contains("> | 1 |"), "{text:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_preserves_list_indentation() {
+        let source = "- item\n\n  | A |\n  | --- |\n  | 1 |\n";
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "list.md".to_owned();
+        doc.apply_edit(0..0, source.as_bytes(), EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("  | 2 |"), "{text:?}");
+        assert!(!text.contains("  | 1 |"), "{text:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_preserves_blockquote_prefixes() {
+        let source = "> intro\n>\n> | A |\n> | --- |\n> | 1 |\n";
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "quote.md".to_owned();
+        doc.apply_edit(0..0, source.as_bytes(), EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("> | 2 |"), "{text:?}");
+        assert!(!text.contains("> | 1 |"), "{text:?}");
+        assert!(text.contains("> intro"), "{text:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_maps_cr_only_offsets() {
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "cr.md".to_owned();
+        doc.eol = EolKind::Cr;
+        doc.apply_edit(0..0, b"| A |\r| --- |\r| 1 |\r", EditOrigin::Text, false)
+            .unwrap();
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let text = String::from_utf8(read_clamped(&doc.buffer, 0, 256).unwrap()).unwrap();
+        assert!(text.contains("| 2 |\r"), "{text:?}");
+        assert!(!text.contains("| 1 |"), "{text:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_maps_utf8_bom_offsets() {
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(b"# T\n\n| A |\n| --- |\n| 1 |\n");
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "bom.md".to_owned();
+        doc.has_bom = true;
+        doc.buffer =
+            PieceTable::from_source(std::sync::Arc::new(crate::source::MemSource::new(bytes))
+                as std::sync::Arc<dyn TextSource>);
+        doc.undo.clear(doc.buffer.version());
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let bytes = read_clamped(&doc.buffer, 0, 256).unwrap();
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        let decoded = String::from_utf8(bytes).unwrap();
+        assert!(decoded.contains("| 2 |"), "{decoded:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_maps_utf16be_crlf_offsets() {
+        let source = "# T \u{1f600}\r\n\r\n| A |\r\n| --- |\r\n| 1 |\r\n";
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend_from_slice(&Encoding::Utf16Be.encode_text(source));
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "be.md".to_owned();
+        doc.encoding = Encoding::Utf16Be;
+        doc.eol = EolKind::Crlf;
+        doc.has_bom = true;
+        doc.buffer =
+            PieceTable::from_source(std::sync::Arc::new(crate::source::MemSource::new(bytes))
+                as std::sync::Arc<dyn TextSource>);
+        doc.undo.clear(doc.buffer.version());
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let bytes = read_clamped(&doc.buffer, 0, 512).unwrap();
+        assert_eq!(&bytes[..2], &[0xFE, 0xFF]);
+        let decoded = decode_bytes(&bytes, Encoding::Utf16Be);
+        assert!(decoded.contains("| 2 |\r\n"), "{decoded:?}");
+    }
+
+    #[test]
+    fn markdown_table_rewrite_maps_utf16_offsets() {
+        let text = "# T\n\n| A |\n| --- |\n| 1 |\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(Encoding::Utf16Le.encode_text(text));
+        let mut doc = Doc::new_empty(1);
+        doc.journal_broken = true;
+        doc.name = "utf16.md".to_owned();
+        doc.encoding = Encoding::Utf16Le;
+        doc.has_bom = true;
+        doc.buffer =
+            PieceTable::from_source(std::sync::Arc::new(crate::source::MemSource::new(bytes))
+                as std::sync::Arc<dyn TextSource>);
+        doc.undo.clear(doc.buffer.version());
+        doc.ensure_markdown().unwrap();
+        let range = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                crate::markdown::BlockKind::Table { source, .. } => source.clone(),
+                _ => None,
+            })
+            .expect("table source range");
+        doc.apply_markdown_table(range, "| A |\n| --- |\n| 2 |\n")
+            .unwrap();
+        let bytes = read_clamped(&doc.buffer, 0, 256).unwrap();
+        let decoded = decode_bytes(&bytes, Encoding::Utf16Le);
+        assert!(decoded.contains("| 2 |"), "{decoded:?}");
+    }
+
+    #[test]
+    fn external_change_invalidates_the_markdown_cache() {
+        let dir = TempDir::new();
+        let path = dir.file("live.md", b"# One\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.ensure_markdown().unwrap();
+        assert!(doc.markdown_cache.is_some());
+
+        dir.file("live.md", b"# Two changed\n");
+        doc.touch_poll();
+        assert_eq!(doc.poll_change(Instant::now()), PollResult::Changed);
+        assert!(doc.markdown_cache.is_none());
     }
 
     #[test]

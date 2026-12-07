@@ -7,14 +7,22 @@
 use crate::encoding::Encoding;
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 pub const BLOCK: u64 = 65_536;
-pub const INDEX_READ: usize = 4 * 1024 * 1024;
+/// One background read. Much smaller than the old 4 MiB so a slow disk or
+/// network share cannot hold a scan read (and therefore input response) for
+/// long; sequential file-cache reads keep the throughput cost small.
+pub const INDEX_READ: usize = 256 * 1024;
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// After the UI reports input, background scanning stays quiet for this long.
+/// Every new input event restarts the window, so continuous typing/scrolling
+/// never competes with the foreground for disk or CPU.
+const ACTIVITY_QUIET: Duration = Duration::from_millis(300);
+const ACTIVITY_POLL: Duration = Duration::from_millis(10);
 
 /// How the background indexer counts newlines (ENC-04, ENC-05).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -448,12 +456,25 @@ pub struct IndexJob {
     pub generation: u64,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<IndexMsg>,
+    activity: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl IndexJob {
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Tells the indexer that the user is interacting. The worker pauses for a
+    /// short quiet period before its next read, keeping scrolling and typing
+    /// responsive while a huge file is still being indexed.
+    pub fn mark_activity(&self) {
+        self.activity.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub fn activity_count(&self) -> u64 {
+        self.activity.load(Ordering::Relaxed)
     }
 
     pub fn is_finished(&self) -> bool {
@@ -476,9 +497,12 @@ pub fn spawn_indexer(
 ) -> IndexJob {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = Arc::clone(&cancel);
+    let activity = Arc::new(AtomicU64::new(0));
+    let activity_w = Arc::clone(&activity);
     let (tx, rx) = mpsc::channel();
 
     let handle = std::thread::spawn(move || {
+        lower_background_priority();
         let len = src.len();
         if len == 0 {
             if tx
@@ -501,12 +525,21 @@ pub fn spawn_indexer(
         let mut pending: Vec<u64> = Vec::new();
         let mut covered = 0u64;
         let mut last_sent = Instant::now();
+        // Start from zero, not the current value: an input event that lands
+        // between spawn and this thread's first check must still pause the scan.
+        let mut seen_activity = 0;
+        let mut quiet_until = Instant::now();
 
         while pos < len {
             if cancel_w.load(Ordering::Relaxed) {
-                if tx.send(IndexMsg::Cancelled { generation }).is_ok() {
-                    notify();
-                }
+                send_cancelled(&tx, generation, &notify);
+                return;
+            }
+
+            // Yield to the foreground while the user is active. A single scan
+            // read is allowed to finish, then the next read waits for quiet.
+            if wait_for_quiet(&cancel_w, &activity_w, &mut seen_activity, &mut quiet_until) {
+                send_cancelled(&tx, generation, &notify);
                 return;
             }
 
@@ -594,9 +627,58 @@ pub fn spawn_indexer(
         generation,
         cancel,
         rx,
+        activity,
         handle: Some(handle),
     }
 }
+
+fn send_cancelled(tx: &mpsc::Sender<IndexMsg>, generation: u64, notify: &(dyn Fn() + Send)) {
+    if tx.send(IndexMsg::Cancelled { generation }).is_ok() {
+        notify();
+    }
+}
+
+/// Waits for the activity quiet window, extending it on every new input mark.
+/// Returns `true` when cancellation was requested during the wait.
+fn wait_for_quiet(
+    cancel: &AtomicBool,
+    activity: &AtomicU64,
+    seen: &mut u64,
+    quiet_until: &mut Instant,
+) -> bool {
+    let mut latest = activity.load(Ordering::Relaxed);
+    if latest != *seen {
+        *seen = latest;
+        *quiet_until = Instant::now() + ACTIVITY_QUIET;
+    }
+    while Instant::now() < *quiet_until {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        latest = activity.load(Ordering::Relaxed);
+        if latest != *seen {
+            *seen = latest;
+            *quiet_until = Instant::now() + ACTIVITY_QUIET;
+        }
+        std::thread::sleep(ACTIVITY_POLL);
+    }
+    false
+}
+
+/// Background scanning must never starve the UI thread of CPU.
+#[cfg(windows)]
+fn lower_background_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    // SAFETY: both calls operate on the current thread; failure is harmless.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn lower_background_priority() {}
 
 /// Counts UTF-16-aligned LF/CR code units in `slice` (ENC-04).
 ///
@@ -670,6 +752,46 @@ mod tests {
     struct FailingSource {
         len: u64,
         fail_at: u64,
+    }
+
+    struct GatedSource {
+        len: u64,
+        started: std::sync::Mutex<Option<mpsc::Sender<()>>>,
+        gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+        reads: std::sync::Arc<AtomicU64>,
+    }
+
+    impl TextSource for GatedSource {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            let end = start
+                .checked_add(buf.len() as u64)
+                .ok_or(SourceError::Changed)?;
+            if end > self.len {
+                return Err(SourceError::Changed);
+            }
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(tx) = self
+                .started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
+                let _ = tx.send(());
+                if let Some(rx) = self.gate.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+            buf.fill(b'a');
+            Ok(())
+        }
     }
 
     impl TextSource for FailingSource {
@@ -871,6 +993,110 @@ mod tests {
         }
         assert!(saw_cancel);
         assert!(t0.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn worker_yields_after_ui_activity() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let reads = std::sync::Arc::new(AtomicU64::new(0));
+        let src = GatedSource {
+            len: 8 * 1024 * 1024,
+            started: std::sync::Mutex::new(Some(started_tx)),
+            gate: std::sync::Mutex::new(Some(gate_rx)),
+            reads: std::sync::Arc::clone(&reads),
+        };
+        let job = spawn_indexer(1, Box::new(src), Box::new(|| {}), NewlineScan::Bytes);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("indexer never started its first read");
+        job.mark_activity();
+        let released = Instant::now();
+        gate_tx.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            reads.load(Ordering::Relaxed),
+            1,
+            "the scan kept reading during the activity quiet window"
+        );
+
+        loop {
+            let msg = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(msg, IndexMsg::Done { .. }) {
+                break;
+            }
+        }
+        assert!(
+            released.elapsed() >= Duration::from_millis(250),
+            "activity did not delay background indexing"
+        );
+    }
+
+    #[test]
+    fn worker_cancel_after_blocked_read_is_quick() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let src = GatedSource {
+            len: 8 * 1024 * 1024,
+            started: std::sync::Mutex::new(Some(started_tx)),
+            gate: std::sync::Mutex::new(Some(gate_rx)),
+            reads: std::sync::Arc::new(AtomicU64::new(0)),
+        };
+        let job = spawn_indexer(1, Box::new(src), Box::new(|| {}), NewlineScan::Bytes);
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("indexer never started its first read");
+        job.cancel();
+        let released = Instant::now();
+        gate_tx.send(()).unwrap();
+
+        loop {
+            let msg = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(msg, IndexMsg::Cancelled { .. }) {
+                break;
+            }
+        }
+        assert!(released.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn quiet_window_honors_a_mark_before_the_worker_starts() {
+        let cancel = AtomicBool::new(false);
+        let activity = AtomicU64::new(1);
+        let mut seen = 0u64;
+        let mut quiet_until = Instant::now();
+        let t0 = Instant::now();
+        assert!(!wait_for_quiet(
+            &cancel,
+            &activity,
+            &mut seen,
+            &mut quiet_until,
+        ));
+        assert!(
+            t0.elapsed() >= Duration::from_millis(250),
+            "an input mark from before the worker loop did not pause it"
+        );
+        assert_eq!(seen, 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn background_thread_priority_is_below_normal() {
+        let priority = std::thread::spawn(|| {
+            lower_background_priority();
+            // SAFETY: queries the priority of the current (test) thread.
+            unsafe {
+                windows_sys::Win32::System::Threading::GetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                )
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(
+            priority < windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
+            "background indexer priority was {priority}"
+        );
     }
 
     #[test]

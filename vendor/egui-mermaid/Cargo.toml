@@ -1,0 +1,25 @@
+[package]
+name = "egui-mermaid"
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "Local patch of egui-mermaid: neutral flowchart styling and orthogonal edges"
+
+[features]
+default = []
+markdown = ["dep:egui_commonmark"]
+
+[lib]
+name = "egui_mermaid"
+path = "src/lib.rs"
+
+[dependencies.egui]
+version = "0.37"
+default-features = false
+
+[dependencies.egui_commonmark]
+version = "0.26"
+optional = true
+default-features = false

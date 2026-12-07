@@ -10,6 +10,9 @@ pub const BUNDLE_ID: &str = "io.github.ajoakim.whim";
 pub const BUNDLE_NAME: &str = "Whim";
 pub const EXECUTABLE: &str = "whim";
 pub const MIN_MACOS: &str = "11.0";
+pub const ICON_FILE: &str = "whim.icns";
+
+const ICON_BYTES: &[u8] = include_bytes!("../../assets/icons/whim.icns");
 
 const HELP: &str = "cargo xtask bundle-macos [--bin PATH] [--out DIR] [--version V]\n  Assembles an unsigned Whim.app bundle in DIR (default target/bundle).";
 
@@ -36,6 +39,7 @@ pub fn info_plist(version: &str) -> String {
     let name = xml_escape(BUNDLE_NAME);
     let exe = xml_escape(EXECUTABLE);
     let min = xml_escape(MIN_MACOS);
+    let icon = xml_escape(ICON_FILE);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -49,6 +53,8 @@ pub fn info_plist(version: &str) -> String {
 	<string>{name}</string>
 	<key>CFBundleDisplayName</key>
 	<string>{name}</string>
+	<key>CFBundleIconFile</key>
+	<string>{icon}</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -118,6 +124,7 @@ pub fn build_bundle(bin: &Path, out_dir: &Path, version: &str) -> std::io::Resul
 
     std::fs::write(contents.join("Info.plist"), info_plist(version))?;
     std::fs::write(contents.join("PkgInfo"), b"APPL????")?;
+    std::fs::write(resources_dir.join(ICON_FILE), ICON_BYTES)?;
 
     Ok(app_dir)
 }
@@ -241,6 +248,8 @@ mod tests {
         );
         assert_eq!(p.matches("<key>CFBundleName</key>").count(), 1);
         assert_eq!(p.matches("<key>CFBundleDisplayName</key>").count(), 1);
+        assert_eq!(p.matches("<key>CFBundleIconFile</key>").count(), 1);
+        assert_eq!(p.matches("<string>whim.icns</string>").count(), 1);
         assert_eq!(p.matches("<key>CFBundlePackageType</key>").count(), 1);
         assert_eq!(p.matches("<string>APPL</string>").count(), 1);
         assert_eq!(
@@ -251,6 +260,48 @@ mod tests {
         assert_eq!(p.matches("<string>0.1.0</string>").count(), 2);
         assert!(p.contains("<key>NSHighResolutionCapable</key>\n\t<true/>"));
         assert!(p.contains("<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>"));
+    }
+
+    #[test]
+    fn icns_asset_contains_expected_png_entries() {
+        let be32 = |bytes: &[u8]| u32::from_be_bytes(bytes[..4].try_into().unwrap());
+        assert_eq!(&ICON_BYTES[..4], b"icns");
+        assert_eq!(be32(&ICON_BYTES[4..]) as usize, ICON_BYTES.len());
+
+        let mut entries = Vec::new();
+        let mut offset = 8;
+        while offset < ICON_BYTES.len() {
+            let kind: [u8; 4] = ICON_BYTES[offset..offset + 4].try_into().unwrap();
+            let entry_len = be32(&ICON_BYTES[offset + 4..]) as usize;
+            assert!(entry_len >= 8);
+            let end = offset + entry_len;
+            assert!(end <= ICON_BYTES.len());
+
+            let png = &ICON_BYTES[offset + 8..end];
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "entry is not a PNG");
+            entries.push((kind, be32(&png[16..]), be32(&png[20..])));
+            offset = end;
+        }
+        assert_eq!(offset, ICON_BYTES.len());
+
+        let expected = [
+            ("icp4", 16),
+            ("icp5", 32),
+            ("icp6", 64),
+            ("ic07", 128),
+            ("ic08", 256),
+            ("ic09", 512),
+            ("ic10", 1024),
+            ("ic11", 32),
+            ("ic12", 64),
+            ("ic13", 256),
+            ("ic14", 512),
+        ];
+        assert_eq!(entries.len(), expected.len());
+        for ((kind, width, height), (want_kind, want_size)) in entries.iter().zip(expected) {
+            assert_eq!(kind, want_kind.as_bytes());
+            assert_eq!((*width, *height), (want_size, want_size));
+        }
     }
 
     #[test]
@@ -288,6 +339,9 @@ version = "8.8.8"
         );
         assert!(app.join("Contents/Info.plist").is_file());
         assert!(app.join("Contents/Resources").is_dir());
+        let icon = app.join("Contents/Resources").join(ICON_FILE);
+        assert_eq!(std::fs::read(&icon).unwrap(), ICON_BYTES);
+        assert!(ICON_BYTES.starts_with(b"icns"));
 
         #[cfg(unix)]
         {

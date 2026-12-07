@@ -66,8 +66,8 @@ Requirements for initial release. Each maps to roadmap phases.
 
 ### Markdown & Highlighting (VIEW)
 
-- [ ] **VIEW-01**: User can toggle a `.md` tab between source and rendered Markdown
-- [ ] **VIEW-02**: Rendered Markdown is safe for untrusted files: no raw HTML execution, remote images off by default, only safe link schemes
+- [x] **VIEW-01**: User can toggle a `.md` tab between source and rendered Markdown
+- [x] **VIEW-02**: Rendered Markdown is safe for untrusted files: no raw HTML execution, remote images off by default, only safe link schemes
 - [ ] **VIEW-03**: Syntax highlighting for common languages, computed for the visible area only
 - [ ] **VIEW-04**: Highlighting is automatically disabled on very large files or very long lines, with a status-bar notice
 - [ ] **VIEW-05**: Syntax highlighting covers code blocks inside rendered Markdown, and code files are highlighted on open by file extension (both Markdown-embedded and standalone code)
@@ -196,8 +196,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SRCH-04 | Phase 6 | Engine complete (UI pending 06-04) |
 | SRCH-05 | Phase 6 | Complete |
 | OPEN-08 | Phase 6 | Pending |
-| VIEW-01 | Phase 7 | Pending |
-| VIEW-02 | Phase 7 | Pending |
+| VIEW-01 | Phase 7 | Done |
+| VIEW-02 | Phase 7 | Done |
 | VIEW-03 | Phase 7 | Pending |
 | VIEW-04 | Phase 7 | Pending |
 | VIEW-05 | Phase 7 | Pending |

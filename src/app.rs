@@ -2,7 +2,9 @@
 
 use crate::backend::BACKEND;
 use crate::bench::StartupClock;
-use crate::config::Config;
+use crate::config::{
+    Config, DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V, MAX_MARKDOWN_MARGIN,
+};
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
     CloseChoice, ConfirmRequest, CopyDialog, CopyResult, SaveConflictChoice, close_dialog_worker,
@@ -15,11 +17,13 @@ use crate::filesource::{self, FileIdentity, ProbeError};
 use crate::goto;
 use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
+use crate::markdown;
 use crate::open::{self, OpenResult};
 use crate::save::SaveMsg;
 use crate::selection::Selection;
 use crate::source::{EolKind, TextSource, read_clamped};
 use crate::status::{self, Status, StatusCtx, copy_size_text};
+use crate::table;
 use crate::theme;
 use crate::undo::EditOrigin;
 use crate::view::hexview::HexEditIntent;
@@ -54,6 +58,7 @@ struct Tab {
     id: u64,
     doc: Option<Doc>,
     pending_open: Option<PendingOpen>,
+    markdown_table_states: markdown::TableUiStates,
 }
 
 /// In-flight close confirmation for a dirty tab (05-02, OPEN-01).
@@ -117,6 +122,9 @@ pub struct WhimApp {
     goto_just_opened: bool,
     clock: StartupClock,
     bench: bool,
+    /// Persisted preferences, loaded at startup and updated by Settings.
+    config: Config,
+    show_settings: bool,
     show_about: bool,
     /// Encoding dropdown open (status-bar encoding label clicked, ENC-02).
     encoding_menu_open: bool,
@@ -147,6 +155,7 @@ impl WhimApp {
             cc.egui_ctx.set_pixels_per_point(p);
         }
         let mut app = Self::bare(clock, bench);
+        app.config = crate::config::load();
         // Crash recovery (D-11): leftover journals from a previous crash drive the
         // startup recovery banner. Journals are removed on clean exit, so an empty
         // list is the normal case.
@@ -193,6 +202,8 @@ impl WhimApp {
             goto_just_opened: false,
             clock,
             bench,
+            config: Config::default(),
+            show_settings: false,
             show_about: false,
             encoding_menu_open: false,
             eol_menu_open: false,
@@ -222,6 +233,46 @@ impl WhimApp {
         self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
     }
 
+    /// Commits an in-progress table cell edit for a tab. Returns false only when
+    /// the commit failed, so callers can abort the save/close/toggle.
+    fn commit_table_edit(&mut self, tab_idx: usize) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return true;
+        };
+        let Tab {
+            doc,
+            markdown_table_states,
+            ..
+        } = tab;
+        let Some(doc) = doc.as_mut() else {
+            return true;
+        };
+        match doc.commit_pending_markdown_table_edit(markdown_table_states) {
+            Ok(_) => true,
+            Err(error) => {
+                self.status.show_error(error.to_string());
+                false
+            }
+        }
+    }
+
+    fn commit_all_table_edits(&mut self) -> bool {
+        for tab in 0..self.tabs.len() {
+            if !self.commit_table_edit(tab) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn toggle_markdown_active(&mut self) {
+        if self.commit_table_edit(self.active)
+            && let Some(doc) = self.active_doc_mut()
+        {
+            doc.toggle_markdown();
+        }
+    }
+
     /// Appends a new empty "Untitled" tab *after the active tab* and activates it.
     /// Returns its index. No hard tab limit.
     fn add_tab(&mut self) -> usize {
@@ -235,6 +286,7 @@ impl WhimApp {
                 id,
                 doc: Some(Doc::new_empty(self.open_gen)),
                 pending_open: None,
+                markdown_table_states: markdown::TableUiStates::default(),
             },
         );
         self.activate(idx);
@@ -277,6 +329,7 @@ impl WhimApp {
                         Box::new(move || ctx_c.request_repaint()),
                     ),
                 }),
+                markdown_table_states: markdown::TableUiStates::default(),
             },
         );
         self.activate(idx);
@@ -363,6 +416,9 @@ impl WhimApp {
         if self.close_prompt.is_some() {
             return;
         }
+        if !self.commit_table_edit(tab_idx) {
+            return;
+        }
         let Some(tab) = self.tabs.get(tab_idx) else {
             return;
         };
@@ -383,6 +439,9 @@ impl WhimApp {
     /// file is intercepted by the native conflict dialog BEFORE the save worker
     /// starts (SAVE-06).
     fn trigger_save(&mut self, ctx: &egui::Context) {
+        if !self.commit_table_edit(self.active) {
+            return;
+        }
         let Some(tab_id) = self.active_tab().map(|t| t.id) else {
             return;
         };
@@ -431,6 +490,9 @@ impl WhimApp {
     /// until the reload lands or the confirmation is cancelled.
     fn request_reload(&mut self, ctx: &egui::Context, tab_idx: usize) {
         if self.reload_prompt.is_some() || self.pending_reload.is_some() {
+            return;
+        }
+        if !self.commit_table_edit(tab_idx) {
             return;
         }
         let Some(tab_id) = self.tabs.get(tab_idx).map(|t| t.id) else {
@@ -482,6 +544,9 @@ impl WhimApp {
     /// File > Save As... / Ctrl+Shift+S (D-06, SAVE-03): non-blocking native save
     /// dialog on a background worker.
     fn trigger_save_as(&mut self, ctx: &egui::Context) {
+        if !self.commit_table_edit(self.active) {
+            return;
+        }
         if self.pending_save_dialog.is_some() {
             return;
         }
@@ -614,7 +679,7 @@ impl WhimApp {
         let Some(doc) = self.active_doc() else {
             return;
         };
-        if doc.sel.is_empty() || doc.frozen {
+        if doc.showing_rendered() || doc.sel.is_empty() || doc.frozen {
             return;
         }
         let kind = match doc.mode {
@@ -640,7 +705,8 @@ impl WhimApp {
         let Some(doc) = self.active_doc() else {
             return;
         };
-        if doc.mode != ViewMode::Text || doc.sel.is_empty() || doc.frozen {
+        if doc.mode != ViewMode::Text || doc.showing_rendered() || doc.sel.is_empty() || doc.frozen
+        {
             return;
         }
         let range = doc.sel.range();
@@ -662,7 +728,7 @@ impl WhimApp {
         let Some(doc) = self.active_doc_mut() else {
             return;
         };
-        if doc.mode != ViewMode::Text || doc.frozen || text.is_empty() {
+        if doc.mode != ViewMode::Text || doc.showing_rendered() || doc.frozen || text.is_empty() {
             return;
         }
         let bytes = text.len() as u64;
@@ -796,6 +862,14 @@ impl WhimApp {
     }
 
     fn drain_workers(&mut self, ctx: &egui::Context) {
+        // Any user input pauses the background indexer for a short quiet period.
+        // A huge file must never make scrolling or typing wait on its scan.
+        let input_active = ctx.input(|i| {
+            !i.events.is_empty()
+                || i.pointer.any_down()
+                || i.smooth_scroll_delta != egui::Vec2::ZERO
+        });
+
         // 1. Native File > Open dialog result: opens into a NEW tab (05-02).
         if let Some(rx) = &self.pending_dialog
             && let Ok(picked) = rx.try_recv()
@@ -889,6 +963,7 @@ impl WhimApp {
                                 Box::new(move || ctx_r.request_repaint()),
                             );
                         }
+                        self.tabs[idx].markdown_table_states.clear();
                         if idx == self.active {
                             self.status.show("Reloaded from disk", Some(NOTICE_TTL));
                             ctx.request_repaint_after(NOTICE_TTL);
@@ -921,18 +996,21 @@ impl WhimApp {
                         // Rebase onto the external change (keeping the user's
                         // edits), then save. The WR-4 in-place identity backstop
                         // still applies inside the save worker.
-                        let adopted = self.active_doc_mut().map(|doc| {
-                            let ctx_a = ctx.clone();
-                            doc.adopt_external(Box::new(move || ctx_a.request_repaint()))
-                        });
-                        match adopted {
-                            Some(Ok(())) => {
-                                if let Some(p) = self.active_doc().and_then(|d| d.path.clone()) {
-                                    self.begin_save_to(ctx, p);
+                        if self.commit_table_edit(self.active) {
+                            let adopted = self.active_doc_mut().map(|doc| {
+                                let ctx_a = ctx.clone();
+                                doc.adopt_external(Box::new(move || ctx_a.request_repaint()))
+                            });
+                            match adopted {
+                                Some(Ok(())) => {
+                                    if let Some(p) = self.active_doc().and_then(|d| d.path.clone())
+                                    {
+                                        self.begin_save_to(ctx, p);
+                                    }
                                 }
+                                Some(Err(e)) => self.status.show_error(e),
+                                None => {}
                             }
-                            Some(Err(e)) => self.status.show_error(e),
-                            None => {}
                         }
                     }
                     SaveConflictChoice::ReloadFirst => {
@@ -967,6 +1045,9 @@ impl WhimApp {
                 let tab_name = doc.name.clone();
 
                 // 3. Background line indexer messages.
+                if input_active && let Some(job) = &doc.index_job {
+                    job.mark_activity();
+                }
                 let mut msgs = Vec::new();
                 if let Some(job) = &doc.index_job {
                     while let Ok(m) = job.rx.try_recv() {
@@ -980,6 +1061,10 @@ impl WhimApp {
                             self.status.show_error(err);
                         }
                     }
+                }
+
+                if doc.poll_table_job() {
+                    ctx.request_repaint();
                 }
 
                 // 4. Copy worker messages.
@@ -1004,12 +1089,21 @@ impl WhimApp {
                         match res {
                             Ok(text) => {
                                 ctx.copy_text(text);
-                                if let Some(r) = cut_range
-                                    && let Err(e) = doc.apply_edit(r, &[], EditOrigin::Text, false)
-                                {
-                                    doc.frozen = true;
-                                    if is_active {
-                                        self.status.show_error(e.to_string());
+                                if let Some(r) = cut_range {
+                                    if doc.showing_rendered() {
+                                        if is_active {
+                                            self.status.show(
+                                                "Rendered view is read-only; cut cancelled.",
+                                                Some(NOTICE_TTL),
+                                            );
+                                        }
+                                    } else if let Err(e) =
+                                        doc.apply_edit(r, &[], EditOrigin::Text, false)
+                                    {
+                                        doc.frozen = true;
+                                        if is_active {
+                                            self.status.show_error(e.to_string());
+                                        }
                                     }
                                 }
                             }
@@ -1163,6 +1257,7 @@ impl WhimApp {
                 }
                 if let Some(tab) = self.tabs.get_mut(idx) {
                     tab.doc = Some(doc);
+                    tab.markdown_table_states.clear();
                 }
             }
             Err(e) => {
@@ -1352,6 +1447,14 @@ impl eframe::App for WhimApp {
             self.add_opening_tab(&ctx, path);
         }
 
+        // Save commands run after the central panel so an edit made in this frame
+        // (including a table cell) is in the buffer before the save snapshot.
+        let mut save_after_ui = false;
+        let mut save_as_after_ui = false;
+        // Close commands also run after the central panel, so a cell edit typed
+        // in this frame is committed before the close prompt is raised.
+        let mut close_after_ui = None;
+
         // Global shortcuts.
         let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
         let new_tab_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::T);
@@ -1370,82 +1473,120 @@ impl eframe::App for WhimApp {
         let goto_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
         let hex_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
         let wrap_sc = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
+        let markdown_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
+        let settings_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
-        if ui.input_mut(|i| i.consume_shortcut(&quit_sc)) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&settings_sc)) {
+            self.show_settings = true;
         }
-        if ui.input_mut(|i| i.consume_shortcut(&new_sc)) {
-            self.new_tab();
-        }
-        if ui.input_mut(|i| i.consume_shortcut(&new_tab_sc)) {
-            // Ctrl+T (05-02, OPEN-01): new Untitled tab after the active one.
-            self.add_tab();
-        }
-        if ui.input_mut(|i| i.consume_shortcut(&close_sc)) {
-            // Ctrl+W (05-02): close the active tab through the prompt flow.
-            self.request_close(&ctx, self.active);
-        }
-        if ui.input_mut(|i| i.consume_shortcut(&open_sc)) && self.pending_dialog.is_none() {
-            self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
-        }
-        if self.active_doc().is_some() {
-            if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
-                self.trigger_save(&ctx);
+        // Settings is modal: commands behind it are disabled until it closes.
+        if !self.show_settings {
+            if ui.input_mut(|i| i.consume_shortcut(&quit_sc)) && self.commit_all_table_edits() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            if ui.input_mut(|i| i.consume_shortcut(&save_as_sc)) {
-                self.trigger_save_as(&ctx);
+            if ui.input_mut(|i| i.consume_shortcut(&new_sc)) {
+                self.new_tab();
             }
-            if ui.input_mut(|i| i.consume_shortcut(&goto_sc)) {
-                self.goto_visible = true;
-                self.goto_just_opened = true;
+            if ui.input_mut(|i| i.consume_shortcut(&new_tab_sc)) {
+                // Ctrl+T (05-02, OPEN-01): new Untitled tab after the active one.
+                self.add_tab();
             }
-            if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
-                && let Some(doc) = self.active_doc_mut()
-            {
-                doc.toggle_mode();
+            if ui.input_mut(|i| i.consume_shortcut(&close_sc)) {
+                // Ctrl+W (05-02): close the active tab through the prompt flow.
+                // Deferred until after the central panel, like saves.
+                close_after_ui = Some(self.active);
             }
-            if ui.input_mut(|i| i.consume_shortcut(&wrap_sc))
-                && let Some(doc) = self.active_doc_mut()
-            {
-                doc.text_view.wrap = !doc.text_view.wrap;
-                if doc.text_view.wrap && doc.len() > LARGE_WRAP_LIMIT {
-                    self.status
-                        .show("Word wrap off for large files", Some(NOTICE_TTL));
-                    ctx.request_repaint_after(NOTICE_TTL);
+            if ui.input_mut(|i| i.consume_shortcut(&open_sc)) && self.pending_dialog.is_none() {
+                self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
+            }
+            if self.active_doc().is_some() {
+                if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
+                    save_after_ui = true;
                 }
-            }
-            if !self.goto_visible && !self.copy_dialog.shown() && !self.show_about {
-                if ui.input_mut(|i| {
-                    i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
-                }) && let Some(doc) = self.active_doc_mut()
-                    && doc.redo()
-                {
-                    let _ = doc
-                        .text_view
-                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                if ui.input_mut(|i| i.consume_shortcut(&save_as_sc)) {
+                    save_as_after_ui = true;
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&undo_sc))
+                if ui.input_mut(|i| i.consume_shortcut(&goto_sc)) {
+                    self.goto_visible = true;
+                    self.goto_just_opened = true;
+                }
+                if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
                     && let Some(doc) = self.active_doc_mut()
-                    && doc.undo()
                 {
-                    let _ = doc
-                        .text_view
-                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                    doc.toggle_mode();
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&copy_sc)) {
-                    self.trigger_copy(&ctx);
+                if ui.input_mut(|i| i.consume_shortcut(&wrap_sc))
+                    && let Some(doc) = self.active_doc_mut()
+                    && !doc.showing_rendered()
+                {
+                    doc.text_view.wrap = !doc.text_view.wrap;
+                    if doc.text_view.wrap && doc.len() > LARGE_WRAP_LIMIT {
+                        self.status
+                            .show("Word wrap off for large files", Some(NOTICE_TTL));
+                        ctx.request_repaint_after(NOTICE_TTL);
+                    }
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&cut_sc)) {
-                    self.trigger_cut(&ctx);
+                if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&markdown_sc)) {
+                    self.toggle_markdown_active();
+                }
+                if !self.goto_visible
+                    && !self.copy_dialog.shown()
+                    && !self.show_about
+                    && !self.show_settings
+                {
+                    let (table_view, markdown_view) = self
+                        .active_doc()
+                        .map(|d| (d.showing_table(), d.showing_markdown()))
+                        .unwrap_or((false, false));
+                    // A focused cell editor owns Ctrl+Z/Ctrl+Y/Ctrl+C, so only run the
+                    // document-level command when no widget has keyboard focus.
+                    let widget_focused = ctx.memory(|memory| memory.focused().is_some());
+                    let can_undo_document = !table_view && !widget_focused;
+                    if can_undo_document
+                        && ui.input_mut(|i| {
+                            i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
+                        })
+                        && self.commit_table_edit(self.active)
+                        && let Some(doc) = self.active_doc_mut()
+                        && doc.redo()
+                    {
+                        let _ = doc
+                            .text_view
+                            .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                    }
+                    if can_undo_document
+                        && ui.input_mut(|i| i.consume_shortcut(&undo_sc))
+                        && self.commit_table_edit(self.active)
+                        && let Some(doc) = self.active_doc_mut()
+                        && doc.undo()
+                    {
+                        let _ = doc
+                            .text_view
+                            .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                    }
+                    if !table_view
+                        && !markdown_view
+                        && ui.input_mut(|i| i.consume_shortcut(&copy_sc))
+                    {
+                        self.trigger_copy(&ctx);
+                    }
+                    if !table_view
+                        && !markdown_view
+                        && ui.input_mut(|i| i.consume_shortcut(&cut_sc))
+                    {
+                        self.trigger_cut(&ctx);
+                    }
                 }
             }
         }
 
-        // Esc priority (D-12): Go-to box > copy dialog > About > cancel save > cancel
+        // Esc priority (D-12): Go-to box > Settings > About > cancel save > cancel
         // copy > cancel indexing.
         if !self.copy_dialog.shown() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.goto_visible {
                 self.goto_visible = false;
+            } else if self.show_settings {
+                self.show_settings = false;
             } else if self.show_about {
                 self.show_about = false;
             } else if let Some(doc) = self.active_doc_mut() {
@@ -1474,6 +1615,8 @@ impl eframe::App for WhimApp {
         let goto_text = ctx.format_shortcut(&goto_sc);
         let hex_text = ctx.format_shortcut(&hex_sc);
         let wrap_text = ctx.format_shortcut(&wrap_sc);
+        let markdown_text = ctx.format_shortcut(&markdown_sc);
+        let settings_text = ctx.format_shortcut(&settings_sc);
 
         // Menu bar (24 pt).
         egui::Panel::top("menu")
@@ -1503,12 +1646,15 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
+                        let pending_table_edit = self
+                            .active_tab()
+                            .is_some_and(|t| t.markdown_table_states.has_pending_edit());
                         let save_enabled = self
                             .active_doc()
                             .map(|d| {
                                 save_menu_enabled(
                                     true,
-                                    d.is_dirty(),
+                                    d.is_dirty() || pending_table_edit,
                                     d.save_in_progress(),
                                     d.path_gone,
                                 )
@@ -1529,7 +1675,7 @@ impl eframe::App for WhimApp {
                             save_resp
                         };
                         if save_resp.clicked() {
-                            self.trigger_save(&ctx);
+                            save_after_ui = true;
                             ui.close();
                         }
                         // Save As stays ENABLED while path_gone: the open handle
@@ -1543,13 +1689,14 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            self.trigger_save_as(&ctx);
+                            save_as_after_ui = true;
                             ui.close();
                         }
                         ui.separator();
                         if ui
                             .add(egui::Button::new("Quit").shortcut_text(quit_text))
                             .clicked()
+                            && self.commit_all_table_edits()
                         {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                         }
@@ -1558,12 +1705,19 @@ impl eframe::App for WhimApp {
                         let (can_undo, can_redo, can_copy, can_cut, can_select_all) = self
                             .active_doc()
                             .map(|d| {
+                                let read_only = d.showing_rendered();
+                                // Markdown tables are source-backed and undoable even
+                                // though the surrounding text remains read-only.
+                                let can_undo_text = !d.showing_table();
                                 (
-                                    d.undo.can_undo() && !d.frozen,
-                                    d.undo.can_redo() && !d.frozen,
-                                    !d.sel.is_empty() && !d.frozen,
-                                    d.mode == ViewMode::Text && !d.sel.is_empty() && !d.frozen,
-                                    !d.frozen,
+                                    d.undo.can_undo() && !d.frozen && can_undo_text,
+                                    d.undo.can_redo() && !d.frozen && can_undo_text,
+                                    !d.sel.is_empty() && !d.frozen && !read_only,
+                                    d.mode == ViewMode::Text
+                                        && !d.sel.is_empty()
+                                        && !d.frozen
+                                        && !read_only,
+                                    !d.frozen && !read_only,
                                 )
                             })
                             .unwrap_or((false, false, false, false, false));
@@ -1574,7 +1728,8 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.active_doc_mut()
+                            if self.commit_table_edit(self.active)
+                                && let Some(doc) = self.active_doc_mut()
                                 && doc.undo()
                             {
                                 let _ = doc
@@ -1590,7 +1745,8 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            if let Some(doc) = self.active_doc_mut()
+                            if self.commit_table_edit(self.active)
+                                && let Some(doc) = self.active_doc_mut()
                                 && doc.redo()
                             {
                                 let _ = doc
@@ -1641,16 +1797,20 @@ impl eframe::App for WhimApp {
                     });
                     ui.menu_button("View", |ui| {
                         let has_doc = self.active_doc().is_some();
-                        let (wrap_on, ln_on, hex_on) = self
+                        let (wrap_on, ln_on, hex_on, is_md, md_on, is_table, table_on) = self
                             .active_doc()
                             .map(|d| {
                                 (
                                     d.text_view.wrap,
                                     d.text_view.line_numbers,
                                     d.mode == ViewMode::Hex,
+                                    d.is_markdown(),
+                                    d.showing_markdown(),
+                                    d.is_tabular(),
+                                    d.showing_table(),
                                 )
                             })
-                            .unwrap_or((true, true, false));
+                            .unwrap_or((true, true, false, false, false, false, false));
                         let wrap_lbl = if wrap_on {
                             "\u{2713} Word wrap"
                         } else {
@@ -1658,7 +1818,7 @@ impl eframe::App for WhimApp {
                         };
                         if ui
                             .add_enabled(
-                                has_doc && !hex_on,
+                                has_doc && !hex_on && !md_on && !table_on,
                                 egui::Button::new(wrap_lbl).shortcut_text(wrap_text),
                             )
                             .clicked()
@@ -1674,11 +1834,63 @@ impl eframe::App for WhimApp {
                             "   Line numbers"
                         };
                         if ui
-                            .add_enabled(has_doc && !hex_on, egui::Button::new(ln_lbl))
+                            .add_enabled(
+                                has_doc && !hex_on && !md_on && !table_on,
+                                egui::Button::new(ln_lbl),
+                            )
                             .clicked()
                         {
                             if let Some(doc) = self.active_doc_mut() {
                                 doc.text_view.line_numbers = !doc.text_view.line_numbers;
+                            }
+                            ui.close();
+                        }
+                        let md_lbl = if md_on {
+                            "\u{2713} Rendered Markdown"
+                        } else {
+                            "   Rendered Markdown"
+                        };
+                        let md_resp = ui.add_enabled(
+                            has_doc && !hex_on && is_md && !self.copy_dialog.shown(),
+                            egui::Button::new(md_lbl).shortcut_text(markdown_text),
+                        );
+                        let md_resp = if is_md {
+                            md_resp
+                        } else {
+                            md_resp.on_disabled_hover_text("Only Markdown files can be rendered")
+                        };
+                        if md_resp.clicked() {
+                            self.toggle_markdown_active();
+                            ui.close();
+                        }
+                        let table_lbl = if table_on {
+                            "\u{2713} Rendered Table"
+                        } else {
+                            "   Rendered Table"
+                        };
+                        let is_parquet = self.active_doc().is_some_and(|doc| doc.is_parquet());
+                        let table_resp = ui.add_enabled(
+                            has_doc
+                                && !hex_on
+                                && is_table
+                                && !is_parquet
+                                && !self.copy_dialog.shown(),
+                            egui::Button::new(table_lbl),
+                        );
+                        let table_resp = if is_parquet {
+                            table_resp.on_disabled_hover_text(
+                                "Parquet files always open in the read-only table view",
+                            )
+                        } else if !is_table {
+                            table_resp.on_disabled_hover_text(
+                                "Only CSV, TSV and Parquet files can be shown as a table",
+                            )
+                        } else {
+                            table_resp
+                        };
+                        if table_resp.clicked() {
+                            if let Some(doc) = self.active_doc_mut() {
+                                doc.toggle_table();
                             }
                             ui.close();
                         }
@@ -1709,6 +1921,15 @@ impl eframe::App for WhimApp {
                         {
                             self.goto_visible = true;
                             self.goto_just_opened = true;
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Settings", |ui| {
+                        if ui
+                            .add(egui::Button::new("Markdown margins...").shortcut_text(settings_text))
+                            .clicked()
+                        {
+                            self.show_settings = true;
                             ui.close();
                         }
                     });
@@ -1828,7 +2049,7 @@ impl eframe::App for WhimApp {
                 self.activate(i);
             }
             if let Some(i) = close_idx {
-                self.request_close(&ctx, i);
+                close_after_ui = Some(i);
             }
         }
 
@@ -1894,9 +2115,9 @@ impl eframe::App for WhimApp {
         }
 
         // Binary-file banner (24 pt, D-10, HEX-05): never auto-switches.
-        let show_binary_banner = self
-            .active_doc()
-            .is_some_and(|d| d.binary && !d.binary_banner_dismissed && d.mode == ViewMode::Text);
+        let show_binary_banner = self.active_doc().is_some_and(|d| {
+            d.binary && !d.binary_banner_dismissed && d.mode == ViewMode::Text && !d.showing_table()
+        });
         if show_binary_banner {
             let mut switch_hex = false;
             let mut dismiss = false;
@@ -2016,7 +2237,9 @@ impl eframe::App for WhimApp {
                     1 => {
                         // Keep editing: rebase onto the new content, keeping the
                         // user's edits at their recorded offsets.
-                        if let Some(doc) = self.active_doc_mut() {
+                        if self.commit_table_edit(self.active)
+                            && let Some(doc) = self.active_doc_mut()
+                        {
                             let ctx_k = ctx.clone();
                             match doc.adopt_external(Box::new(move || ctx_k.request_repaint())) {
                                 Ok(()) => {
@@ -2042,43 +2265,55 @@ impl eframe::App for WhimApp {
         }
 
         // Status bar (24 pt, D-16): progress labels follow the active doc (05-02).
-        let (has_doc, line1, line_exact, col1, offset, len, encoding, eol, indexing_pct) =
-            if let Some(doc) = self.active_doc() {
-                let off = doc.current_top();
-                let (ln0, ex) = doc
-                    .index
-                    .line_of(&doc.buffer, off)
-                    .unwrap_or((0, Exactness::Estimated));
-                let pct = if doc.index_job.is_some() && !doc.index.is_complete() {
-                    Some(doc.index.progress_pct())
-                } else {
-                    None
-                };
-                let enc = doc.encoding.label();
-                (
-                    true,
-                    ln0.saturating_add(1),
-                    ex,
-                    1u64,
-                    off,
-                    doc.len(),
-                    enc,
-                    doc.eol,
-                    pct,
-                )
+        let (
+            has_doc,
+            show_position,
+            line1,
+            line_exact,
+            col1,
+            offset,
+            len,
+            encoding,
+            eol,
+            indexing_pct,
+        ) = if let Some(doc) = self.active_doc() {
+            let off = doc.current_top();
+            let (ln0, ex) = doc
+                .index
+                .line_of(&doc.buffer, off)
+                .unwrap_or((0, Exactness::Estimated));
+            let pct = if doc.index_job.is_some() && !doc.index.is_complete() {
+                Some(doc.index.progress_pct())
             } else {
-                (
-                    false,
-                    1,
-                    Exactness::Exact,
-                    1,
-                    0,
-                    0,
-                    "UTF-8",
-                    EolKind::Unknown,
-                    None,
-                )
+                None
             };
+            let enc = doc.encoding.label();
+            (
+                true,
+                !doc.showing_table(),
+                ln0.saturating_add(1),
+                ex,
+                1u64,
+                off,
+                doc.len(),
+                enc,
+                doc.eol,
+                pct,
+            )
+        } else {
+            (
+                false,
+                false,
+                1,
+                Exactness::Exact,
+                1,
+                0,
+                0,
+                "UTF-8",
+                EolKind::Unknown,
+                None,
+            )
+        };
 
         let copying_text = self.active_doc().and_then(|d| d.copying_label.as_deref());
         let saving_text = self.active_doc().and_then(|d| d.saving_label.as_deref());
@@ -2093,6 +2328,7 @@ impl eframe::App for WhimApp {
             .show(ui, |ui| {
                 let scx = StatusCtx {
                     has_doc,
+                    show_position,
                     line1,
                     line_exact,
                     col1,
@@ -2198,12 +2434,15 @@ impl eframe::App for WhimApp {
             }
             if let Some(enc) = def {
                 self.encoding_menu_open = false;
-                Config {
-                    default_encoding: Some(enc.label().to_owned()),
+                self.config.default_encoding = Some(enc.label().to_owned());
+                match self.config.save() {
+                    Ok(()) => self
+                        .status
+                        .show(format!("Default encoding set to {}", enc.label()), None),
+                    Err(e) => self
+                        .status
+                        .show_error(format!("Could not save settings: {e}")),
                 }
-                .save();
-                self.status
-                    .show(format!("Default encoding set to {}", enc.label()), None);
             }
         }
 
@@ -2242,11 +2481,23 @@ impl eframe::App for WhimApp {
         }
 
         // Central panel: TextView / HexView / error / empty state.
-        let keys_blocked = self.show_about || self.goto_visible || self.copy_dialog.shown();
+        let keys_blocked =
+            self.show_settings || self.show_about || self.goto_visible || self.copy_dialog.shown();
+        let markdown_margins = markdown::MarkdownMargins {
+            horizontal: self.config.markdown_margin_h,
+            vertical: self.config.markdown_margin_v,
+        };
         let mut view_error: Option<String> = None;
         let mut font_notice: Option<&'static str> = None;
         let mut text_edits: Vec<TextEditIntent> = Vec::new();
         let mut hex_edits: Vec<HexEditIntent> = Vec::new();
+        let mut table_action: Option<markdown::TableAction> = None;
+        let active_tab_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let mut table_states = self
+            .tabs
+            .get_mut(self.active)
+            .map(|tab| std::mem::take(&mut tab.markdown_table_states))
+            .unwrap_or_default();
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -2254,21 +2505,61 @@ impl eframe::App for WhimApp {
                 if let Some(doc) = self.active_doc_mut() {
                     match doc.mode {
                         ViewMode::Text => {
-                            let cx = TextViewCtx {
-                                source: &doc.buffer,
-                                index: &doc.index,
-                                frozen: doc.frozen,
-                                keys_blocked,
-                                encoding: doc.encoding,
-                            };
-                            let out = doc.text_view.show(ui, &cx, &mut doc.sel);
-                            if let Some(err) = out.error {
-                                view_error = Some(err.to_string());
+                            if doc.showing_table() {
+                                let notify = {
+                                    let ctx = ctx.clone();
+                                    Box::new(move || ctx.request_repaint())
+                                };
+                                if let Err(e) = doc.ensure_table(notify) {
+                                    view_error = Some(e.to_string());
+                                } else if let (Some(table), Some(kind)) =
+                                    (doc.table(), doc.table_kind())
+                                {
+                                    table::show(
+                                        ui,
+                                        table,
+                                        active_tab_id.unwrap_or(doc.generation),
+                                        kind,
+                                    );
+                                } else if doc.table_loading()
+                                    && let Some(kind) = doc.table_kind()
+                                {
+                                    table::show_loading(ui, kind);
+                                }
+                            } else if doc.showing_markdown() {
+                                if let Err(e) = doc.ensure_markdown() {
+                                    view_error = Some(e.to_string());
+                                } else if let Some(md) = doc.markdown() {
+                                    let allow_table_editing = doc.can_edit_markdown_tables()
+                                        && !doc.frozen
+                                        && !doc.save_in_progress();
+                                    table_action = markdown::show_with_table_editing(
+                                        ui,
+                                        md,
+                                        active_tab_id.unwrap_or(doc.generation),
+                                        &mut table_states,
+                                        doc.buffer.version(),
+                                        markdown_margins,
+                                        allow_table_editing,
+                                    );
+                                }
+                            } else {
+                                let cx = TextViewCtx {
+                                    source: &doc.buffer,
+                                    index: &doc.index,
+                                    frozen: doc.frozen,
+                                    keys_blocked,
+                                    encoding: doc.encoding,
+                                };
+                                let out = doc.text_view.show(ui, &cx, &mut doc.sel);
+                                if let Some(err) = out.error {
+                                    view_error = Some(err.to_string());
+                                }
+                                if let Some(n) = out.notice {
+                                    font_notice = Some(n);
+                                }
+                                text_edits = out.edits;
                             }
-                            if let Some(n) = out.notice {
-                                font_notice = Some(n);
-                            }
-                            text_edits = out.edits;
                         }
                         ViewMode::Hex => {
                             doc.hex_view.frozen = doc.frozen;
@@ -2307,12 +2598,32 @@ impl eframe::App for WhimApp {
                 }
             });
 
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.markdown_table_states = table_states;
+        }
+
         // Edits collected while a save is in flight are dropped, not applied: the
         // save re-bases the buffer onto the saved file on success, so post-snapshot
         // edits could not survive it anyway (the save is cancellable via Esc).
         if self.active_doc().is_some_and(Doc::save_in_progress) {
             text_edits.clear();
             hex_edits.clear();
+            table_action = None;
+        }
+
+        if let Some(action) = table_action {
+            let mut table_error = None;
+            if let Some(doc) = self.active_doc_mut()
+                && let Err(e) = doc.apply_markdown_table(action.source, &action.markdown)
+            {
+                table_error = Some(e.to_string());
+            }
+            if let Some(error) = table_error {
+                self.status.show_error(error);
+            }
+            // The source changed; repaint even without another input event so the
+            // re-parsed table appears immediately.
+            ctx.request_repaint();
         }
 
         if !text_edits.is_empty() {
@@ -2336,6 +2647,23 @@ impl eframe::App for WhimApp {
             }
             self.status.show_error(err);
         }
+
+        // Deferred so this frame's text/table edits are included in the snapshot.
+        if save_as_after_ui {
+            self.trigger_save_as(&ctx);
+        } else if save_after_ui {
+            self.trigger_save(&ctx);
+        }
+        if let Some(index) = close_after_ui {
+            self.request_close(&ctx, index);
+        }
+        // The window close button must not discard a typed table cell. This is
+        // checked after the central panel so a cell edit from this frame is in
+        // the editor state; a failed rewrite cancels the close.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.commit_all_table_edits() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+
         if let Some(n) = font_notice {
             self.status.show(n, Some(NOTICE_TTL));
             ctx.request_repaint_after(NOTICE_TTL);
@@ -2410,12 +2738,22 @@ impl eframe::App for WhimApp {
                 if let Some(doc) = self.active_doc_mut()
                     && let Ok(resolved) = goto::resolve(target, &doc.buffer, &doc.index)
                 {
-                    match doc.mode {
-                        ViewMode::Text => {
-                            let _ = doc.text_view.jump_to(&doc.buffer, resolved.offset);
+                    doc.markdown_rendered = false;
+                    if doc.showing_table() && doc.is_parquet() {
+                        // Parquet has no editable source view; jump to the byte in Hex instead.
+                        doc.mode = ViewMode::Hex;
+                        doc.hex_view.jump_to(resolved.offset);
+                    } else {
+                        if !doc.is_parquet() {
+                            doc.table_rendered = false;
                         }
-                        ViewMode::Hex => {
-                            doc.hex_view.jump_to(resolved.offset);
+                        match doc.mode {
+                            ViewMode::Text => {
+                                let _ = doc.text_view.jump_to(&doc.buffer, resolved.offset);
+                            }
+                            ViewMode::Hex => {
+                                doc.hex_view.jump_to(resolved.offset);
+                            }
                         }
                     }
                     // Q8: if line jump happened before indexing completed, auto-re-anchor on Done.
@@ -2441,25 +2779,135 @@ impl eframe::App for WhimApp {
                 match op {
                     PendingClipboardOp::Copy(kind) => self.start_copy(&ctx, kind, None),
                     PendingClipboardOp::Cut(range) => {
-                        self.start_copy(&ctx, CopyKind::Text, Some(range))
+                        if !self.active_doc().is_some_and(|doc| doc.showing_rendered()) {
+                            self.start_copy(&ctx, CopyKind::Text, Some(range));
+                        }
                     }
                     PendingClipboardOp::Paste(text) => {
                         if let Some(doc) = self.active_doc_mut() {
-                            let range = doc.sel.range();
-                            if let Err(e) =
-                                doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false)
-                            {
-                                doc.frozen = true;
-                                self.status.show_error(e.to_string());
+                            if doc.showing_rendered() {
+                                self.status.show(
+                                    "Rendered view is read-only; switch to Source to edit.",
+                                    Some(NOTICE_TTL),
+                                );
                             } else {
-                                let _ = doc
-                                    .text_view
-                                    .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                                let range = doc.sel.range();
+                                if let Err(e) =
+                                    doc.apply_edit(range, text.as_bytes(), EditOrigin::Text, false)
+                                {
+                                    doc.frozen = true;
+                                    self.status.show_error(e.to_string());
+                                } else {
+                                    let _ = doc
+                                        .text_view
+                                        .ensure_caret_visible(&doc.buffer, doc.sel.head);
+                                }
                             }
                         }
                     }
                 }
             }
+        }
+
+        // Settings dialog. Margins update the preview immediately and are
+        // persisted as they change.
+        if self.show_settings {
+            // Modal scrim: settings floats over the editor, and clicks cannot
+            // reach the tab strip or menu behind it.
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("settings_scrim"))
+                .order(egui::Order::Middle)
+                .fixed_pos(screen.min)
+                .show(&ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(rect, 0.0, theme::OVERLAY_SCRIM);
+                });
+            let mut open = true;
+            let mut horizontal = self.config.markdown_margin_h;
+            let mut vertical = self.config.markdown_margin_v;
+            let mut changed = false;
+            let mut close = false;
+            egui::Window::new("Settings")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(360.0)
+                .order(egui::Order::Foreground)
+                .show(&ctx, |ui| {
+                    ui.heading("Markdown preview");
+                    ui.label(
+                        RichText::new("Margins around rendered Markdown, in logical pixels.")
+                            .size(12.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Horizontal margin");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut horizontal)
+                                    .range(0..=MAX_MARKDOWN_MARGIN)
+                                    .speed(1)
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut horizontal, 0..=MAX_MARKDOWN_MARGIN)
+                                .show_value(false),
+                        )
+                        .changed();
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Vertical margin");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut vertical)
+                                    .range(0..=MAX_MARKDOWN_MARGIN)
+                                    .speed(1)
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut vertical, 0..=MAX_MARKDOWN_MARGIN)
+                                .show_value(false),
+                        )
+                        .changed();
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Changes save automatically.")
+                            .size(11.0)
+                            .color(theme::MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Restore defaults").clicked() {
+                            horizontal = DEFAULT_MARKDOWN_MARGIN_H;
+                            vertical = DEFAULT_MARKDOWN_MARGIN_V;
+                            changed = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if close {
+                open = false;
+            }
+            if changed {
+                self.config.markdown_margin_h = horizontal;
+                self.config.markdown_margin_v = vertical;
+                // Persist immediately so quitting with the dialog still open
+                // cannot lose a margin change.
+                if let Err(e) = self.config.save() {
+                    self.status
+                        .show_error(format!("Could not save settings: {e}"));
+                }
+            }
+            self.show_settings = open;
         }
 
         // About dialog.
@@ -2485,13 +2933,104 @@ impl eframe::App for WhimApp {
 mod tests {
     use super::*;
     use crate::bench::StartupClock;
+    use crate::lineindex::{NewlineScan, spawn_indexer};
     use crate::open::open_blocking;
+    use crate::source::{SourceError, TextSource};
     use crate::testutil::TempDir;
     use std::sync::mpsc;
     use std::time::Instant;
 
     fn test_app() -> WhimApp {
         WhimApp::bare(StartupClock::new(Instant::now(), false), false)
+    }
+
+    struct BlockingIndexSource {
+        len: u64,
+        gate: std::sync::Mutex<Option<mpsc::Receiver<()>>>,
+    }
+
+    impl TextSource for BlockingIndexSource {
+        fn len(&self) -> u64 {
+            self.len
+        }
+
+        fn version(&self) -> u64 {
+            0
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+            if start.saturating_add(buf.len() as u64) > self.len {
+                return Err(SourceError::Changed);
+            }
+            if let Some(rx) = self.gate.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+            buf.fill(b'a');
+            Ok(())
+        }
+    }
+
+    fn activity_after_input(raw: egui::RawInput) -> u64 {
+        let mut app = test_app();
+        app.add_tab();
+        let (gate_tx, gate_rx) = mpsc::channel();
+        let job = spawn_indexer(
+            1,
+            Box::new(BlockingIndexSource {
+                len: 8 * 1024 * 1024,
+                gate: std::sync::Mutex::new(Some(gate_rx)),
+            }),
+            Box::new(|| {}),
+            NewlineScan::Bytes,
+        );
+        app.tabs[0].doc.as_mut().expect("tab doc").index_job = Some(job);
+
+        let ctx = egui::Context::default();
+        ctx.begin_pass(raw);
+        app.drain_workers(&ctx);
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+
+        let activity = app.tabs[0]
+            .doc
+            .as_ref()
+            .and_then(|d| d.index_job.as_ref())
+            .expect("index job")
+            .activity_count();
+        gate_tx.send(()).unwrap();
+        activity
+    }
+
+    #[test]
+    fn typing_marks_the_active_indexer() {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("x".into()));
+        assert_eq!(activity_after_input(raw), 1);
+    }
+
+    #[test]
+    fn pointer_down_marks_the_active_indexer() {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        });
+        assert_eq!(activity_after_input(raw), 1);
+    }
+
+    #[test]
+    fn scroll_marks_the_active_indexer() {
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 10.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::default(),
+        });
+        assert_eq!(activity_after_input(raw), 1);
     }
 
     #[test]
@@ -2518,6 +3057,115 @@ mod tests {
             app.add_tab();
         }
         assert_eq!(app.tabs.len(), 62);
+    }
+
+    #[test]
+    fn pending_table_cell_edit_is_committed_by_tab_commands() {
+        let mut app = test_app();
+        app.add_tab();
+        let doc = app.active_doc_mut().expect("tab doc");
+        doc.journal_broken = true;
+        doc.name = "notes.md".to_owned();
+        doc.apply_edit(
+            0..0,
+            b"# T\n\n| A |\n| --- |\n| 1 |\n",
+            EditOrigin::Text,
+            false,
+        )
+        .unwrap();
+        doc.toggle_markdown();
+        doc.ensure_markdown().unwrap();
+        let table_index = doc
+            .markdown()
+            .unwrap()
+            .blocks
+            .iter()
+            .position(|block| matches!(block.kind, markdown::BlockKind::Table { .. }))
+            .expect("table block");
+        let version = doc.buffer.version();
+        app.tabs[0]
+            .markdown_table_states
+            .set_pending_for_test(table_index, version, "19", "1");
+
+        assert!(app.commit_table_edit(0));
+        let doc = app.active_doc().expect("tab doc");
+        let bytes = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("| 19 |"),
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert!(doc.is_dirty());
+    }
+
+    #[test]
+    fn rendered_markdown_rejects_paste_and_cut() {
+        let mut app = test_app();
+        app.add_tab();
+        let doc = app.active_doc_mut().expect("tab doc");
+        doc.journal_broken = true;
+        doc.name = "notes.md".to_owned();
+        doc.apply_edit(0..0, b"# Title\n", EditOrigin::Text, false)
+            .unwrap();
+        doc.toggle_markdown();
+        assert!(doc.showing_markdown());
+        doc.sel = Selection { anchor: 0, head: 3 };
+        let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+
+        app.trigger_paste("x".to_owned());
+        assert_eq!(
+            read_clamped(
+                &app.active_doc().unwrap().buffer,
+                0,
+                app.active_doc().unwrap().len() as usize
+            )
+            .unwrap(),
+            before
+        );
+
+        let ctx = egui::Context::default();
+        app.trigger_copy(&ctx);
+        assert!(app.active_doc().unwrap().copy_job.is_none());
+        app.trigger_cut(&ctx);
+        let doc = app.active_doc().unwrap();
+        assert!(doc.copy_job.is_none());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn rendered_table_rejects_paste_and_cut() {
+        let mut app = test_app();
+        app.add_tab();
+        let doc = app.active_doc_mut().expect("tab doc");
+        doc.journal_broken = true;
+        doc.name = "data.csv".to_owned();
+        doc.table_rendered = true;
+        doc.apply_edit(0..0, b"name,value\nalpha,1\n", EditOrigin::Text, false)
+            .unwrap();
+        assert!(doc.showing_table());
+        doc.sel = Selection { anchor: 0, head: 4 };
+        let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+
+        app.trigger_paste("x".to_owned());
+        let doc = app.active_doc().unwrap();
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
+
+        let ctx = egui::Context::default();
+        app.trigger_copy(&ctx);
+        assert!(app.active_doc().unwrap().copy_job.is_none());
+        app.trigger_cut(&ctx);
+        let doc = app.active_doc().unwrap();
+        assert!(doc.copy_job.is_none());
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -2592,6 +3240,7 @@ mod tests {
                 generation: 7,
                 rx,
             }),
+            markdown_table_states: markdown::TableUiStates::default(),
         });
         app.next_tab_id += 1;
         app.active = 0;
@@ -2650,6 +3299,7 @@ mod tests {
             id: 42,
             doc: Some(Doc::new_empty(app.open_gen)),
             pending_open: None,
+            markdown_table_states: markdown::TableUiStates::default(),
         });
         app.close_prompt = Some(ClosePrompt::Asking { tab: 42, rx });
         app.replay_tab = Some(42);
@@ -2719,6 +3369,7 @@ mod tests {
             id: app.next_tab_id,
             doc: Some(doc),
             pending_open: None,
+            markdown_table_states: markdown::TableUiStates::default(),
         });
         app.next_tab_id += 1;
         app.active = 0;
@@ -2769,6 +3420,7 @@ mod tests {
             id: 7,
             doc: Some(Doc::new_empty(app.open_gen)),
             pending_open: None,
+            markdown_table_states: markdown::TableUiStates::default(),
         });
         app.reload_prompt = Some(ReloadPrompt { tab: 7, rx: rx1 });
         app.pending_reload = Some(PendingReload {

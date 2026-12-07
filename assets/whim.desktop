@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Whim
+GenericName=Text Editor
+Comment=Open and edit files of any size
+Exec=whim %F
+Icon=whim
+Terminal=false
+Categories=Utility;TextEditor;
+MimeType=text/plain;text/markdown;application/json;
+StartupNotify=true
+StartupWMClass=whim

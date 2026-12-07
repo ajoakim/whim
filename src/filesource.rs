@@ -203,10 +203,38 @@ impl FileSource {
 fn open_for_scan(path: &Path) -> std::io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-    std::fs::OpenOptions::new()
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-        .open(path)
+        .open(path)?;
+    let _ = set_scan_io_priority(&file);
+    Ok(file)
+}
+
+/// Marks a scan handle as very-low-priority I/O. Best effort: drivers and some
+/// filesystems may ignore the hint, in which case normal priority remains.
+#[cfg(windows)]
+fn set_scan_io_priority(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_IO_PRIORITY_HINT_INFO, FileIoPriorityHintInfo, IoPriorityHintVeryLow,
+        SetFileInformationByHandle,
+    };
+    // The API requires an 8-byte-aligned buffer even though the payload is 4 bytes.
+    #[repr(C, align(8))]
+    struct AlignedHint(FILE_IO_PRIORITY_HINT_INFO);
+    let hint = AlignedHint(FILE_IO_PRIORITY_HINT_INFO {
+        PriorityHint: IoPriorityHintVeryLow,
+    });
+    // SAFETY: `file` is a valid read handle and `hint` is correctly aligned.
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as _,
+            FileIoPriorityHintInfo,
+            &hint as *const _ as *const core::ffi::c_void,
+            core::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+        ) != 0
+    }
 }
 
 #[cfg(not(windows))]
@@ -425,6 +453,21 @@ mod tests {
         src.read_range(0, &mut buf).unwrap();
         assert_eq!(buf, data);
         assert_eq!(src.cached_blocks(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scan_handle_uses_very_low_io_priority() {
+        let dir = TempDir::new();
+        let path = dir.file("scan.txt", b"scan me");
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(
+            set_scan_io_priority(&file),
+            "the Windows I/O priority hint was rejected"
+        );
+        // The scan-handle constructor must still succeed and set the same hint.
+        let scan = open_for_scan(&path).unwrap();
+        assert!(set_scan_io_priority(&scan));
     }
 
     #[test]

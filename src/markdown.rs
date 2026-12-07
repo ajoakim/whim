@@ -1,0 +1,3573 @@
+//! Safe, bounded Markdown rendering (VIEW-01/02, Phase 7).
+//!
+//! The parser builds a small display model once per document version; the view layer paints
+//! that model with egui. The document reads only a fixed byte prefix, raw HTML is displayed as
+//! inert text, images are reduced to alt text (no network or filesystem access), and only
+//! http(s)/mailto links are clickable. Mermaid fenced blocks render natively through
+//! `egui-mermaid` (no webview or JavaScript); unsupported diagrams fall back to their source.
+
+use crate::config::{DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V};
+use crate::theme;
+use eframe::egui::{self, RichText, Ui};
+use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
+use std::sync::Arc;
+
+/// Fixed prefix of a Markdown document that is rendered. The rest stays on disk.
+pub const RENDER_CAP: usize = 1024 * 1024;
+
+/// Hard bounds on the display model. The byte cap bounds input; these bound the number of
+/// egui widgets a hostile or pathological document can create from that input.
+pub const MAX_BLOCKS: usize = 4_000;
+pub const MAX_SPANS: usize = 20_000;
+pub const MAX_TABLE_CELLS: usize = 8_000;
+const MAX_SPAN_BYTES: usize = 32 * 1024;
+const MAX_CODE_BYTES: usize = 128 * 1024;
+const MAX_LINK_BYTES: usize = 8 * 1024;
+/// Mermaid source is parsed before painting; keep diagrams bounded even when the
+/// enclosing code block is much larger.
+const MAX_MERMAID_BYTES: usize = 32 * 1024;
+const MERMAID_MAX_VIEWPORT_HEIGHT: f32 = 520.0;
+const MERMAID_MIN_VIEWPORT_HEIGHT: f32 = 140.0;
+const MERMAID_MIN_ZOOM: f32 = 0.5;
+const MERMAID_MAX_ZOOM: f32 = 8.0;
+/// The smallest effective diagram scale shown by default. Wider diagrams open
+/// panned at this scale instead of shrinking their labels below it.
+const MERMAID_MIN_READABLE: f32 = 0.8;
+/// Keep at least this much usable text width even in a very narrow window.
+const MIN_CONTENT_WIDTH: f32 = 120.0;
+
+/// Padding around rendered Markdown content, in logical pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkdownMargins {
+    pub horizontal: u32,
+    pub vertical: u32,
+}
+
+impl Default for MarkdownMargins {
+    fn default() -> Self {
+        Self {
+            horizontal: DEFAULT_MARKDOWN_MARGIN_H,
+            vertical: DEFAULT_MARKDOWN_MARGIN_V,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+    pub strike: bool,
+    pub html: bool,
+    pub link: Option<Arc<str>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableAlignment {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+impl From<Alignment> for TableAlignment {
+    fn from(alignment: Alignment) -> Self {
+        match alignment {
+            Alignment::None => Self::None,
+            Alignment::Left => Self::Left,
+            Alignment::Center => Self::Center,
+            Alignment::Right => Self::Right,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BlockKind {
+    Heading {
+        level: u8,
+        spans: Vec<Span>,
+    },
+    Paragraph(Vec<Span>),
+    ListItem {
+        depth: usize,
+        marker: String,
+        spans: Vec<Span>,
+    },
+    Code {
+        lang: Option<String>,
+        text: String,
+    },
+    Rule,
+    Table {
+        head: Vec<Vec<Span>>,
+        rows: Vec<Vec<Vec<Span>>>,
+        align: Vec<TableAlignment>,
+        /// Byte range of the complete pipe table in the parsed prefix. `None` when the
+        /// table was cut off by the render cap or a model budget and cannot be edited safely.
+        source: Option<Range<usize>>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub quote: usize,
+    /// List nesting to indent continuation content (paragraphs, code, tables) under its item.
+    pub indent: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkdownDoc {
+    pub blocks: Vec<Block>,
+    pub truncated: bool,
+}
+
+/// A source-backed rewrite requested by the table controls. `markdown` uses `\n`
+/// line endings and replaces exactly `source` in the rendered Markdown prefix.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableAction {
+    pub source: Range<usize>,
+    pub markdown: String,
+}
+
+/// Serializes a table back to GitHub-flavored Markdown. This is used after a
+/// structural edit or a cell edit; untouched inline styling is preserved.
+pub fn table_markdown(
+    head: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    align: &[TableAlignment],
+) -> String {
+    let columns = head
+        .len()
+        .max(align.len())
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
+    let mut out = String::new();
+    push_table_row(&mut out, head, columns);
+    out.push('|');
+    for column in 0..columns {
+        out.push_str(
+            match align.get(column).copied().unwrap_or(TableAlignment::None) {
+                TableAlignment::None => " --- |",
+                TableAlignment::Left => ":--- |",
+                TableAlignment::Center => ":---: |",
+                TableAlignment::Right => " ---: |",
+            },
+        );
+    }
+    out.push('\n');
+    for row in rows {
+        push_table_row(&mut out, row, columns);
+    }
+    out
+}
+
+fn push_table_row(out: &mut String, cells: &[Vec<Span>], columns: usize) {
+    out.push('|');
+    for column in 0..columns {
+        out.push(' ');
+        if let Some(spans) = cells.get(column) {
+            for span in spans {
+                out.push_str(&span_markdown(span));
+            }
+        }
+        out.push_str(" |");
+    }
+    out.push('\n');
+}
+
+fn span_markdown(span: &Span) -> String {
+    if span.text.is_empty() {
+        return String::new();
+    }
+    let mut text = if span.html {
+        span.text.replace('|', "&#124;").replace(['\r', '\n'], " ")
+    } else if span.code {
+        code_span(&escape_code_text(&span.text))
+    } else {
+        escape_table_text(&span.text)
+    };
+    if span.bold {
+        text = format!("**{text}**");
+    }
+    if span.italic {
+        text = format!("*{text}*");
+    }
+    if span.strike {
+        text = format!("~~{text}~~");
+    }
+    if let Some(url) = &span.link {
+        let destination = link_destination(url);
+        text = format!("[{text}]({destination})");
+    }
+    text
+}
+
+fn link_destination(url: &str) -> String {
+    let mut destination = url.replace('|', "%7C").replace(['\r', '\n'], "");
+    if destination
+        .chars()
+        .any(|ch| ch.is_whitespace() || matches!(ch, '(' | ')' | '<' | '>'))
+    {
+        destination = format!("<{}>", destination.replace('<', "%3C").replace('>', "%3E"));
+    }
+    destination
+}
+
+fn escape_table_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '*' => out.push_str("\\*"),
+            '_' => out.push_str("\\_"),
+            '`' => out.push_str("\\`"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '~' => out.push_str("\\~"),
+            '\r' | '\n' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn escape_code_text(text: &str) -> String {
+    text.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn code_span(text: &str) -> String {
+    let mut longest = 0usize;
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    let ticks = "`".repeat(longest + 1);
+    let needs_pad = text.starts_with('`') || text.ends_with('`');
+    if needs_pad {
+        format!("{ticks} {text} {ticks}")
+    } else {
+        format!("{ticks}{text}{ticks}")
+    }
+}
+
+/// Only these schemes may become clickable. Relative/anchor/file/data/javascript links are
+/// displayed as text so an untrusted document cannot launch a local target.
+pub fn safe_link(url: &str) -> bool {
+    let text = url.trim();
+    if text.len() > MAX_LINK_BYTES || text.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("mailto:") {
+        r
+    } else {
+        return false;
+    };
+    !rest.is_empty()
+}
+
+pub fn parse(markdown: &str, truncated: bool) -> MarkdownDoc {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    let mut b = Builder::new();
+    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        if b.limit_hit {
+            break;
+        }
+        b.event(event, range);
+    }
+    b.finish(truncated)
+}
+
+enum Pending {
+    Paragraph,
+    Heading(u8),
+    ListItem { depth: usize, marker: String },
+}
+
+struct CodeState {
+    lang: Option<String>,
+    text: String,
+}
+
+struct TableState {
+    head: Vec<Vec<Span>>,
+    rows: Vec<Vec<Vec<Span>>>,
+    current_row: Vec<Vec<Span>>,
+    cells: usize,
+    align: Vec<TableAlignment>,
+    source: Range<usize>,
+    complete: bool,
+    truncated: bool,
+}
+
+struct ListState {
+    next: u64,
+    ordered: bool,
+}
+
+struct Builder {
+    blocks: Vec<Block>,
+    inline: Vec<Span>,
+    pending: Option<Pending>,
+    quote: usize,
+    lists: Vec<ListState>,
+    code: Option<CodeState>,
+    table: Option<TableState>,
+    emphasis: usize,
+    strong: usize,
+    strike: usize,
+    links: Vec<Option<Arc<str>>>,
+    image_alt: Option<String>,
+    item_depths: Vec<usize>,
+    spans: usize,
+    limit_hit: bool,
+}
+
+impl Builder {
+    fn new() -> Self {
+        Self {
+            blocks: Vec::new(),
+            inline: Vec::new(),
+            pending: None,
+            quote: 0,
+            lists: Vec::new(),
+            code: None,
+            table: None,
+            emphasis: 0,
+            strong: 0,
+            strike: 0,
+            links: Vec::new(),
+            image_alt: None,
+            item_depths: Vec::new(),
+            spans: 0,
+            limit_hit: false,
+        }
+    }
+
+    fn finish(mut self, truncated: bool) -> MarkdownDoc {
+        self.flush();
+        if let Some(code) = self.code.take()
+            && !code.text.is_empty()
+        {
+            self.push_block(BlockKind::Code {
+                lang: code.lang,
+                text: code.text,
+            });
+        }
+        if let Some(mut table) = self.table.take() {
+            if table.head.is_empty() && !table.current_row.is_empty() {
+                table.head = std::mem::take(&mut table.current_row);
+            }
+            if !table.head.is_empty() || !table.rows.is_empty() {
+                self.push_block(BlockKind::Table {
+                    head: table.head,
+                    rows: table.rows,
+                    align: table.align,
+                    source: (table.complete && !table.truncated && !self.limit_hit)
+                        .then_some(table.source),
+                });
+            }
+        }
+        MarkdownDoc {
+            blocks: self.blocks,
+            truncated: truncated || self.limit_hit,
+        }
+    }
+
+    fn current_link(&self) -> Option<Arc<str>> {
+        self.links.last().cloned().flatten()
+    }
+
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let link = self.current_link();
+        let span = Span {
+            text: text.to_owned(),
+            bold: self.strong > 0,
+            italic: self.emphasis > 0,
+            code: false,
+            strike: self.strike > 0,
+            html: false,
+            link,
+        };
+        self.push_span(span);
+    }
+
+    fn push_code(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let span = Span {
+            text: text.to_owned(),
+            bold: self.strong > 0,
+            italic: self.emphasis > 0,
+            code: true,
+            strike: self.strike > 0,
+            html: false,
+            link: self.current_link(),
+        };
+        self.push_span(span);
+    }
+
+    fn push_html(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let span = Span {
+            text: text.to_owned(),
+            bold: false,
+            italic: false,
+            code: false,
+            strike: false,
+            html: true,
+            link: None,
+        };
+        self.push_span(span);
+    }
+
+    fn push_span(&mut self, mut span: Span) {
+        if let Some(alt) = &mut self.image_alt {
+            if alt.len() < MAX_SPAN_BYTES {
+                alt.push_str(&span.text);
+            } else {
+                self.limit_hit = true;
+            }
+            return;
+        }
+        if span.text.len() > MAX_SPAN_BYTES {
+            let text = std::mem::take(&mut span.text);
+            let mut start = 0;
+            while start < text.len() {
+                let mut end = (start + MAX_SPAN_BYTES).min(text.len());
+                while end > start && !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let mut chunk = span.clone();
+                chunk.text = text[start..end].to_owned();
+                self.push_span_chunk(chunk);
+                start = end;
+            }
+            return;
+        }
+        self.push_span_chunk(span);
+    }
+
+    fn push_span_chunk(&mut self, span: Span) {
+        if let Some(last) = self.inline.last_mut()
+            && last.bold == span.bold
+            && last.italic == span.italic
+            && last.code == span.code
+            && last.strike == span.strike
+            && last.html == span.html
+            && last.link == span.link
+            && last.text.len() + span.text.len() <= MAX_SPAN_BYTES
+        {
+            last.text.push_str(&span.text);
+            return;
+        }
+        if self.spans >= MAX_SPANS {
+            self.limit_hit = true;
+            return;
+        }
+        self.spans += 1;
+        self.inline.push(span);
+    }
+
+    fn push_code_text(&mut self, text: &str) {
+        let Some(code) = &mut self.code else {
+            return;
+        };
+        let start = code.text.len();
+        let mut take = text.len().min(MAX_CODE_BYTES.saturating_sub(start));
+        while take > 0 && !text.is_char_boundary(take) {
+            take -= 1;
+        }
+        code.text.push_str(&text[..take]);
+        if take < text.len() {
+            self.limit_hit = true;
+        }
+    }
+
+    fn push_block(&mut self, kind: BlockKind) {
+        if self.blocks.len() >= MAX_BLOCKS {
+            self.limit_hit = true;
+            return;
+        }
+        let indent = if matches!(kind, BlockKind::ListItem { .. }) {
+            0
+        } else {
+            self.item_depths.last().map_or(0, |depth| depth + 1)
+        };
+        self.blocks.push(Block {
+            kind,
+            quote: self.quote,
+            indent,
+        });
+    }
+
+    fn ensure_inline_target(&mut self) {
+        if self.pending.is_none() && self.code.is_none() && self.table.is_none() {
+            self.pending = Some(Pending::Paragraph);
+        }
+    }
+
+    fn flush(&mut self) {
+        let Some(pending) = self.pending.take() else {
+            self.inline.clear();
+            return;
+        };
+        let spans = std::mem::take(&mut self.inline);
+        match pending {
+            Pending::Paragraph => {
+                if !spans.is_empty() {
+                    self.push_block(BlockKind::Paragraph(spans));
+                }
+            }
+            Pending::Heading(level) => {
+                if !spans.is_empty() {
+                    self.push_block(BlockKind::Heading { level, spans });
+                }
+            }
+            Pending::ListItem { depth, marker } => {
+                self.push_block(BlockKind::ListItem {
+                    depth,
+                    marker,
+                    spans,
+                });
+            }
+        }
+    }
+
+    fn event(&mut self, event: Event<'_>, range: Range<usize>) {
+        match event {
+            Event::Start(tag) => self.start(tag, &range),
+            Event::End(tag) => self.end(tag),
+            Event::Text(text) => {
+                if self.image_alt.is_some() {
+                    if let Some(alt) = &mut self.image_alt {
+                        alt.push_str(text.as_ref());
+                    }
+                    return;
+                }
+                if self.code.is_some() {
+                    self.push_code_text(text.as_ref());
+                    return;
+                }
+                if self.table.is_some() {
+                    self.push_text(text.as_ref());
+                    return;
+                }
+                self.ensure_inline_target();
+                self.push_text(text.as_ref());
+            }
+            Event::Code(text) => {
+                if self.image_alt.is_some() {
+                    if let Some(alt) = &mut self.image_alt {
+                        alt.push_str(text.as_ref());
+                    }
+                    return;
+                }
+                self.ensure_inline_target();
+                self.push_code(text.as_ref());
+            }
+            Event::Html(text) | Event::InlineHtml(text) => {
+                if self.code.is_some() {
+                    self.push_code_text(text.as_ref());
+                } else {
+                    self.ensure_inline_target();
+                    self.push_html(text.as_ref());
+                }
+            }
+            Event::SoftBreak => {
+                if self.code.is_some() {
+                    self.push_code_text(" ");
+                } else {
+                    self.ensure_inline_target();
+                    self.push_text(" ");
+                }
+            }
+            Event::HardBreak => {
+                if self.code.is_some() {
+                    self.push_code_text("\n");
+                } else {
+                    self.ensure_inline_target();
+                    self.push_text("\n");
+                }
+            }
+            Event::Rule => {
+                self.flush();
+                self.push_block(BlockKind::Rule);
+            }
+            Event::TaskListMarker(checked) => {
+                self.ensure_inline_target();
+                self.push_text(if checked { "\u{2611} " } else { "\u{2610} " });
+            }
+            Event::FootnoteReference(name) => {
+                self.ensure_inline_target();
+                self.push_text(&format!("[^{name}]"));
+            }
+            _ => {}
+        }
+    }
+
+    fn start(&mut self, tag: Tag<'_>, range: &Range<usize>) {
+        match tag {
+            Tag::Paragraph => {
+                if self.pending.is_none() {
+                    self.pending = Some(Pending::Paragraph);
+                }
+            }
+            Tag::Heading { level, .. } => {
+                self.flush();
+                self.pending = Some(Pending::Heading(level as u8));
+            }
+            Tag::BlockQuote(_) => {
+                self.flush();
+                self.quote = self.quote.saturating_add(1);
+            }
+            Tag::CodeBlock(kind) => {
+                self.flush();
+                let lang = match kind {
+                    CodeBlockKind::Fenced(info) => info
+                        .split_whitespace()
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    CodeBlockKind::Indented => None,
+                };
+                self.code = Some(CodeState {
+                    lang,
+                    text: String::new(),
+                });
+            }
+            Tag::List(start) => {
+                self.flush();
+                self.lists.push(ListState {
+                    next: start.unwrap_or(1),
+                    ordered: start.is_some(),
+                });
+            }
+            Tag::Item => {
+                self.flush();
+                let Some(list) = self.lists.last_mut() else {
+                    return;
+                };
+                let marker = if list.ordered {
+                    let marker = format!("{}.", list.next);
+                    list.next = list.next.saturating_add(1);
+                    marker
+                } else {
+                    "\u{2022}".to_owned()
+                };
+                let depth = self.lists.len().saturating_sub(1);
+                self.pending = Some(Pending::ListItem { depth, marker });
+                self.item_depths.push(depth);
+            }
+            Tag::Emphasis => self.emphasis = self.emphasis.saturating_add(1),
+            Tag::Strong => self.strong = self.strong.saturating_add(1),
+            Tag::Strikethrough => self.strike = self.strike.saturating_add(1),
+            Tag::Link { dest_url, .. } => {
+                let url = dest_url.as_ref();
+                self.links.push(if url.len() <= MAX_LINK_BYTES {
+                    Some(Arc::from(url))
+                } else {
+                    None
+                });
+            }
+            Tag::Image { .. } => self.image_alt = Some(String::new()),
+            Tag::Table(alignments) => {
+                self.flush();
+                self.table = Some(TableState {
+                    head: Vec::new(),
+                    rows: Vec::new(),
+                    current_row: Vec::new(),
+                    cells: 0,
+                    align: alignments
+                        .iter()
+                        .copied()
+                        .map(TableAlignment::from)
+                        .collect(),
+                    source: range.clone(),
+                    complete: false,
+                    truncated: false,
+                });
+            }
+            Tag::TableHead => {
+                if let Some(table) = &mut self.table {
+                    table.current_row.clear();
+                }
+            }
+            Tag::TableRow => {
+                if let Some(table) = &mut self.table {
+                    table.current_row.clear();
+                }
+            }
+            Tag::TableCell if self.table.is_some() => self.inline.clear(),
+            _ => {}
+        }
+    }
+
+    fn end(&mut self, tag: TagEnd) {
+        match tag {
+            TagEnd::Paragraph => {
+                if matches!(
+                    self.pending,
+                    Some(Pending::Paragraph | Pending::ListItem { .. })
+                ) {
+                    self.flush();
+                }
+            }
+            TagEnd::Heading(_) => self.flush(),
+            TagEnd::BlockQuote(_) => {
+                self.flush();
+                self.quote = self.quote.saturating_sub(1);
+            }
+            TagEnd::CodeBlock => {
+                if let Some(code) = self.code.take() {
+                    self.push_block(BlockKind::Code {
+                        lang: code.lang,
+                        text: code.text,
+                    });
+                }
+            }
+            TagEnd::List(_) => {
+                self.flush();
+                self.lists.pop();
+            }
+            TagEnd::Item => {
+                self.flush();
+                self.item_depths.pop();
+            }
+            TagEnd::Emphasis => self.emphasis = self.emphasis.saturating_sub(1),
+            TagEnd::Strong => self.strong = self.strong.saturating_sub(1),
+            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
+            TagEnd::Link => {
+                self.links.pop();
+            }
+            TagEnd::Image => {
+                let mut alt = self.image_alt.take().unwrap_or_default();
+                if alt.len() > MAX_SPAN_BYTES {
+                    let mut end = MAX_SPAN_BYTES;
+                    while end > 0 && !alt.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    alt.truncate(end);
+                    self.limit_hit = true;
+                }
+                let text = if alt.trim().is_empty() {
+                    "[Image]".to_owned()
+                } else {
+                    format!("[Image: {alt}]")
+                };
+                self.ensure_inline_target();
+                self.push_span(Span {
+                    text,
+                    bold: false,
+                    italic: false,
+                    code: true,
+                    strike: false,
+                    html: false,
+                    link: None,
+                });
+            }
+            TagEnd::Table => {
+                if let Some(mut table) = self.table.take() {
+                    table.complete = true;
+                    self.push_block(BlockKind::Table {
+                        head: table.head,
+                        rows: table.rows,
+                        align: table.align,
+                        source: (!table.truncated && !self.limit_hit).then_some(table.source),
+                    });
+                }
+            }
+            TagEnd::TableHead => {
+                if let Some(table) = &mut self.table {
+                    let row = std::mem::take(&mut table.current_row);
+                    table.head = row;
+                }
+            }
+            TagEnd::TableRow => {
+                if let Some(table) = &mut self.table {
+                    let row = std::mem::take(&mut table.current_row);
+                    table.rows.push(row);
+                }
+            }
+            TagEnd::TableCell => {
+                if let Some(table) = &mut self.table {
+                    let cell = std::mem::take(&mut self.inline);
+                    if table.cells >= MAX_TABLE_CELLS {
+                        table.truncated = true;
+                        self.limit_hit = true;
+                    } else {
+                        table.current_row.push(cell);
+                        table.cells += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownMargins) {
+    let mut states = TableUiStates::default();
+    let _ = show_with_table_editing(ui, doc, tab_id, &mut states, 0, margins, false);
+}
+
+/// Renders the document and returns a source rewrite requested by a table control.
+/// Callers that can write the Markdown buffer apply the action after painting; the next
+/// frame reparses the table from the edited buffer.
+pub fn show_with_table_editing(
+    ui: &mut Ui,
+    doc: &MarkdownDoc,
+    tab_id: u64,
+    states: &mut TableUiStates,
+    revision: u64,
+    margins: MarkdownMargins,
+    allow_table_editing: bool,
+) -> Option<TableAction> {
+    let vertical = margins.vertical as f32;
+    ui.add_space(vertical);
+    let header_margin = effective_horizontal_margin(ui.available_width(), margins.horizontal);
+    ui.horizontal(|ui| {
+        ui.add_space(header_margin);
+        ui.label(
+            RichText::new(if allow_table_editing {
+                "Rendered Markdown \u{00b7} text is read-only; tables have controls"
+            } else {
+                "Rendered Markdown \u{00b7} read-only"
+            })
+            .size(11.0)
+            .color(theme::MUTED),
+        );
+    });
+    ui.add_space(2.0);
+    egui::ScrollArea::vertical()
+        .id_salt(("markdown_scroll", tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let available = ui.available_width();
+            let horizontal = effective_horizontal_margin(available, margins.horizontal);
+            let table_action = ui
+                .horizontal(|ui| {
+                ui.add_space(horizontal);
+                ui.vertical(|ui| {
+                    ui.set_width((available - 2.0 * horizontal).max(0.0));
+                    if doc.truncated {
+                        ui.label(
+                            RichText::new(
+                                "Preview truncated (large file or very complex Markdown). Switch to Source to view the whole file.",
+                            )
+                            .size(12.0)
+                            .color(theme::DESTRUCTIVE),
+                        );
+                        ui.add_space(8.0);
+                    }
+                    if doc.blocks.is_empty() {
+                        ui.label(RichText::new("This Markdown file is empty.").color(theme::MUTED));
+                        return None;
+                    }
+                    let mut action = None;
+                    for (index, block) in doc.blocks.iter().enumerate() {
+                        if action.is_none() {
+                            action = render_block(
+                                ui,
+                                block,
+                                index,
+                                tab_id,
+                                states,
+                                revision,
+                                allow_table_editing,
+                            );
+                        } else {
+                            render_block(
+                                ui,
+                                block,
+                                index,
+                                tab_id,
+                                states,
+                                revision,
+                                false,
+                            );
+                        }
+                        ui.add_space(6.0);
+                    }
+                    action
+                })
+                .inner
+            })
+            .inner;
+            ui.add_space(vertical);
+            table_action
+        })
+        .inner
+}
+
+/// The requested side margin, reduced only when the window is too narrow to
+/// preserve a usable text column.
+fn effective_horizontal_margin(available: f32, requested: u32) -> f32 {
+    let maximum = ((available - MIN_CONTENT_WIDTH) / 2.0).max(0.0);
+    (requested as f32).min(maximum)
+}
+
+fn render_block(
+    ui: &mut Ui,
+    block: &Block,
+    index: usize,
+    tab_id: u64,
+    states: &mut TableUiStates,
+    revision: u64,
+    allow_table_editing: bool,
+) -> Option<TableAction> {
+    if block.indent > 0 {
+        ui.horizontal(|ui| {
+            ui.add_space(block.indent as f32 * 18.0);
+            ui.vertical(|ui| {
+                render_block_quoted(
+                    ui,
+                    block,
+                    index,
+                    tab_id,
+                    states,
+                    revision,
+                    allow_table_editing,
+                )
+            })
+        })
+        .inner
+        .inner
+    } else {
+        render_block_quoted(
+            ui,
+            block,
+            index,
+            tab_id,
+            states,
+            revision,
+            allow_table_editing,
+        )
+    }
+}
+
+fn render_block_quoted(
+    ui: &mut Ui,
+    block: &Block,
+    index: usize,
+    tab_id: u64,
+    states: &mut TableUiStates,
+    revision: u64,
+    allow_table_editing: bool,
+) -> Option<TableAction> {
+    if block.quote > 0 {
+        ui.horizontal(|ui| {
+            ui.add_space(block.quote as f32 * 14.0);
+            ui.label(RichText::new("\u{2502}").color(theme::MUTED));
+            ui.vertical(|ui| {
+                render_block_body(
+                    ui,
+                    block,
+                    index,
+                    tab_id,
+                    states,
+                    revision,
+                    allow_table_editing,
+                )
+            })
+        })
+        .inner
+        .inner
+    } else {
+        render_block_body(
+            ui,
+            block,
+            index,
+            tab_id,
+            states,
+            revision,
+            allow_table_editing,
+        )
+    }
+}
+
+fn render_block_body(
+    ui: &mut Ui,
+    block: &Block,
+    index: usize,
+    tab_id: u64,
+    states: &mut TableUiStates,
+    revision: u64,
+    allow_table_editing: bool,
+) -> Option<TableAction> {
+    match &block.kind {
+        BlockKind::Heading { level, spans } => {
+            let size = match level {
+                1 => 26.0,
+                2 => 22.0,
+                3 => 19.0,
+                4 => 17.0,
+                _ => 15.0,
+            };
+            render_spans(ui, spans, size, true);
+            ui.add_space(4.0);
+            None
+        }
+        BlockKind::Paragraph(spans) => {
+            render_spans(ui, spans, 14.0, false);
+            None
+        }
+        BlockKind::ListItem {
+            depth,
+            marker,
+            spans,
+        } => {
+            ui.horizontal(|ui| {
+                ui.add_space(*depth as f32 * 18.0);
+                ui.label(RichText::new(marker).color(theme::ACCENT));
+                ui.add_space(6.0);
+                ui.vertical(|ui| render_spans(ui, spans, 14.0, false));
+            });
+            None
+        }
+        BlockKind::Code { lang, text } => {
+            if lang
+                .as_deref()
+                .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
+            {
+                render_mermaid(ui, text, index, tab_id);
+            } else {
+                render_code_block(ui, lang.as_deref(), text, index);
+            }
+            None
+        }
+        BlockKind::Rule => {
+            ui.separator();
+            None
+        }
+        BlockKind::Table {
+            head,
+            rows,
+            align,
+            source,
+        } => render_table(
+            ui,
+            TableData {
+                head,
+                rows,
+                align,
+                source: source.as_ref(),
+            },
+            index,
+            tab_id,
+            states,
+            revision,
+            allow_table_editing,
+        ),
+    }
+}
+
+fn render_code_block(ui: &mut Ui, lang: Option<&str>, text: &str, index: usize) {
+    ui.add_space(2.0);
+    egui::Frame::NONE
+        .fill(theme::SECONDARY)
+        .inner_margin(8)
+        .show(ui, |ui| {
+            if let Some(lang) = lang {
+                ui.label(RichText::new(lang).size(11.0).color(theme::MUTED));
+            }
+            egui::ScrollArea::horizontal()
+                .id_salt(("md_code", index))
+                .show(ui, |ui| {
+                    render_code_text(ui, text);
+                });
+        });
+}
+
+fn render_code_text(ui: &mut Ui, text: &str) {
+    ui.add(egui::Label::new(
+        RichText::new(text.trim_end_matches('\n'))
+            .monospace()
+            .size(13.0)
+            .color(theme::TEXT),
+    ));
+}
+
+/// Renders a Mermaid fenced block with the pure-Rust `egui-mermaid` renderer. Supported diagram
+/// types are drawn natively and never load a webview, script, image or URL. Unsupported or
+/// invalid source falls back to the original code block with an explanatory notice. Panics are
+/// caught in unwinding builds; release builds use `panic = "abort"`, where a renderer panic is
+/// fatal, so the vendored parser and painter remain the last line of defence there.
+#[derive(Clone, Debug)]
+struct MermaidViewState {
+    source_hash: u64,
+    natural: egui::Vec2,
+    kind: String,
+    error: Option<String>,
+    zoom: f32,
+    pan: egui::Vec2,
+    auto_scaled: bool,
+    manual_view: bool,
+    last_width: f32,
+}
+
+impl Default for MermaidViewState {
+    fn default() -> Self {
+        Self {
+            source_hash: 0,
+            natural: egui::Vec2::ZERO,
+            kind: String::new(),
+            error: None,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+            auto_scaled: false,
+            manual_view: false,
+            last_width: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MermaidGeometry {
+    viewport: egui::Vec2,
+    display_scale: f32,
+    content: egui::Vec2,
+    base: egui::Vec2,
+    offset: egui::Vec2,
+    max_pan: egui::Vec2,
+}
+
+fn mermaid_hash(source: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    source.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn mermaid_natural_size(diagram: &egui_mermaid::layout::Diagram) -> Option<egui::Vec2> {
+    egui_mermaid::natural_size(diagram).map(|(width, height)| egui::Vec2::new(width, height))
+}
+
+fn mermaid_kind(diagram: &egui_mermaid::layout::Diagram) -> &'static str {
+    use egui_mermaid::layout::Diagram;
+    match diagram {
+        Diagram::Flow(_) => "flowchart",
+        Diagram::Sequence(_) => "sequence",
+        Diagram::Pie(_) => "pie",
+        Diagram::Gantt(_) => "gantt",
+        Diagram::Journey(_) => "journey",
+        Diagram::Git(_) => "git",
+        _ => "diagram",
+    }
+}
+
+fn mermaid_view_state(ui: &egui::Ui, source: &str, state_id: egui::Id) -> MermaidViewState {
+    let source_hash = mermaid_hash(source);
+    if let Some(state) = ui.data(|data| data.get_temp::<MermaidViewState>(state_id))
+        && state.source_hash == source_hash
+    {
+        return state;
+    }
+
+    let mut state = MermaidViewState {
+        source_hash,
+        ..MermaidViewState::default()
+    };
+    let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        egui_mermaid::parse(ui, source)
+    }));
+    match parsed {
+        Ok(egui_mermaid::layout::Diagram::Unsupported(kind)) => {
+            state.kind = kind;
+            state.error = Some(
+                "This Mermaid diagram type is not supported by the built-in renderer.".to_owned(),
+            );
+        }
+        Ok(diagram) => {
+            state.kind = mermaid_kind(&diagram).to_owned();
+            if let Some(natural) = mermaid_natural_size(&diagram) {
+                state.natural = natural;
+            } else {
+                state.error = Some("The Mermaid diagram has no drawable size.".to_owned());
+            }
+        }
+        Err(_) => {
+            state.error = Some("The Mermaid renderer failed safely; showing source.".to_owned());
+        }
+    }
+    state
+}
+
+/// Fits a diagram to the available width and keeps the zoom/pan math in one
+/// place. The renderer paints at the final display scale so text stays crisp
+/// instead of magnifying a previously rasterized layer.
+fn mermaid_geometry(
+    natural: egui::Vec2,
+    width: f32,
+    max_height: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+) -> MermaidGeometry {
+    let fit = mermaid_fit_scale(natural, width);
+    let zoom = zoom.clamp(MERMAID_MIN_ZOOM, MERMAID_MAX_ZOOM);
+    let display_scale = (fit * zoom).max(0.01);
+    let content = natural * display_scale;
+    let min_height = MERMAID_MIN_VIEWPORT_HEIGHT.min(max_height);
+    let max_height = max_height.max(min_height);
+    let viewport_height = (natural.y * fit).clamp(min_height, max_height);
+    let viewport = egui::Vec2::new(width, viewport_height);
+    let base = egui::Vec2::new(
+        if content.x <= width {
+            (width - content.x) * 0.5
+        } else {
+            0.0
+        },
+        if content.y <= viewport_height {
+            (viewport_height - content.y) * 0.5
+        } else {
+            0.0
+        },
+    );
+    let max_pan = egui::Vec2::new(
+        (content.x - width).max(0.0),
+        (content.y - viewport_height).max(0.0),
+    );
+    let offset = base + egui::Vec2::new(pan.x.clamp(-max_pan.x, 0.0), pan.y.clamp(-max_pan.y, 0.0));
+    MermaidGeometry {
+        viewport,
+        display_scale,
+        content,
+        base,
+        offset,
+        max_pan,
+    }
+}
+
+fn mermaid_fit_scale(natural: egui::Vec2, width: f32) -> f32 {
+    (width.max(1.0) / natural.x.max(1.0)).clamp(0.001, 1.0)
+}
+
+fn mermaid_initial_zoom(natural: egui::Vec2, width: f32) -> f32 {
+    let fit = mermaid_fit_scale(natural, width);
+    if fit < MERMAID_MIN_READABLE {
+        (MERMAID_MIN_READABLE / fit).clamp(1.0, MERMAID_MAX_ZOOM)
+    } else {
+        1.0
+    }
+}
+
+fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
+    let too_large = text.len() > MAX_MERMAID_BYTES;
+    let source = if too_large {
+        prefix_on_char_boundary(text, MAX_MERMAID_BYTES)
+    } else {
+        text
+    };
+    let sanitized = strip_mermaid_actions(source);
+    let source = sanitized.trim();
+    let too_large = too_large || source.is_empty();
+
+    ui.add_space(2.0);
+    // Each diagram gets its own egui ID namespace: egui-mermaid uses fixed internal IDs.
+    ui.push_id(("md_mermaid", tab_id, index), |ui| {
+        let state_id = egui::Id::unique(("mermaid_view", tab_id, index));
+        let mut state = if too_large {
+            MermaidViewState::default()
+        } else {
+            mermaid_view_state(ui, source, state_id)
+        };
+        egui::Frame::NONE
+            .fill(theme::SECONDARY)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                let width = ui.available_width().max(1.0);
+                if !state.auto_scaled && !too_large && state.error.is_none() {
+                    state.zoom = mermaid_initial_zoom(state.natural, width);
+                    state.pan = egui::Vec2::ZERO;
+                    state.auto_scaled = true;
+                    state.last_width = width;
+                } else if (state.last_width - width).abs() > 0.5 {
+                    if !state.manual_view {
+                        state.zoom = mermaid_initial_zoom(state.natural, width);
+                        state.pan = egui::Vec2::ZERO;
+                    }
+                    state.last_width = width;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("MERMAID")
+                            .size(10.0)
+                            .strong()
+                            .color(theme::MUTED),
+                    );
+                    if !state.kind.is_empty() {
+                        ui.label(
+                            RichText::new(&state.kind)
+                                .size(10.0)
+                                .color(theme::MUTED_DIM),
+                        );
+                    }
+                    let hint = mermaid_geometry(
+                        state.natural,
+                        width,
+                        MERMAID_MAX_VIEWPORT_HEIGHT,
+                        state.zoom,
+                        state.pan,
+                    );
+                    if hint.max_pan.x > 0.0 || hint.max_pan.y > 0.0 {
+                        ui.label(
+                            RichText::new("drag / scroll to pan")
+                                .size(9.0)
+                                .color(theme::MUTED_DIM),
+                        );
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Copy")
+                            .on_hover_text("Copy the Mermaid source")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(text.to_owned());
+                        }
+                        if state.error.is_none() && !too_large {
+                            if ui
+                                .small_button("Fit")
+                                .on_hover_text("Reset zoom and pan")
+                                .clicked()
+                            {
+                                state.zoom = 1.0;
+                                state.pan = egui::Vec2::ZERO;
+                                state.auto_scaled = true;
+                                state.manual_view = false;
+                                state.last_width = width;
+                            }
+                            if ui
+                                .small_button("+")
+                                .on_hover_text("Zoom in (Ctrl+scroll over the diagram)")
+                                .clicked()
+                            {
+                                state.zoom = (state.zoom * 1.2).min(MERMAID_MAX_ZOOM);
+                                state.manual_view = true;
+                            }
+                            if ui.small_button("-").on_hover_text("Zoom out").clicked() {
+                                state.zoom = (state.zoom / 1.2).max(MERMAID_MIN_ZOOM);
+                                state.manual_view = true;
+                            }
+                            let geometry = mermaid_geometry(
+                                state.natural,
+                                width,
+                                MERMAID_MAX_VIEWPORT_HEIGHT,
+                                state.zoom,
+                                state.pan,
+                            );
+                            let effective_scale = geometry.display_scale;
+                            ui.label(
+                                RichText::new(format!("{:.0}%", effective_scale * 100.0))
+                                    .size(10.0)
+                                    .color(theme::MUTED_DIM),
+                            );
+                        }
+                    });
+                });
+                if too_large {
+                    render_mermaid_fallback(
+                        ui,
+                        index,
+                        "Diagram is empty or exceeds the 32 KiB render limit; showing source.",
+                        text,
+                    );
+                    ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
+                    return;
+                }
+                if let Some(error) = state.error.clone() {
+                    render_mermaid_fallback(ui, index, &error, text);
+                    ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
+                    return;
+                }
+
+                ui.add_space(2.0);
+                let mut geometry = mermaid_geometry(
+                    state.natural,
+                    width,
+                    MERMAID_MAX_VIEWPORT_HEIGHT,
+                    state.zoom,
+                    state.pan,
+                );
+                let (viewport_rect, _) =
+                    ui.allocate_exact_size(geometry.viewport, egui::Sense::hover());
+                let parent_layer = ui.layer_id();
+                let canvas_layer =
+                    egui::LayerId::new(parent_layer.order, ui.scope_id().with("mermaid_canvas"));
+                ui.ctx().set_sublayer(parent_layer, canvas_layer);
+                // egui-mermaid uses scroll areas internally, which would capture drags. A
+                // transparent layer above the canvas owns pan and zoom input instead. Keep it
+                // out of the way while the fitted diagram has nothing to pan, so normal mouse
+                // wheel scrolling still moves the Markdown page.
+                let has_overflow = geometry.max_pan.x > 0.0 || geometry.max_pan.y > 0.0;
+                let response = if has_overflow {
+                    let input_layer =
+                        egui::LayerId::new(parent_layer.order, ui.scope_id().with("mermaid_input"));
+                    ui.ctx().set_sublayer(canvas_layer, input_layer);
+                    let input_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .layer_id(input_layer)
+                            .max_rect(viewport_rect)
+                            .sense(egui::Sense::click_and_drag()),
+                    );
+                    input_ui
+                        .interact(
+                            viewport_rect,
+                            input_ui.scope_id().with("pan"),
+                            egui::Sense::click_and_drag(),
+                        )
+                        .on_hover_text(
+                            "Drag or scroll to pan · Ctrl+scroll to zoom · double-click to fit",
+                        )
+                } else {
+                    ui.interact(
+                        viewport_rect,
+                        ui.scope_id().with("mermaid_hover"),
+                        egui::Sense::hover(),
+                    )
+                };
+                let pointer_zoom = ui.ctx().input(|input| input.zoom_delta());
+                let scroll_delta = ui.ctx().input(|input| input.smooth_scroll_delta);
+                let pan_delta = if geometry.max_pan.y <= 0.0 && geometry.max_pan.x > 0.0 {
+                    egui::vec2(scroll_delta.y, 0.0)
+                } else {
+                    scroll_delta
+                };
+                if has_overflow
+                    && response.hovered()
+                    && (pointer_zoom - 1.0).abs() <= 0.0001
+                    && pan_delta.length_sq() > 0.0
+                {
+                    state.pan += pan_delta;
+                    state.manual_view = true;
+                    ui.ctx().input_mut(|input| {
+                        input.smooth_scroll_delta = egui::Vec2::ZERO;
+                    });
+                }
+                if response.hovered() && (pointer_zoom - 1.0).abs() > 0.0001 {
+                    let pointer = ui
+                        .ctx()
+                        .input(|input| input.pointer.hover_pos())
+                        .unwrap_or_else(|| viewport_rect.center());
+                    let anchor = pointer - viewport_rect.min;
+                    let old_local = (anchor - geometry.base - state.pan) / geometry.display_scale;
+                    state.zoom =
+                        (state.zoom * pointer_zoom).clamp(MERMAID_MIN_ZOOM, MERMAID_MAX_ZOOM);
+                    state.manual_view = true;
+                    let next = mermaid_geometry(
+                        state.natural,
+                        width,
+                        MERMAID_MAX_VIEWPORT_HEIGHT,
+                        state.zoom,
+                        egui::Vec2::ZERO,
+                    );
+                    state.pan = anchor - next.base - old_local * next.display_scale;
+                    ui.ctx().input_mut(|input| {
+                        input.smooth_scroll_delta = egui::Vec2::ZERO;
+                    });
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    state.pan += response.drag_delta();
+                    state.manual_view = true;
+                }
+                if response.double_clicked() {
+                    state.zoom = 1.0;
+                    state.pan = egui::Vec2::ZERO;
+                    state.auto_scaled = true;
+                    state.manual_view = false;
+                    state.last_width = width;
+                }
+                geometry = mermaid_geometry(
+                    state.natural,
+                    width,
+                    MERMAID_MAX_VIEWPORT_HEIGHT,
+                    state.zoom,
+                    state.pan,
+                );
+                state.pan = geometry.offset - geometry.base;
+                if response.hovered() {
+                    ui.ctx().set_cursor_icon(if response.dragged() {
+                        egui::CursorIcon::Grabbing
+                    } else if geometry.max_pan.x > 0.0 || geometry.max_pan.y > 0.0 {
+                        egui::CursorIcon::Grab
+                    } else {
+                        egui::CursorIcon::Default
+                    });
+                }
+
+                ui.painter()
+                    .rect_filled(viewport_rect, 4.0, theme::DOMINANT);
+                let to_global = egui::emath::TSTransform::from_translation(
+                    viewport_rect.min.to_vec2() + geometry.offset,
+                );
+                ui.ctx().set_transform_layer(canvas_layer, to_global);
+                let mut child =
+                    ui.new_child(egui::UiBuilder::new().layer_id(canvas_layer).max_rect(
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, geometry.content),
+                    ));
+                child.set_clip_rect(to_global.inverse() * viewport_rect);
+                let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    egui_mermaid::diagram_scaled(&mut child, source, geometry.display_scale)
+                }));
+                match rendered {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(kind)) => {
+                        paint_mermaid_error(ui, viewport_rect, "Diagram could not be rendered");
+                        render_mermaid_fallback(
+                            ui,
+                            index,
+                            &format!("Mermaid diagram not rendered: {kind}"),
+                            text,
+                        );
+                    }
+                    Err(_) => {
+                        paint_mermaid_error(ui, viewport_rect, "Diagram could not be rendered");
+                        render_mermaid_fallback(
+                            ui,
+                            index,
+                            "Mermaid renderer failed safely; showing source.",
+                            text,
+                        );
+                    }
+                }
+                ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
+            });
+    });
+}
+
+fn paint_mermaid_error(ui: &Ui, rect: egui::Rect, message: &str) {
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        message,
+        egui::FontId::proportional(12.0),
+        theme::DESTRUCTIVE,
+    );
+}
+
+fn render_mermaid_fallback(ui: &mut Ui, index: usize, message: &str, text: &str) {
+    ui.label(RichText::new(message).size(12.0).color(theme::DESTRUCTIVE));
+    egui::CollapsingHeader::new("Show source")
+        .id_salt(("md_mermaid_fallback", index))
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("md_mermaid_fallback_code", index))
+                .show(ui, |ui| render_code_text(ui, text));
+        });
+}
+
+/// `click` directives can request navigation or callbacks in Mermaid. Whim has no interactive
+/// links inside diagrams, so remove those lines before handing untrusted source to the parser.
+fn strip_mermaid_actions(source: &str) -> Cow<'_, str> {
+    let has_actions = source.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("click ") || trimmed.starts_with("click\t")
+    });
+    if !has_actions {
+        return Cow::Borrowed(source);
+    }
+    Cow::Owned(
+        source
+            .lines()
+            .filter(|line| {
+                let trimmed = line.trim_start();
+                !trimmed.starts_with("click ") && !trimmed.starts_with("click\t")
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn prefix_on_char_boundary(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableCell {
+    /// `0` is the header, `1..` are data rows.
+    row: usize,
+    col: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TableUiState {
+    selected: Option<TableCell>,
+    editing: Option<TableCell>,
+    editor: String,
+    original: String,
+    focus_requested: bool,
+    revision: u64,
+    /// A cell commit and a new edit can happen in one frame. Keep that new
+    /// editor alive across the source revision produced by the commit.
+    preserve_editing_after_revision: bool,
+}
+
+/// Per-table selection/editor state, owned by the tab rather than egui so a
+/// pending cell edit can be committed before save, close, or a view toggle.
+#[derive(Clone, Debug, Default)]
+pub struct TableUiStates {
+    tables: HashMap<usize, TableUiState>,
+}
+
+impl TableUiStates {
+    fn state_mut(&mut self, index: usize) -> &mut TableUiState {
+        self.tables.entry(index).or_default()
+    }
+
+    pub fn has_pending_edit(&self) -> bool {
+        self.tables.values().any(|state| state.editing.is_some())
+    }
+
+    /// Marks a cell edit as successfully written to the document. The editor is
+    /// only cleared here, after the source rewrite has been applied.
+    pub fn finish_edit(&mut self, index: usize) {
+        if let Some(state) = self.tables.get_mut(&index) {
+            state.editing = None;
+            state.editor.clear();
+            state.original.clear();
+            state.focus_requested = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_editor_for_test(&self, index: usize) -> Option<(&str, &str)> {
+        self.tables
+            .get(&index)
+            .filter(|state| state.editing.is_some())
+            .map(|state| (state.editor.as_str(), state.original.as_str()))
+    }
+
+    /// Drop all table UI state, e.g. when a different file is loaded into a tab.
+    pub fn clear(&mut self) {
+        self.tables.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_for_test(
+        &mut self,
+        index: usize,
+        revision: u64,
+        text: &str,
+        original: &str,
+    ) {
+        let state = self.state_mut(index);
+        let cell = TableCell { row: 1, col: 0 };
+        state.selected = Some(cell);
+        state.editing = Some(cell);
+        state.editor = text.to_owned();
+        state.original = original.to_owned();
+        state.revision = revision;
+    }
+}
+
+pub struct PendingTableEdit {
+    pub index: usize,
+    pub action: TableAction,
+}
+
+/// Builds rewrites for every active cell editor without waiting for Enter or
+/// focus loss. The tab calls this before save, reload, close and view changes so
+/// typed text cannot be lost, including editors in tables scrolled out of view.
+/// Editors stay live until [`TableUiStates::finish_edit`] confirms the rewrite
+/// was applied, so a failed source edit can be retried or cancelled.
+pub fn pending_table_edits(
+    states: &mut TableUiStates,
+    doc: &MarkdownDoc,
+    revision: u64,
+) -> Vec<PendingTableEdit> {
+    let mut edits = Vec::new();
+    for (index, state) in &mut states.tables {
+        let Some(cell) = state.editing else {
+            continue;
+        };
+        if state.revision != revision {
+            state.editing = None;
+            state.editor.clear();
+            state.original.clear();
+            state.focus_requested = false;
+            continue;
+        }
+        let text = state.editor.clone();
+        let original = state.original.clone();
+        if text == original {
+            state.editing = None;
+            state.editor.clear();
+            state.original.clear();
+            state.focus_requested = false;
+            continue;
+        }
+        let Some(block) = doc.blocks.get(*index) else {
+            continue;
+        };
+        let BlockKind::Table {
+            head,
+            rows,
+            align,
+            source: Some(source),
+            ..
+        } = &block.kind
+        else {
+            continue;
+        };
+        let columns = table_columns(head, rows, align);
+        let mut padded = padded_table(head, rows, align, columns);
+        let replacement = plain_cell(&text);
+        if cell.row == 0 {
+            let Some(target) = padded.0.get_mut(cell.col) else {
+                continue;
+            };
+            *target = replacement;
+        } else {
+            let Some(target) = padded
+                .1
+                .get_mut(cell.row - 1)
+                .and_then(|row| row.get_mut(cell.col))
+            else {
+                continue;
+            };
+            *target = replacement;
+        }
+        edits.push(PendingTableEdit {
+            index: *index,
+            action: TableAction {
+                source: source.clone(),
+                markdown: table_markdown(&padded.0, &padded.1, &padded.2),
+            },
+        });
+    }
+    edits
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableOp {
+    InsertRow(usize),
+    DeleteRow(usize),
+    InsertColumn(usize),
+    DeleteColumn(usize),
+}
+
+fn table_columns(head: &[Vec<Span>], rows: &[Vec<Vec<Span>>], align: &[TableAlignment]) -> usize {
+    head.len()
+        .max(align.len())
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1)
+}
+
+fn table_spans<'a>(
+    head: &'a [Vec<Span>],
+    rows: &'a [Vec<Vec<Span>>],
+    cell: TableCell,
+) -> &'a [Span] {
+    if cell.row == 0 {
+        head.get(cell.col).map(Vec::as_slice).unwrap_or(&[])
+    } else {
+        rows.get(cell.row - 1)
+            .and_then(|row| row.get(cell.col))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+}
+
+fn plain_cell_text(spans: &[Span]) -> String {
+    spans.iter().map(|span| span.text.as_str()).collect()
+}
+
+fn plain_cell(text: &str) -> Vec<Span> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vec![Span {
+        text: text.to_owned(),
+        bold: false,
+        italic: false,
+        code: false,
+        strike: false,
+        html: false,
+        link: None,
+    }]
+}
+
+type TableHead = Vec<Vec<Span>>;
+type TableRows = Vec<Vec<Vec<Span>>>;
+type PaddedTable = (TableHead, TableRows, Vec<TableAlignment>);
+
+fn padded_table(
+    head: &[Vec<Span>],
+    rows: &[Vec<Vec<Span>>],
+    align: &[TableAlignment],
+    columns: usize,
+) -> PaddedTable {
+    let new_head = (0..columns)
+        .map(|column| head.get(column).cloned().unwrap_or_default())
+        .collect();
+    let new_rows = rows
+        .iter()
+        .map(|row| {
+            (0..columns)
+                .map(|column| row.get(column).cloned().unwrap_or_default())
+                .collect()
+        })
+        .collect();
+    let new_align = (0..columns)
+        .map(|column| align.get(column).copied().unwrap_or(TableAlignment::None))
+        .collect();
+    (new_head, new_rows, new_align)
+}
+
+#[derive(Clone, Copy)]
+struct TableData<'a> {
+    head: &'a [Vec<Span>],
+    rows: &'a [Vec<Vec<Span>>],
+    align: &'a [TableAlignment],
+    source: Option<&'a Range<usize>>,
+}
+
+struct TableCellContext<'a> {
+    editable: bool,
+    index: usize,
+    tab_id: u64,
+    align: &'a [TableAlignment],
+    committed: &'a mut Option<(TableCell, String)>,
+}
+
+fn render_table(
+    ui: &mut Ui,
+    table_data: TableData<'_>,
+    index: usize,
+    tab_id: u64,
+    states: &mut TableUiStates,
+    revision: u64,
+    allow_table_editing: bool,
+) -> Option<TableAction> {
+    use egui_extras::{Column, TableBuilder};
+
+    let TableData {
+        head,
+        rows,
+        align,
+        source,
+    } = table_data;
+    let columns = table_columns(head, rows, align);
+    let editable = allow_table_editing && source.is_some();
+    let state = states.state_mut(index);
+    if state.revision != revision {
+        let preserve_editing = state.preserve_editing_after_revision;
+        state.revision = revision;
+        state.preserve_editing_after_revision = false;
+        if !preserve_editing {
+            state.editing = None;
+            state.editor.clear();
+            state.original.clear();
+            state.focus_requested = false;
+        }
+    }
+    if state
+        .selected
+        .is_some_and(|cell| cell.row > rows.len() || cell.col >= columns)
+    {
+        state.selected = None;
+    }
+    if state
+        .editing
+        .is_some_and(|cell| cell.row > rows.len() || cell.col >= columns)
+    {
+        state.editing = None;
+    }
+
+    let mut requested: Option<TableOp> = None;
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Table").size(11.0).color(theme::MUTED))
+            .on_hover_text(
+                "Drag column edges to resize. Widths are view-only; Markdown has no width syntax.",
+            );
+        if editable {
+            let selected = state.selected;
+            let insert_row =
+                selected.map_or(rows.len(), |cell| if cell.row == 0 { 0 } else { cell.row });
+            let insert_col = selected.map_or(columns, |cell| (cell.col + 1).min(columns));
+            let can_delete_row = selected.is_some_and(|cell| cell.row > 0);
+            let can_delete_col = selected.is_some() && columns > 1;
+            if ui
+                .small_button("+ Row")
+                .on_hover_text("Insert a row below the selected row")
+                .clicked()
+            {
+                requested = Some(TableOp::InsertRow(insert_row));
+            }
+            if ui
+                .add_enabled(can_delete_row, egui::Button::new("\u{2212} Row").small())
+                .on_hover_text("Delete the selected row")
+                .clicked()
+            {
+                requested = selected.map(|cell| TableOp::DeleteRow(cell.row - 1));
+            }
+            if ui
+                .small_button("+ Column")
+                .on_hover_text("Insert a column to the right of the selected column")
+                .clicked()
+            {
+                requested = Some(TableOp::InsertColumn(insert_col));
+            }
+            if ui
+                .add_enabled(can_delete_col, egui::Button::new("\u{2212} Column").small())
+                .on_hover_text("Delete the selected column")
+                .clicked()
+            {
+                requested = selected.map(|cell| TableOp::DeleteColumn(cell.col));
+            }
+            if ui
+                .add_enabled(
+                    selected.is_some() && state.editing.is_none(),
+                    egui::Button::new("Edit").small(),
+                )
+                .on_hover_text("Edit the selected cell (useful for cells with links)")
+                .clicked()
+                && let Some(cell) = selected
+            {
+                state.selected = Some(cell);
+                state.editing = Some(cell);
+                state.editor = plain_cell_text(table_spans(head, rows, cell));
+                state.original = state.editor.clone();
+                state.focus_requested = false;
+            }
+            ui.separator();
+            if let Some(cell) = selected {
+                let where_ = if cell.row == 0 {
+                    "Header".to_owned()
+                } else {
+                    format!("Row {} \u{00b7} Col {}", cell.row, cell.col + 1)
+                };
+                ui.label(RichText::new(where_).size(11.0).color(theme::MUTED));
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Select a cell, then Edit \u{00b7} double-click a plain cell \u{00b7} drag column edges to resize",
+                    )
+                    .size(11.0)
+                    .color(theme::MUTED),
+                );
+            }
+        } else if source.is_none() {
+            ui.label(
+                RichText::new("(table is truncated)")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            );
+        } else {
+            ui.label(
+                RichText::new("(read-only here)")
+                    .size(11.0)
+                    .color(theme::MUTED),
+            )
+            .on_hover_text("Tables inside quotes or list items can be edited from Source view.");
+        }
+    });
+
+    let mut committed: Option<(TableCell, String)> = None;
+    let width = (ui.available_width() / columns as f32).clamp(80.0, 220.0);
+    let table_width = ui
+        .available_width()
+        .max((width + ui.spacing().item_spacing.x) * columns as f32);
+    egui::ScrollArea::horizontal()
+        .id_salt(("md_table_scroll", tab_id, index))
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.set_width(table_width);
+            let mut builder = TableBuilder::new(ui)
+                .id_salt(("md_table_table", tab_id, index))
+                .striped(true)
+                .resizable(editable)
+                .sense(egui::Sense::click())
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+                .vscroll(false)
+                .min_scrolled_height(0.0)
+                .max_scroll_height(f32::INFINITY);
+            for _ in 0..columns {
+                builder = builder.column(
+                    Column::initial(width)
+                        .at_least(56.0)
+                        .clip(true)
+                        .resizable(editable),
+                );
+            }
+            let table = builder.header(28.0, |mut header| {
+                header.set_selected(state.selected.is_some_and(|cell| cell.row == 0));
+                for column in 0..columns {
+                    let cell = TableCell {
+                        row: 0,
+                        col: column,
+                    };
+                    let mut overlay = None;
+                    let mut context = TableCellContext {
+                        editable,
+                        index,
+                        tab_id,
+                        align,
+                        committed: &mut committed,
+                    };
+                    let (_, cell_response) = header.col(|ui| {
+                        overlay = render_table_cell(
+                            ui,
+                            state,
+                            cell,
+                            table_spans(head, rows, cell),
+                            true,
+                            &mut context,
+                        );
+                    });
+                    handle_table_cell_response(
+                        overlay.unwrap_or(cell_response),
+                        cell,
+                        table_spans(head, rows, cell),
+                        state,
+                        editable,
+                    );
+                }
+            });
+            table.body(|body| {
+                body.rows(26.0, rows.len(), |mut row| {
+                    let data_index = row.index();
+                    let row_cell = data_index + 1;
+                    row.set_selected(state.selected.is_some_and(|cell| cell.row == row_cell));
+                    for column in 0..columns {
+                        let cell = TableCell {
+                            row: row_cell,
+                            col: column,
+                        };
+                        let mut overlay = None;
+                        let mut context = TableCellContext {
+                            editable,
+                            index,
+                            tab_id,
+                            align,
+                            committed: &mut committed,
+                        };
+                        let (_, cell_response) = row.col(|ui| {
+                            overlay = render_table_cell(
+                                ui,
+                                state,
+                                cell,
+                                table_spans(head, rows, cell),
+                                false,
+                                &mut context,
+                            );
+                        });
+                        handle_table_cell_response(
+                            overlay.unwrap_or(cell_response),
+                            cell,
+                            table_spans(head, rows, cell),
+                            state,
+                            editable,
+                        );
+                    }
+                });
+            });
+        });
+
+    let source = source?;
+    if requested.is_none() && committed.is_none() {
+        return None;
+    }
+    let (mut new_head, mut new_rows, mut new_align) = padded_table(head, rows, align, columns);
+    let committed_cell = committed.as_ref().map(|(cell, _)| *cell);
+    if let Some((cell, text)) = committed {
+        let replacement = plain_cell(&text);
+        if cell.row == 0 {
+            if let Some(target) = new_head.get_mut(cell.col) {
+                *target = replacement;
+            }
+        } else if let Some(target) = new_rows
+            .get_mut(cell.row - 1)
+            .and_then(|row| row.get_mut(cell.col))
+        {
+            *target = replacement;
+        }
+        if state
+            .editing
+            .is_some_and(|editing| Some(editing) != committed_cell)
+        {
+            state.preserve_editing_after_revision = true;
+        }
+    }
+    if let Some(op) = requested
+        && let Some(next) = apply_table_op(
+            &mut new_head,
+            &mut new_rows,
+            &mut new_align,
+            op,
+            state.selected,
+        )
+    {
+        state.selected = Some(next);
+    }
+    if requested.is_some() {
+        state.editing = None;
+        state.editor.clear();
+        state.original.clear();
+        state.focus_requested = false;
+    }
+    Some(TableAction {
+        source: source.clone(),
+        markdown: table_markdown(&new_head, &new_rows, &new_align),
+    })
+}
+
+fn apply_table_op(
+    head: &mut Vec<Vec<Span>>,
+    rows: &mut Vec<Vec<Vec<Span>>>,
+    align: &mut Vec<TableAlignment>,
+    op: TableOp,
+    current: Option<TableCell>,
+) -> Option<TableCell> {
+    let columns = head.len().max(1);
+    let current_col = current.map_or(0, |cell| cell.col).min(columns - 1);
+    let current_row = current.map_or(0, |cell| cell.row).min(rows.len());
+    match op {
+        TableOp::InsertRow(at) => {
+            let at = at.min(rows.len());
+            rows.insert(at, vec![Vec::new(); columns]);
+            Some(TableCell {
+                row: at + 1,
+                col: current_col,
+            })
+        }
+        TableOp::DeleteRow(at) => {
+            if at >= rows.len() {
+                return None;
+            }
+            rows.remove(at);
+            Some(TableCell {
+                row: if rows.is_empty() {
+                    0
+                } else {
+                    at.min(rows.len() - 1) + 1
+                },
+                col: current_col,
+            })
+        }
+        TableOp::InsertColumn(at) => {
+            let at = at.min(columns);
+            head.insert(at, Vec::new());
+            for row in rows.iter_mut() {
+                row.insert(at, Vec::new());
+            }
+            let alignment = align
+                .get(at.saturating_sub(1))
+                .copied()
+                .unwrap_or(TableAlignment::None);
+            align.insert(at, alignment);
+            Some(TableCell {
+                row: current_row,
+                col: at,
+            })
+        }
+        TableOp::DeleteColumn(at) => {
+            if columns <= 1 || at >= columns {
+                return None;
+            }
+            head.remove(at);
+            for row in rows.iter_mut() {
+                if at < row.len() {
+                    row.remove(at);
+                }
+            }
+            if at < align.len() {
+                align.remove(at);
+            }
+            Some(TableCell {
+                row: current_row,
+                col: at.min(columns - 2),
+            })
+        }
+    }
+}
+
+fn handle_table_cell_response(
+    response: egui::Response,
+    cell: TableCell,
+    spans: &[Span],
+    state: &mut TableUiState,
+    editable: bool,
+) {
+    let full = plain_cell_text(spans);
+    let response = if full.chars().count() > 24 {
+        response.on_hover_text(full)
+    } else {
+        response
+    };
+    if !editable || state.editing == Some(cell) {
+        return;
+    }
+    if response.double_clicked() {
+        state.selected = Some(cell);
+        state.editing = Some(cell);
+        state.editor = plain_cell_text(spans);
+        state.original = state.editor.clone();
+        state.focus_requested = false;
+    } else if response.clicked() {
+        state.selected = Some(cell);
+    }
+}
+
+fn render_table_cell(
+    ui: &mut Ui,
+    state: &mut TableUiState,
+    cell: TableCell,
+    spans: &[Span],
+    header: bool,
+    context: &mut TableCellContext<'_>,
+) -> Option<egui::Response> {
+    if context.editable && state.editing == Some(cell) {
+        let editor_id = ui.make_persistent_id((
+            "md_table_editor",
+            context.tab_id,
+            context.index,
+            cell.row,
+            cell.col,
+        ));
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut state.editor)
+                .id(editor_id)
+                .frame(egui::Frame::NONE)
+                .desired_width(f32::INFINITY),
+        );
+        if !state.focus_requested {
+            response.request_focus();
+            state.focus_requested = true;
+        }
+        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+        if escape {
+            state.editing = None;
+            state.editor.clear();
+            state.original.clear();
+            state.focus_requested = false;
+        } else if state.focus_requested
+            && (response.lost_focus() || (response.has_focus() && enter))
+        {
+            let text = std::mem::take(&mut state.editor);
+            let original = std::mem::take(&mut state.original);
+            state.editing = None;
+            state.focus_requested = false;
+            if text != original {
+                *context.committed = Some((cell, text));
+            }
+        }
+        return None;
+    }
+    if state.selected == Some(cell) {
+        ui.painter()
+            .rect_filled(ui.max_rect(), 2.0, theme::ACCENT.gamma_multiply(0.14));
+    }
+    match context
+        .align
+        .get(cell.col)
+        .copied()
+        .unwrap_or(TableAlignment::None)
+    {
+        TableAlignment::Right => {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                render_table_spans_reversed(ui, spans, header);
+            });
+        }
+        TableAlignment::Center => {
+            ui.with_layout(
+                egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
+                |ui| render_table_spans(ui, spans, header),
+            );
+        }
+        TableAlignment::None | TableAlignment::Left => {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                render_table_spans(ui, spans, header);
+            });
+        }
+    }
+    if context.editable && !spans.iter().any(|span| span.link.is_some()) {
+        // Stop short of the right edge so the column-resize grip added by
+        // egui_extras stays draggable; the rest of the cell accepts select/edit.
+        let mut rect = ui.max_rect();
+        rect.max.x = (rect.max.x - 8.0).max(rect.min.x + 1.0);
+        Some(ui.interact(
+            rect,
+            ui.make_persistent_id((
+                "md_table_cell",
+                context.tab_id,
+                context.index,
+                cell.row,
+                cell.col,
+            )),
+            egui::Sense::click(),
+        ))
+    } else {
+        None
+    }
+}
+
+fn render_table_spans(ui: &mut Ui, spans: &[Span], header: bool) {
+    render_table_spans_ordered(ui, spans, header, false);
+}
+
+/// Right-aligned cells lay out from the right edge, so feed their spans in
+/// reverse to keep the visual reading order correct.
+fn render_table_spans_reversed(ui: &mut Ui, spans: &[Span], header: bool) {
+    render_table_spans_ordered(ui, spans, header, true);
+}
+
+fn render_table_spans_ordered(ui: &mut Ui, spans: &[Span], header: bool, reversed: bool) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    if spans.iter().all(|span| span.text.is_empty()) {
+        ui.label(RichText::new(" ").size(14.0));
+        return;
+    }
+    if reversed {
+        for span in spans.iter().rev() {
+            render_table_span(ui, span, header);
+        }
+    } else {
+        for span in spans {
+            render_table_span(ui, span, header);
+        }
+    }
+}
+
+fn render_table_span(ui: &mut Ui, span: &Span, header: bool) {
+    if span.text.is_empty() {
+        return;
+    }
+    let mut rich = RichText::new(&span.text).size(14.0);
+    if header || span.bold {
+        rich = rich.strong();
+    }
+    if span.italic {
+        rich = rich.italics();
+    }
+    if span.strike {
+        rich = rich.strikethrough();
+    }
+    if span.code {
+        rich = rich.monospace().background_color(theme::SECONDARY);
+    }
+    if span.html {
+        rich = rich.monospace().color(theme::MUTED);
+    }
+    if span.link.is_some() {
+        rich = rich.color(theme::ACCENT);
+    }
+    if let Some(url) = &span.link {
+        if safe_link(url) {
+            let response = ui.add(
+                egui::Label::new(rich)
+                    .truncate()
+                    .sense(egui::Sense::click()),
+            );
+            if response.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()));
+            }
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        } else {
+            ui.add(egui::Label::new(rich.color(theme::MUTED)).truncate())
+                .on_hover_text("Blocked unsafe link");
+        }
+    } else {
+        ui.add(egui::Label::new(rich).truncate());
+    }
+}
+
+fn render_spans(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
+    ui.horizontal_wrapped(|ui| {
+        render_spans_inline(ui, spans, size, strong);
+    });
+}
+
+fn render_spans_inline(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for span in spans {
+        if span.text.is_empty() {
+            continue;
+        }
+        let mut rich = RichText::new(&span.text).size(size);
+        if strong || span.bold {
+            rich = rich.strong();
+        }
+        if span.italic {
+            rich = rich.italics();
+        }
+        if span.strike {
+            rich = rich.strikethrough();
+        }
+        if span.code {
+            rich = rich.monospace().background_color(theme::SECONDARY);
+        }
+        if span.html {
+            rich = rich.monospace().color(theme::MUTED);
+        }
+        if span.link.is_some() {
+            rich = rich.color(theme::ACCENT);
+        }
+        if let Some(url) = &span.link {
+            if safe_link(url) {
+                let response = ui.add(egui::Label::new(rich).sense(egui::Sense::click()).wrap());
+                if response.clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()));
+                }
+                response.on_hover_cursor(egui::CursorIcon::PointingHand);
+            } else {
+                ui.add(egui::Label::new(rich.color(theme::MUTED)).wrap())
+                    .on_hover_text("Blocked unsafe link");
+            }
+        } else {
+            ui.add(egui::Label::new(rich).wrap());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans_text(blocks: &[Block]) -> String {
+        let mut out = String::new();
+        for block in blocks {
+            match &block.kind {
+                BlockKind::Heading { spans, .. } | BlockKind::Paragraph(spans) => {
+                    for span in spans {
+                        out.push_str(&span.text);
+                    }
+                }
+                BlockKind::ListItem { spans, .. } => {
+                    for span in spans {
+                        out.push_str(&span.text);
+                    }
+                }
+                BlockKind::Code { text, .. } => out.push_str(text),
+                BlockKind::Table { head, rows, .. } => {
+                    let head_row = (!head.is_empty()).then_some(head);
+                    for row in head_row.into_iter().chain(rows.iter()) {
+                        for cell in row {
+                            for span in cell {
+                                out.push_str(&span.text);
+                            }
+                        }
+                    }
+                }
+                BlockKind::Rule => {}
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn mermaid_fence_is_kept_as_a_typed_code_block() {
+        let doc = parse("```mermaid\ngraph TD\n  A --> B\n```", false);
+        assert!(doc.blocks.iter().any(|block| matches!(
+            &block.kind,
+            BlockKind::Code { lang: Some(lang), text }
+                if lang == "mermaid" && text.contains("A --> B")
+        )));
+    }
+
+    #[test]
+    fn mermaid_wide_diagrams_open_at_a_readable_scale() {
+        assert_eq!(mermaid_initial_zoom(egui::vec2(500.0, 100.0), 720.0), 1.0);
+        let wide = mermaid_initial_zoom(egui::vec2(2000.0, 100.0), 720.0);
+        assert!((wide - 2.222_222).abs() < 0.0001);
+    }
+
+    #[test]
+    fn mermaid_geometry_fits_wide_and_tall_diagrams() {
+        let wide = mermaid_geometry(
+            egui::vec2(1000.0, 500.0),
+            500.0,
+            520.0,
+            1.0,
+            egui::Vec2::ZERO,
+        );
+        assert!((wide.display_scale - 0.5).abs() < 0.0001);
+        assert_eq!(wide.viewport, egui::vec2(500.0, 250.0));
+        assert_eq!(wide.offset, egui::Vec2::ZERO);
+        assert_eq!(wide.max_pan, egui::Vec2::ZERO);
+
+        let small = mermaid_geometry(
+            egui::vec2(200.0, 100.0),
+            800.0,
+            520.0,
+            1.0,
+            egui::Vec2::ZERO,
+        );
+        assert_eq!(small.display_scale, 1.0);
+        assert_eq!(small.viewport, egui::vec2(800.0, 140.0));
+        assert_eq!(small.offset, egui::vec2(300.0, 20.0));
+
+        let tall = mermaid_geometry(
+            egui::vec2(100.0, 1000.0),
+            800.0,
+            520.0,
+            1.0,
+            egui::vec2(0.0, -100.0),
+        );
+        assert_eq!(tall.viewport, egui::vec2(800.0, 520.0));
+        assert_eq!(tall.max_pan, egui::vec2(0.0, 480.0));
+        assert_eq!(tall.offset, egui::vec2(350.0, -100.0));
+    }
+
+    #[test]
+    fn mermaid_wheel_pans_a_tall_diagram() {
+        let doc = parse(
+            "```mermaid\ngraph TD\n  A --> B\n  B --> C\n  C --> D\n  D --> E\n  E --> F\n  F --> G\n  G --> H\n  H --> I\n  I --> J\n  J --> K\n  K --> L\n```",
+            false,
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let id = egui::Id::unique(("mermaid_view", 1, 0));
+        let mut canvas = None;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, &doc, 1, MarkdownMargins::default());
+            });
+            frame.textures_delta.clear();
+            canvas = frame
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == theme::DOMINANT
+                            && rect.rect.width() > 200.0
+                            && rect.rect.height() >= MERMAID_MIN_VIEWPORT_HEIGHT =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                });
+        }
+        let canvas = canvas.expect("diagram canvas");
+        let mut wheel = input.clone();
+        wheel.events = vec![
+            egui::Event::PointerMoved(canvas.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -120.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::default(),
+            },
+        ];
+        let mut frame = ctx.run_ui(wheel, |ui| {
+            show(ui, &doc, 1, MarkdownMargins::default());
+        });
+        frame.textures_delta.clear();
+        let state = ctx
+            .data(|data| data.get_temp::<MermaidViewState>(id))
+            .expect("mermaid view state");
+        assert!(
+            state.pan.y.abs() > 1.0,
+            "wheel over a tall diagram should pan it, pan={:?}",
+            state.pan
+        );
+    }
+
+    #[test]
+    fn mermaid_view_state_is_cached_across_frames() {
+        let doc = parse("```mermaid\ngraph TD\n  Start --> Finish\n```", false);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, &doc, 1, MarkdownMargins::default());
+            });
+            frame.textures_delta.clear();
+        }
+        let state = ctx
+            .data(|data| {
+                data.get_temp::<MermaidViewState>(egui::Id::unique(("mermaid_view", 1, 0)))
+            })
+            .expect("mermaid view state");
+        assert!(state.natural.x > 0.0 && state.natural.y > 0.0);
+        assert_eq!(state.zoom, 1.0);
+        assert_eq!(state.pan, egui::Vec2::ZERO);
+    }
+
+    #[test]
+    fn mermaid_drag_pans_a_zoomed_diagram() {
+        let doc = parse(
+            "```mermaid\ngraph LR\n  A[Start with an extremely long descriptive label] --> B[Second extremely long descriptive label]\n  B --> C[Third extremely long descriptive label]\n  C --> D[Fourth extremely long descriptive label]\n```",
+            false,
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let id = egui::Id::unique(("mermaid_view", 1, 0));
+        let mut canvas = None;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, &doc, 1, MarkdownMargins::default());
+            });
+            frame.textures_delta.clear();
+            canvas = frame
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.fill == theme::DOMINANT
+                            && rect.rect.width() > 200.0
+                            && rect.rect.height() >= MERMAID_MIN_VIEWPORT_HEIGHT =>
+                    {
+                        Some(rect.rect)
+                    }
+                    _ => None,
+                });
+        }
+        let canvas = canvas.expect("diagram canvas");
+        let mut state = ctx
+            .data(|data| data.get_temp::<MermaidViewState>(id))
+            .expect("mermaid view state");
+        state.zoom = 4.0;
+        ctx.data_mut(|data| data.insert_temp(id, state));
+        let mut frame = ctx.run_ui(input.clone(), |ui| {
+            show(ui, &doc, 1, MarkdownMargins::default());
+        });
+        frame.textures_delta.clear();
+
+        let mut pressed = input.clone();
+        pressed.events = vec![
+            egui::Event::PointerMoved(canvas.center()),
+            egui::Event::PointerButton {
+                pos: canvas.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            },
+            egui::Event::PointerMoved(canvas.center() - egui::vec2(80.0, 0.0)),
+        ];
+        let mut frame = ctx.run_ui(pressed, |ui| {
+            show(ui, &doc, 1, MarkdownMargins::default());
+        });
+        frame.textures_delta.clear();
+
+        let mut dragged = input.clone();
+        dragged.events = vec![egui::Event::PointerMoved(
+            canvas.center() - egui::vec2(160.0, 0.0),
+        )];
+        let mut frame = ctx.run_ui(dragged, |ui| {
+            show(ui, &doc, 1, MarkdownMargins::default());
+        });
+        frame.textures_delta.clear();
+        let state = ctx
+            .data(|data| data.get_temp::<MermaidViewState>(id))
+            .expect("mermaid view state");
+        let geometry = mermaid_geometry(
+            state.natural,
+            720.0,
+            MERMAID_MAX_VIEWPORT_HEIGHT,
+            state.zoom,
+            state.pan,
+        );
+        assert!(
+            state.pan.x < -1.0,
+            "dragging the canvas should pan it, pan={:?} zoom={} natural={:?} max_pan={:?} canvas={:?}",
+            state.pan,
+            state.zoom,
+            state.natural,
+            geometry.max_pan,
+            canvas
+        );
+    }
+
+    #[test]
+    fn mermaid_click_directives_are_removed() {
+        let source = "graph TD\n  A --> B\n  click A \"https://example.com\"\n";
+        let sanitized = strip_mermaid_actions(source);
+        assert!(sanitized.contains("A --> B"));
+        assert!(!sanitized.contains("click A"));
+    }
+
+    #[test]
+    fn mermaid_render_smoke_is_bounded() {
+        let doc = parse(
+            "```mermaid\ngraph TD\n  Start --> Finish\n```\n\n```mermaid\nnot-a-real-diagram\n```",
+            false,
+        );
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, &doc, 1, MarkdownMargins::default());
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn oversized_mermaid_falls_back_to_source_without_panicking() {
+        let body = "A --> B\n".repeat(MAX_MERMAID_BYTES / 4);
+        let doc = parse(&format!("```mermaid\ngraph TD\n{body}```"), false);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(ui, &doc, 1, MarkdownMargins::default());
+            });
+            frame.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn headings_inline_and_code_blocks() {
+        let doc = parse(
+            "# Title\n\nA **bold** and *italic* and `code`.\n\n```rust\nfn main() {}\n```",
+            false,
+        );
+        assert!(matches!(
+            doc.blocks[0].kind,
+            BlockKind::Heading { level: 1, .. }
+        ));
+        let text = spans_text(&doc.blocks);
+        assert!(text.contains("A bold and italic and code."));
+        assert!(doc
+            .blocks
+            .iter()
+            .any(|b| matches!(&b.kind, BlockKind::Code { lang: Some(lang), text } if lang == "rust" && text.contains("fn main"))));
+    }
+
+    #[test]
+    fn table_source_and_alignment_are_captured() {
+        let source = "before\n\n| A | B |\n|:--|--:|\n| 1 | 2 |\n\nafter\n";
+        let doc = parse(source, false);
+        let (range, align) = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table { source, align, .. } => {
+                    source.clone().map(|range| (range, align))
+                }
+                _ => None,
+            })
+            .expect("table range");
+        assert_eq!(
+            align.as_slice(),
+            &[TableAlignment::Left, TableAlignment::Right]
+        );
+        let text = &source[range];
+        assert!(text.starts_with("| A | B |"));
+        assert!(text.contains("| 1 | 2 |"));
+        assert!(!text.contains("after"));
+    }
+
+    fn test_span(text: &str) -> Span {
+        Span {
+            text: text.to_owned(),
+            bold: false,
+            italic: false,
+            code: false,
+            strike: false,
+            html: false,
+            link: None,
+        }
+    }
+
+    #[test]
+    fn table_markdown_round_trips_styles_and_escapes() {
+        let mut header = test_span("H|1");
+        header.bold = true;
+        let head = vec![vec![header], vec![test_span("H2")]];
+        let mut code = test_span("a`b");
+        code.code = true;
+        let mut link = test_span("link");
+        link.link = Some(Arc::from("https://example.test/a|b"));
+        let rows = vec![vec![vec![code], vec![link]]];
+        let markdown = table_markdown(&head, &rows, &[TableAlignment::Left, TableAlignment::Right]);
+        let doc = parse(&markdown, false);
+        let (new_head, new_rows, new_align) = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table {
+                    head, rows, align, ..
+                } => Some((head, rows, align)),
+                _ => None,
+            })
+            .expect("generated table parses");
+        assert_eq!(new_head.len(), 2);
+        assert_eq!(new_rows.len(), 1);
+        assert_eq!(new_align, &[TableAlignment::Left, TableAlignment::Right]);
+        assert_eq!(
+            spans_text(&[Block {
+                kind: BlockKind::Table {
+                    head: new_head.clone(),
+                    rows: new_rows.clone(),
+                    align: new_align.clone(),
+                    source: None,
+                },
+                quote: 0,
+                indent: 0,
+            }]),
+            "H|1H2a`blink"
+        );
+        assert!(new_rows[0][1][0].link.is_some());
+    }
+
+    #[test]
+    fn table_operations_preserve_shape_and_selection() {
+        let cell = |text: &str| vec![test_span(text)];
+        let mut head = vec![cell("A"), cell("B")];
+        let mut rows = vec![vec![cell("1"), cell("2")]];
+        let mut align = vec![TableAlignment::None, TableAlignment::Right];
+        let next = apply_table_op(
+            &mut head,
+            &mut rows,
+            &mut align,
+            TableOp::InsertColumn(1),
+            Some(TableCell { row: 1, col: 0 }),
+        );
+        assert_eq!(next, Some(TableCell { row: 1, col: 1 }));
+        assert_eq!(head.len(), 3);
+        assert_eq!(rows[0].len(), 3);
+        assert_eq!(
+            align,
+            [
+                TableAlignment::None,
+                TableAlignment::None,
+                TableAlignment::Right
+            ]
+        );
+
+        let next = apply_table_op(
+            &mut head,
+            &mut rows,
+            &mut align,
+            TableOp::InsertRow(1),
+            Some(TableCell { row: 1, col: 2 }),
+        );
+        assert_eq!(next, Some(TableCell { row: 2, col: 2 }));
+        assert_eq!(rows.len(), 2);
+
+        let next = apply_table_op(
+            &mut head,
+            &mut rows,
+            &mut align,
+            TableOp::DeleteRow(0),
+            Some(TableCell { row: 2, col: 2 }),
+        );
+        assert_eq!(next, Some(TableCell { row: 1, col: 2 }));
+        assert_eq!(rows.len(), 1);
+
+        let next = apply_table_op(
+            &mut head,
+            &mut rows,
+            &mut align,
+            TableOp::DeleteColumn(1),
+            Some(TableCell { row: 1, col: 2 }),
+        );
+        assert_eq!(next, Some(TableCell { row: 1, col: 1 }));
+        assert_eq!(head.len(), 2);
+        assert_eq!(align, [TableAlignment::None, TableAlignment::Right]);
+    }
+
+    #[test]
+    fn list_and_table_are_structured() {
+        let doc = parse("- one\n- two\n\n| A | B |\n|---|---|\n| 1 | 2 |\n", false);
+        assert_eq!(
+            doc.blocks
+                .iter()
+                .filter(|b| matches!(b.kind, BlockKind::ListItem { .. }))
+                .count(),
+            2
+        );
+        assert!(doc.blocks.iter().any(|b| matches!(
+            &b.kind,
+            BlockKind::Table { head, rows, .. } if head.len() == 2 && rows.len() == 1
+        )));
+    }
+
+    #[test]
+    fn list_continuations_keep_their_indent() {
+        let doc = parse("- first\n\n  continuation\n", false);
+        assert!(
+            doc.blocks.iter().any(|b| {
+                matches!(b.kind, BlockKind::ListItem { depth: 0, .. }) && b.indent == 0
+            })
+        );
+        assert!(
+            doc.blocks
+                .iter()
+                .any(|b| { matches!(b.kind, BlockKind::Paragraph(_)) && b.indent == 1 })
+        );
+    }
+
+    #[test]
+    fn model_budgets_stop_pathological_documents() {
+        let many_blocks = "a\n\n".repeat(MAX_BLOCKS + 10);
+        let doc = parse(&many_blocks, false);
+        assert!(doc.truncated);
+        assert_eq!(doc.blocks.len(), MAX_BLOCKS);
+
+        let many_spans = "*a* ".repeat(MAX_SPANS);
+        let doc = parse(&many_spans, false);
+        assert!(doc.truncated);
+        let spans = doc
+            .blocks
+            .iter()
+            .map(|block| match &block.kind {
+                BlockKind::Paragraph(spans) => spans.len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        assert!(spans <= MAX_SPANS + 1);
+
+        let columns = MAX_TABLE_CELLS + 5;
+        let mut table = String::from("|");
+        for _ in 0..columns {
+            table.push_str("a|");
+        }
+        table.push('\n');
+        table.push('|');
+        for _ in 0..columns {
+            table.push_str("-|");
+        }
+        table.push('\n');
+        let doc = parse(&table, false);
+        assert!(doc.truncated, "oversized tables are cut by the cell budget");
+        let (head, source) = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table { head, source, .. } => Some((head, source)),
+                _ => None,
+            })
+            .expect("the partial table is kept");
+        assert!(!head.is_empty());
+        assert!(head.len() <= MAX_TABLE_CELLS);
+        assert!(source.is_none(), "a cut-off table must stay read-only");
+    }
+
+    #[test]
+    fn huge_paragraphs_are_split_into_bounded_spans() {
+        let text = "a".repeat(MAX_SPAN_BYTES * 2 + 5);
+        let doc = parse(&text, false);
+        let spans = match &doc.blocks.first().unwrap().kind {
+            BlockKind::Paragraph(spans) => spans,
+            other => panic!("expected paragraph, got {other:?}"),
+        };
+        assert!(spans.len() > 1);
+        assert!(spans.iter().all(|span| span.text.len() <= MAX_SPAN_BYTES));
+        assert_eq!(
+            spans.iter().map(|span| span.text.len()).sum::<usize>(),
+            text.len()
+        );
+    }
+
+    #[test]
+    fn huge_code_blocks_are_bounded() {
+        let text = format!("```\n{}\n```", "x".repeat(MAX_CODE_BYTES + 10));
+        let doc = parse(&text, false);
+        assert!(doc.truncated);
+        let code = doc
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Code { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("the partial code block is kept");
+        assert_eq!(code.len(), MAX_CODE_BYTES);
+        assert!(code.bytes().all(|byte| byte == b'x'));
+    }
+
+    #[test]
+    fn html_is_inert_and_images_do_not_load() {
+        let doc = parse(
+            "<script>alert(1)</script>\n\n<img src=\"https://example.com/y.png\">\n\n![alt text](https://example.com/x.png)",
+            false,
+        );
+        let html = doc.blocks.iter().flat_map(|b| match &b.kind {
+            BlockKind::Paragraph(spans) => spans.iter(),
+            _ => [].iter(),
+        });
+        assert!(
+            html.into_iter()
+                .any(|s| s.html && s.text.contains("script"))
+        );
+        let text = spans_text(&doc.blocks);
+        assert!(text.contains("alt text"));
+        assert!(text.contains("<img src="), "raw image tag stays inert text");
+        assert!(
+            text.contains("example.com/y.png"),
+            "raw HTML is shown as text"
+        );
+        assert!(
+            !text.contains("example.com/x.png"),
+            "Markdown image URLs are not kept"
+        );
+    }
+
+    #[test]
+    fn only_safe_link_schemes_are_clickable() {
+        assert!(safe_link("https://example.com"));
+        assert!(safe_link("HTTPS://example.com"));
+        assert!(safe_link("http://example.com"));
+        assert!(safe_link("mailto:user@example.com"));
+        assert!(!safe_link("javascript:alert(1)"));
+        assert!(!safe_link("file:///C:/secret.txt"));
+        assert!(!safe_link("data:text/html,x"));
+        assert!(!safe_link("https://example.com/\nnext"));
+        let long_url = format!("https://example.com/{}", "x".repeat(MAX_LINK_BYTES));
+        assert!(!safe_link(&long_url));
+        let doc = parse(
+            "[bad](javascript:alert(1)) [entity](javascript&#x3A;alert(1)) [good](https://example.com)",
+            false,
+        );
+        let links: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|b| match &b.kind {
+                BlockKind::Paragraph(spans) => spans.iter(),
+                _ => [].iter(),
+            })
+            .filter_map(|s| s.link.as_deref())
+            .collect();
+        assert_eq!(
+            links,
+            [
+                "javascript:alert(1)",
+                "javascript:alert(1)",
+                "https://example.com"
+            ]
+        );
+        assert!(!safe_link(links[0]));
+        assert!(!safe_link(links[1]));
+        assert!(safe_link(links[2]));
+
+        let doc = parse(&format!("[long]({long_url})"), false);
+        assert!(
+            matches!(&doc.blocks[0].kind, BlockKind::Paragraph(spans) if spans[0].link.is_none())
+        );
+    }
+
+    #[test]
+    fn link_destinations_are_shared_between_inline_spans() {
+        let doc = parse(
+            "[**a** and **b**](https://example.com/a/really/long/destination)",
+            false,
+        );
+        let links: Vec<_> = doc
+            .blocks
+            .iter()
+            .flat_map(|block| match &block.kind {
+                BlockKind::Paragraph(spans) => spans.iter(),
+                _ => [].iter(),
+            })
+            .filter_map(|span| span.link.clone())
+            .collect();
+        assert!(links.len() >= 2);
+        assert!(links.iter().all(|link| Arc::ptr_eq(link, &links[0])));
+    }
+
+    #[test]
+    fn empty_and_truncated() {
+        let doc = parse("", true);
+        assert!(doc.blocks.is_empty());
+        assert!(doc.truncated);
+    }
+
+    #[test]
+    fn egui_smoke_renders_every_block_kind() {
+        let text = "# Heading\n\n> quoted **text**\n\n- one\n  - nested\n\n1. ordered\n\n```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| 1 | [link](https://example.com) |\n\n---\n\n![alt](https://example.com/x.png)\n\n<script>alert(1)</script>\n";
+        let doc = parse(text, true);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            let mut full = ctx.run_ui(input.clone(), |ui| {
+                show(
+                    ui,
+                    &doc,
+                    1,
+                    MarkdownMargins {
+                        horizontal: 48,
+                        vertical: 16,
+                    },
+                )
+            });
+            full.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn editable_table_paints_selection_and_structure_controls() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |\n", false);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        let mut states = TableUiStates::default();
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins {
+                        horizontal: 32,
+                        vertical: 12,
+                    },
+                    true,
+                );
+            });
+            frame.textures_delta.clear();
+            texts.clear();
+            for clipped in &frame.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+        }
+        let strings: Vec<&str> = texts.iter().map(|(text, ..)| text.as_str()).collect();
+        assert!(strings.contains(&"Table"), "{strings:?}");
+        assert!(strings.contains(&"+ Row"), "{strings:?}");
+        assert!(strings.contains(&"+ Column"), "{strings:?}");
+        for cell in ["A", "B", "1", "2"] {
+            assert!(
+                strings.contains(&cell),
+                "missing cell {cell:?}: {strings:?}"
+            );
+        }
+        assert!(
+            strings
+                .iter()
+                .any(|text| text.contains("double-click a plain cell")),
+            "{strings:?}"
+        );
+    }
+
+    #[test]
+    fn pending_cell_edit_commits_without_enter() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |\n", false);
+        let mut states = TableUiStates::default();
+        let state = states.state_mut(0);
+        state.selected = Some(TableCell { row: 1, col: 0 });
+        state.editing = Some(TableCell { row: 1, col: 0 });
+        state.editor = "19".to_owned();
+        state.original = "1".to_owned();
+        state.revision = 0;
+        let edits = pending_table_edits(&mut states, &doc, 0);
+        let action = edits
+            .first()
+            .expect("pending cell edit produces a rewrite")
+            .action
+            .clone();
+        assert!(
+            action.markdown.contains("| 19 | 2 |"),
+            "{}",
+            action.markdown
+        );
+        assert!(states.has_pending_edit());
+        states.finish_edit(0);
+        assert!(!states.has_pending_edit());
+
+        let state = states.state_mut(0);
+        state.editing = Some(TableCell { row: 1, col: 1 });
+        state.editor = "stale".to_owned();
+        state.original = "2".to_owned();
+        state.revision = 0;
+        let edits = pending_table_edits(&mut states, &doc, 1);
+        assert!(edits.is_empty());
+        assert!(!states.has_pending_edit());
+    }
+
+    #[test]
+    fn pending_edits_in_multiple_tables_are_all_committed() {
+        let doc = parse("| A |\n| --- |\n| 1 |\n\n| C |\n| --- |\n| 3 |\n", false);
+        let mut states = TableUiStates::default();
+        for (index, text, original) in [(0, "11", "1"), (1, "33", "3")] {
+            let state = states.state_mut(index);
+            let cell = TableCell { row: 1, col: 0 };
+            state.selected = Some(cell);
+            state.editing = Some(cell);
+            state.editor = text.to_owned();
+            state.original = original.to_owned();
+            state.revision = 0;
+        }
+        let edits = pending_table_edits(&mut states, &doc, 0);
+        assert_eq!(edits.len(), 2);
+        assert!(edits.iter().any(|e| e.action.markdown.contains("| 11 |")));
+        assert!(edits.iter().any(|e| e.action.markdown.contains("| 33 |")));
+        assert!(states.has_pending_edit());
+        states.finish_edit(0);
+        states.finish_edit(1);
+        assert!(!states.has_pending_edit());
+    }
+
+    #[test]
+    fn dragging_a_column_edge_resizes_the_column() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut boundary = None;
+        let mut before = None;
+        let mut after = None;
+        for frame_index in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some((x, y)) = boundary {
+                let pos = egui::pos2(x, y);
+                raw.events.push(egui::Event::PointerMoved(pos));
+                if frame_index == 1 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                } else if frame_index == 2 {
+                    raw.events
+                        .push(egui::Event::PointerMoved(egui::pos2(x + 60.0, y)));
+                } else if frame_index == 3 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos: egui::pos2(x + 60.0, y),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins {
+                        horizontal: 32,
+                        vertical: 12,
+                    },
+                    true,
+                );
+            });
+            frame.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &frame.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            if let Some((_, x, _, y)) = texts.iter().find(|(text, ..)| text == "B") {
+                if frame_index == 0 {
+                    before = Some(*x);
+                    boundary = Some((x - 3.0, y + 7.0));
+                } else if frame_index == 5 {
+                    after = Some(*x);
+                }
+            }
+        }
+        let before = before.expect("B header before resize");
+        let after = after.expect("B header after resize");
+        assert!(
+            after > before + 20.0,
+            "column B should move right after dragging the A/B edge: {before} -> {after}"
+        );
+    }
+
+    #[test]
+    fn clicking_add_row_returns_a_source_rewrite() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut target = None;
+        let mut action = None;
+        let mut states = TableUiStates::default();
+        for frame_index in 0..4 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            if let Some(pos) = target {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                if frame_index == 1 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                } else if frame_index == 2 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                if let Some(next) = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins {
+                        horizontal: 32,
+                        vertical: 12,
+                    },
+                    true,
+                ) {
+                    action = Some(next);
+                }
+            });
+            frame.textures_delta.clear();
+            if frame_index == 0 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                target = texts
+                    .iter()
+                    .find(|(text, ..)| text == "+ Row")
+                    .map(|(_, x, width, y)| egui::pos2(x + width / 2.0, y + 7.0));
+            }
+        }
+        let action = action.expect("the add-row action is produced");
+        assert_eq!(action.markdown.lines().count(), 4, "{}", action.markdown);
+        assert!(action.markdown.contains("|  |  |"), "{}", action.markdown);
+        assert!(action.source.start <= action.source.end);
+        let reparsed = parse(&action.markdown, false);
+        let rows = reparsed
+            .blocks
+            .iter()
+            .find_map(|block| match &block.kind {
+                BlockKind::Table { rows, .. } => Some(rows),
+                _ => None,
+            })
+            .expect("rewritten table parses");
+        assert_eq!(rows.len(), 2, "{}", action.markdown);
+    }
+
+    #[test]
+    fn double_click_cell_edit_commits_on_enter() {
+        let doc = parse("| A | B |\n| --- | --- |\n| 1 | 2 |\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut target = None;
+        let mut action = None;
+        let mut states = TableUiStates::default();
+        for frame_index in 0..9 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some(pos) = target {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                if matches!(frame_index, 1..=4) {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: matches!(frame_index, 1 | 3),
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            if frame_index == 6 {
+                raw.events.push(egui::Event::Text("9".to_owned()));
+            }
+            if frame_index == 7 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                if let Some(next) = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins {
+                        horizontal: 32,
+                        vertical: 12,
+                    },
+                    true,
+                ) {
+                    action = Some(next);
+                }
+            });
+            frame.textures_delta.clear();
+            if frame_index == 0 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                target = texts
+                    .iter()
+                    .find(|(text, ..)| text == "1")
+                    .map(|(_, x, width, y)| egui::pos2(x + width / 2.0, y + 7.0));
+            }
+        }
+        let action = action.expect("editing a cell returns a source rewrite");
+        assert!(
+            action.markdown.contains("| 19 | 2 |"),
+            "{}",
+            action.markdown
+        );
+    }
+
+    #[test]
+    fn margins_shrink_safely_in_narrow_windows() {
+        assert_eq!(effective_horizontal_margin(800.0, 32), 32.0);
+        assert_eq!(effective_horizontal_margin(800.0, 120), 120.0);
+        assert_eq!(effective_horizontal_margin(200.0, 32), 32.0);
+        assert_eq!(effective_horizontal_margin(160.0, 32), 20.0);
+        assert_eq!(effective_horizontal_margin(100.0, 32), 0.0);
+    }
+
+    fn collect_text(shape: &egui::Shape, out: &mut Vec<(String, f32, f32, f32)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_owned(),
+                text.pos.x,
+                text.galley.size().x,
+                text.pos.y,
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    collect_text(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn rendered_text_stays_inside_the_configured_margins() {
+        let long_line = "word ".repeat(200);
+        let doc = parse(&format!("# Heading\n\nBody text\n\n{long_line}"), false);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut full = None;
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                show(
+                    ui,
+                    &doc,
+                    1,
+                    MarkdownMargins {
+                        horizontal: 64,
+                        vertical: 24,
+                    },
+                );
+            });
+            frame.textures_delta.clear();
+            full = Some(frame);
+        }
+        let mut texts = Vec::new();
+        for clipped in &full.expect("rendered frame").shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        let (_, body_x, body_width, _) = texts
+            .iter()
+            .find(|(text, _, _, _)| text.contains("Body text"))
+            .expect("body text is painted");
+        assert!(*body_x >= 60.0, "body starts inside the left margin");
+        assert!(
+            *body_x + *body_width <= 740.0,
+            "body ends inside the right margin"
+        );
+        assert!(
+            texts.iter().all(|(_, x, _, _)| *x >= 60.0),
+            "every text run starts inside the left margin"
+        );
+        assert!(
+            texts.iter().all(|(_, x, width, _)| *x + *width <= 740.0),
+            "wrapped text ends inside the right margin"
+        );
+        assert!(
+            texts.iter().all(|(_, _, _, y)| *y >= 20.0),
+            "every text run starts below the top margin"
+        );
+    }
+}
