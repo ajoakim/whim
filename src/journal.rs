@@ -693,8 +693,9 @@ mod tests {
         };
         #[cfg(unix)]
         let mut cmd = {
-            let mut c = std::process::Command::new("/bin/true");
-            let _ = &mut c;
+            // `/bin/true` is Linux-only (macOS keeps `true` in /usr/bin); `/bin/sh` is on both.
+            let mut c = std::process::Command::new("/bin/sh");
+            c.args(["-c", "exit 0"]);
             c
         };
         let mut child = cmd.spawn().expect("spawn liveness probe");
