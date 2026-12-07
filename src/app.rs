@@ -2116,7 +2116,7 @@ fn raise_window(_ctx: &egui::Context, frame: &eframe::Frame) {
     use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
-        ShowWindow, SwitchToThisWindow,
+        ShowWindow,
     };
     let Ok(handle) = frame.window_handle() else {
         return;
@@ -2134,25 +2134,32 @@ fn raise_window(_ctx: &egui::Context, frame: &eframe::Frame) {
         if SetForegroundWindow(hwnd) != 0 {
             return;
         }
-        // No foreground grant (the launch came from a background process).
-        // Windows lets an input-queue-attached thread activate a window it
-        // would otherwise refuse; attach only around the retry.
-        let fg = GetForegroundWindow();
-        let mut fg_pid = 0u32;
-        let fg_thread = GetWindowThreadProcessId(fg, &mut fg_pid);
-        let our_thread = GetCurrentThreadId();
-        let attached = fg_thread != 0
-            && fg_thread != our_thread
-            && AttachThreadInput(our_thread, fg_thread, 1) != 0;
-        if attached {
+    }
+    // No foreground grant (the launch came from a background process). Windows
+    // lets an input-queue-attached thread activate a window it would otherwise
+    // refuse, but attaching synchronizes with the foreground thread: if that
+    // app is hung, the call waits until it pumps again. Run the retry on a
+    // detached helper so a hung foreground app can never freeze the UI; the
+    // frame continues and the helper abandons its attempt if it ever returns.
+    let hwnd = hwnd as usize;
+    std::thread::spawn(move || {
+        let hwnd = hwnd as *mut core::ffi::c_void;
+        // SAFETY: `hwnd` belonged to eframe's window when the frame ran; a stale
+        // handle only makes these calls fail.
+        unsafe {
+            let mut fg_pid = 0u32;
+            let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut fg_pid);
+            let our_thread = GetCurrentThreadId();
+            if fg_thread == 0 || fg_thread == our_thread {
+                return;
+            }
+            if AttachThreadInput(our_thread, fg_thread, 1) == 0 {
+                return;
+            }
             SetForegroundWindow(hwnd);
             AttachThreadInput(our_thread, fg_thread, 0);
         }
-        if GetForegroundWindow() != hwnd {
-            // Last resort: Alt+Tab semantics, without injecting any input.
-            SwitchToThisWindow(hwnd, 1);
-        }
-    }
+    });
 }
 
 #[cfg(not(windows))]
