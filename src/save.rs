@@ -996,6 +996,7 @@ mod tests {
         set_readonly(&path, false);
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         }
     }

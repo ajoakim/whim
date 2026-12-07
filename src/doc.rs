@@ -3121,6 +3121,14 @@ mod tests {
     fn adopt_external_keeps_a_clean_doc_clean() {
         let dir = TempDir::new();
         let path = dir.file("clean.txt", b"hello\n");
+        // Backdate the file before opening it: the rewrite below keeps the length, so change
+        // detection rests on `modified`, and a same-tick write on a coarse-timestamp filesystem
+        // would otherwise be invisible and make this test flaky.
+        let aged = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        aged.set_modified(std::time::SystemTime::now() - Duration::from_secs(5))
+            .unwrap();
+        drop(aged);
+
         let opened = open_blocking(&path).unwrap();
         let mut doc = Doc::new(opened, 1, Box::new(|| {}));
         doc.journal_broken = true;
