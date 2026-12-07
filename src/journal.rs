@@ -216,14 +216,38 @@ impl RecoveryJournal {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
             .unwrap_or(0);
-        let path = dir.join(format!(
-            "journal-{}-{millis}.{JOURNAL_EXT}",
-            std::process::id()
-        ));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        // Two documents opened by one process in the same millisecond would
+        // otherwise collide on the name and lose the second journal.
+        let mut opened = None;
+        for attempt in 0..100u32 {
+            let name = if attempt == 0 {
+                format!("journal-{}-{millis}.{JOURNAL_EXT}", std::process::id())
+            } else {
+                format!(
+                    "journal-{}-{millis}-{attempt}.{JOURNAL_EXT}",
+                    std::process::id()
+                )
+            };
+            let candidate = dir.join(name);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    opened = Some((candidate, file));
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let (path, file) = opened.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a journal file name",
+            )
+        })?;
         let mut journal = Self {
             path,
             file,
@@ -765,6 +789,16 @@ mod tests {
         assert!(scan_journals(Path::new("does-not-exist-04-02")).is_empty());
         let dir = TempDir::new();
         assert!(scan_journals(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn journals_opened_in_the_same_millisecond_get_distinct_files() {
+        let dir = TempDir::new();
+        let first = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        let second = RecoveryJournal::open(dir.path(), None, 0, None).unwrap();
+        assert_ne!(first.path, second.path);
+        assert!(first.path.exists());
+        assert!(second.path.exists());
     }
 
     #[test]
