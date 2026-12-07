@@ -48,8 +48,8 @@ Sizes are stripped release binaries; MB/MiB = 1,048,576 bytes. Full method and p
 
 | Metric | Latest result | Budget / note |
 |--------|---------------|---------------|
-| Linux release binary | **14.92 MiB** (15,644,320 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate, 84,320 B headroom |
-| Windows release binary | **11.81 MiB** (12,379,648 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate |
+| Linux release binary | **14.93 MiB** (15,650,352 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate, 78,288 B headroom |
+| Windows release binary | **11.81 MiB** (12,387,328 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate |
 | Warm startup median | **292.5 ms** | Phase 6 local measurement; 300 ms gate, ~200 ms project target |
 | Idle footprint | **70.1 MB** settled working set | 70 MB budget; 0.1 MB over in the Phase 6 run |
 | Idle CPU | **0.00 %** | < 1 % |
