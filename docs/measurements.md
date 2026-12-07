@@ -101,6 +101,7 @@ Linux and Windows CI use software GL (Xvfb/llvmpipe, Mesa llvmpipe) and stay rep
 | 2026-11-19 | 3 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 5.9 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p3 | Size gate PASS: 5.92 MB (6,204,416 B), +0.06 MB over Phase 2 for PieceTable + UndoStack + editing/hex overwrite |
 | 2026-12-04 | 4 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 6.0 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-p4 | Size gate PASS: 6.01 MB (6,298,112 B), +0.09 MB over Phase 3 for the save engine, recovery journal and Save/Save As/recovery-banner UI wiring (`cargo xtask check-size`) |
 | 2026-12-05 | 5 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (bundled-mono) | 6.40 | 241.9 | 516.8 | 232.0 | Warm | 70.4 | 0.00 | 20 GiB sparse | windows-local-glow-p5 | Size PASS 6.40 MB (6,711,808 B), +0.39 MB over Phase 4 for encoding_rs + chardetng. Settled min +20..+30 s; peak 102.1 MB; private 67.6 MB. Idle WS 70.4 MB is +0.4 MB over the 70 MB budget (second run: 72.3 MB); marginal, see the Phase 5 section |
+| 2026-12-07 | 6 | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all) | 11.06 | 292.5 | 536.3 | 273.0 | Warm | 70.1 | 0.11 | 20 GiB sparse | windows-local-glow-p6 | Size PASS 11.06 MiB (11,601,920 B); default-on Parquet accounts for most of the +4.66 MiB over Phase 5. Startup median still under the 300 ms gate but +50.6 ms vs Phase 5. Idle WS 70.1 MB is 0.1 MB over the 70 MB budget (peak 96.9 MB, private 66.9 MB); see the Phase 6 section |
 | 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | default (parquet-all, bundled-mono) | 12.59 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-default | Clean-container release probe; 13,196,848 B. New 15 MiB gate passes. See Plan 1 Linux probe |
 | 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | no Parquet (glow,bundled-mono) | 9.92 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-noparquet | Core table preview without Parquet; 10,401,232 B; report-only line |
 | 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | Snappy-only Parquet (glow,bundled-mono,parquet-snap) | 10.68 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-snappy | 11,202,536 B; full codec set costs 1.90 MiB over this |
@@ -207,3 +208,26 @@ Verdict:
 - **Idle CPU PASS:** 0.00 %.
 - **Idle RSS marginal:** 70.4 MB (run 1) and 72.3 MB (run 2) settled working set against the 70 MB PROJECT.md budget — 0.6 % and 3.3 % over. Phase 5 adds only static codec/model tables (~0.4 MB binary) and per-document state; there is no per-file allocation tied to `encoding_rs`/`chardetng`, and the 20 GiB file is still read lazily (peak private 67.6 MB vs working-set peak 102.1 MB is the same startup transient described in the Idle RSS diagnostic above). The earlier 59.9 MB comparable-table row was measured on a different day/driver state; the bare-eframe baseline in that table was 57.4 MB, so the toolkit+driver floor dominates. Treated as measurement drift/noise rather than a Phase 5 regression; no code change made. Re-measure at the next phase boundary; if it stays above 70 MB, revisit the budget or the driver baseline (the 70 MB line is at the edge of what egui/glow achieves on this machine — see the Idle RAM isolation recommendation).
 
+
+## Phase 6 (search/replace/tail)
+
+Measured 2026-12-07 on the standing local machine (Windows 11, Ryzen 9 5950X, Intel Arc B580), glow backend, default features (`glow,bundled-mono,parquet-all`), 20 GiB sparse file, `cargo xtask measure --bin target/release/whim.exe --file target/measure/20g-p6.bin --runs 5 --idle-secs 30`. The binary was built with `cargo build --release -p whim` at commit `555a7f9` and the size gate was checked separately with `cargo xtask check-size --bin target/release/whim.exe --max-mb 15`.
+
+| Metric | Phase 5 | Phase 6 | Delta |
+|--------|---------|---------|-------|
+| Stripped size | 6.40 MB (6,711,808 B) | 11.06 MiB (11,601,920 B) | +4.66 MiB |
+| Startup median (5 runs) | 241.9 ms | 292.5 ms | +50.6 ms |
+| Startup first run (cold-ish) | 516.8 ms | 536.3 ms | +19.5 ms |
+| In-app startup median | 232.0 ms | 273.0 ms | +41.0 ms |
+| Idle footprint (settled working set) | 70.4 MB | 70.1 MB | -0.3 MB |
+| Idle peak (incl. startup) | 102.1 MB | 96.9 MB | -5.2 MB |
+| Idle private bytes | 67.6 MB | 66.9 MB | -0.7 MB |
+| Idle CPU | 0.00 % | 0.11 % | +0.11 pp |
+
+Verdict:
+- **Binary size PASS:** 11.06 MiB is under the 15 MiB project gate and the CI `check-size` gate. The bulk of the +4.66 MiB over Phase 5 is the default-on `parquet-all` decoder that the Phase 1 size policy enabled after the Phase 5 measurement; search/replace/tail themselves add no new dependency.
+- **Startup PASS, but tighter:** median 292.5 ms is under the 300 ms Phase 1 gate with 7.5 ms of headroom, and the 536.3 ms first run is the cold-ish launch the harness reports separately. Phase 6 adds no startup work (no syntax load, no index warm-up); the drift is within what this machine showed run to run in earlier phases and should be re-checked before Phase 8 packaging.
+- **Idle CPU PASS:** 0.11 %, up from 0.00 % but far under the 1 % budget. Any tailing tab requests a repaint every 250 ms by design; the measurement file was not tailing.
+- **Idle RSS marginal:** 70.1 MB settled working set is 0.1 MB (0.14 %) over the 70 MB PROJECT.md budget — inside the run-to-run drift Phase 5 documented (70.4/72.3 MB). Search state is bounded (50,000 result rows at most) and nothing in Phase 6 scales with file size, so this is the same toolkit+GL floor, not a Phase 6 allocation. Peak and private bytes both dropped versus Phase 5. Re-measure at the Phase 8 boundary; the budget line remains at the edge of what egui/glow achieves here.
+
+Not measured in this pass: Linux and macOS Phase 6 footprints (Linux syntax size is covered by the CI `syntax-size` job at 14.92 MiB), and the `search`/`goto`/`scroll` core-promise workloads, whose 2026-12-07 baseline is recorded in "Plan 5 core-promise metrics" above.

@@ -51,9 +51,9 @@ Requirements for initial release. Each maps to roadmap phases.
 ### Search (SRCH)
 
 - [x] **SRCH-01**: User can find text (plain or regex, case/whole-word options) in files of any size, with progress and cancel
-- [ ] **SRCH-02**: User can find next/previous match from the cursor
-- [ ] **SRCH-03**: User sees all matches streaming into a clickable results list while the search runs
-- [ ] **SRCH-04**: User can replace the current match and replace all (replace-all streams on huge files and is one undo step) — engine complete in 06-02; UI wiring in 06-04
+- [x] **SRCH-02**: User can find next/previous match from the cursor — F3/Shift+F3 and focus-guarded Enter/Shift+Enter in `src/app.rs` (`search_nav`), wrap-once notice; `nav_and_wrap_helpers`, `navigation_wraps_forward_and_backward`
+- [x] **SRCH-03**: User sees all matches streaming into a clickable results list while the search runs — per-tab `SearchState` + bottom panel (`src/view/searchpanel.rs`), 50,000-row cap with true total; `result_state_caps_at_fifty_thousand_and_keeps_true_total`
+- [x] **SRCH-04**: User can replace the current match and replace all (replace-all streams on huge files and is one undo step) — UI wired in 06-04 to the 06-02 transaction; `replace_all_is_one_undo_and_one_redo`, `replace_all_cancel_leaves_bytes_unchanged`, `replace_current_expands_captures_and_encodes_utf16`
 - [x] **SRCH-05**: Search works correctly in the file's encoding (including UTF-16 and legacy encodings)
 
 ### Hex (HEX)
@@ -79,11 +79,11 @@ Requirements for initial release. Each maps to roadmap phases.
 - [x] **OPEN-01**: User can have multiple files open in tabs, with dirty indicators and close-without-saving prompts
 - [x] **OPEN-02**: User can open files by drag & drop onto the window
 - [x] **OPEN-03**: User can open a file from the terminal with `whim <file>` — `src/args.rs` and `src/main.rs`; release artifacts are still pending
-- [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS
-- [ ] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance)
-- [ ] **OPEN-06**: User can reopen recent files from a recent-files list
-- [ ] **OPEN-07**: Last session's tabs (and scroll positions) are restored on launch
-- [ ] **OPEN-08**: User can follow a growing file (tail mode) so new lines appear and auto-scroll
+- [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS — `src/assoc.rs` registers `HKCU` ProgId/capabilities on Windows and a user `.desktop` entry on Linux; macOS needs `CFBundleDocumentTypes` + Apple Events
+- [x] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance) — `src/instance.rs` (user-scoped named pipe on Windows, `$XDG_RUNTIME_DIR` socket on Unix, peer SID/UID checks), wired in `src/main.rs`; 6 unit tests; two-process GUI UAT pending
+- [ ] **OPEN-06**: User can reopen recent files from a recent-files list — `recent_paths` is persisted and bounded in `src/config.rs`, but no menu lists it yet
+- [x] **OPEN-07**: Last session's tabs (and scroll positions) are restored on launch — `restore_session`/`capture_session` in `src/app.rs` persist file-backed tab paths, scroll and caret; GUI UAT pending
+- [x] **OPEN-08**: User can follow a growing file (tail mode) so new lines appear and auto-scroll — `src/doc.rs` tail state/250 ms polling/8 MiB appends, View > Tail, Follow chip; `tail_appends_cleanly_and_stops_on_truncate_and_delete`
 - [x] **OPEN-09**: User can open a file via File > Open (Ctrl/Cmd+O) using the native OS file dialog
 
 ### UI & Preferences (UI)
@@ -191,11 +191,11 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SAVE-06 | Phase 5 | Complete |
 | SAVE-07 | Phase 5 | Complete |
 | SRCH-01 | Phase 6 | Complete |
-| SRCH-02 | Phase 6 | Pending |
-| SRCH-03 | Phase 6 | Pending |
-| SRCH-04 | Phase 6 | Engine complete (UI pending 06-04) |
+| SRCH-02 | Phase 6 | Complete — 06-04 navigation helpers + app wiring |
+| SRCH-03 | Phase 6 | Complete — 06-03 panel/results list |
+| SRCH-04 | Phase 6 | Complete — 06-02 engine + 06-04 UI |
 | SRCH-05 | Phase 6 | Complete |
-| OPEN-08 | Phase 6 | Pending |
+| OPEN-08 | Phase 6 | Complete — 06-05 tail mode |
 | VIEW-01 | Phase 7 | Done |
 | VIEW-02 | Phase 7 | Done |
 | VIEW-03 | Phase 7 | Complete — Plan 4 viewport highlighter |
@@ -204,10 +204,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | VIEW-06 | Phase 7 | Pending |
 | SRCH-06 | Phase 7 | Complete — Plan 4 search overlay |
 | OPEN-03 | Phase 8 | Complete — CLI path works; release artifacts pending |
-| OPEN-04 | Phase 8 | Pending |
-| OPEN-05 | Phase 8 | Pending |
-| OPEN-06 | Phase 8 | Pending |
-| OPEN-07 | Phase 8 | Pending |
+| OPEN-04 | Phase 8 | Partial — Windows/Linux registration shipped; macOS pending |
+| OPEN-05 | Phase 8 | Complete — single-instance forwarding shipped (GUI UAT pending) |
+| OPEN-06 | Phase 8 | Pending — paths persisted, no menu |
+| OPEN-07 | Phase 8 | Complete — session restore shipped (GUI UAT pending) |
 | UI-02 | Phase 8 | Pending |
 | UI-03 | Phase 8 | Pending |
 | PERF-03 | Phase 8 | Pending — builds measured 9.63 (Windows) / 12.59 MiB (Linux), release artifacts pending |
@@ -220,6 +220,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 - **ENC-02:** 05-01 delivers detection, codecs and Convert & Save; the Phase 5 verification and Known limitations record that selecting an encoding only arms Convert & Save, not an in-place reinterpretation. The checkbox stays open until that path lands.
 - **OPEN-03:** `Args.path` and `WhimApp::new` open the CLI path; this is shipped behavior, not a release-packaging claim.
 - **PERF-03:** both release builds are under the 15 MiB gate, but Windows/Linux downloadable artifacts are Phase 8 work and are not published.
+- **SRCH-02/03/04, OPEN-08:** `.planning/phases/06-search-replace-tail/06-VERIFICATION.md` and the 06-03/04/05 summaries. Automated PASS (442 unit + 31 integration + 26 xtask tests); the interactive GUI checks are recorded as SKIP pending human UAT. SRCH-04's 20 GiB Replace All smoke is not automated.
+- **OPEN-05/07:** implemented and unit-tested (`src/instance.rs` 6 tests, `config` session round-trip test), but neither has a two-process or relaunch GUI test; both are marked complete on code evidence with UAT still pending, the same convention as SAVE-09.
 
 **Coverage:**
 - v1 requirements: 62 total
@@ -229,4 +231,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-10-31*
-*Last updated: 2026-12-07 after the Plan 9 truth pass (Phase 4 SAVE reconciliation, ENC-02 partial, OPEN-03 evidence)*
+*Last updated: 2026-12-07 after the Phase 6 close-out (SRCH-02/03/04 and OPEN-08 complete; Phase 8 shipped slices annotated)*

@@ -3,15 +3,15 @@ gsd_state_version: 1.0
 milestone: v1.0
 milestone_name: milestone
 status: executing
-stopped_at: Phase 6 plan 2/6; Plan 9 docs truth pass completed 2026-12-07
+stopped_at: Phase 6 closed out (automated PASS, 06-VERIFICATION.md written); manual GUI UAT pending
 last_updated: "2026-12-07T00:00:00.000Z"
 last_activity: 2026-12-07
 progress:
   total_phases: 8
-  completed_phases: 5
+  completed_phases: 6
   total_plans: 34
-  completed_plans: 30
-  percent: 88
+  completed_plans: 34
+  percent: 100
 ---
 
 # Project State
@@ -21,24 +21,24 @@ progress:
 See: .planning/PROJECT.md (updated 2026-12-07).
 
 **Core value:** Any file, of any size, opens instantly and can be viewed and edited without the app ever loading the whole file into memory.
-**Current focus:** Phase 6 — Search, Replace & Tail.
+**Current focus:** Phase 7 remainder (VIEW-06) and the Phase 8 slices that are not yet built.
 
 ## Current Position
 
-Phase: 6 (Search, Replace & Tail) — EXECUTING
-Plan: 2 of 6
-Status: 06-01 (streaming search engine) and 06-02 (one-undo replace transaction) are complete. 06-03…06-06 (search panel, F3/replace UI, tail, verification) are pending.
-Last activity: 2026-12-07 — Plan 9 docs truth pass: README, requirements, state, concerns and phase summaries reconciled with the code. No Phase 6 UI code was added by that pass.
+Phase: 6 (Search, Replace & Tail) — COMPLETE (automated scope)
+Plan: 6 of 6
+Status: 06-01…06-06 delivered. Search, replace and tail are implemented and green (442 unit + 31 integration + 26 xtask tests, clippy/fmt clean). `06-VERIFICATION.md` records automated PASS with every GUI check `[~] SKIP`; Phase 5 and Phase 6 both still need a human UAT pass.
+Last activity: 2026-12-07 — Phase 6 close-out: verification run, `06-VERIFICATION.md`, retroactive 06-03/04/05 summaries, Phase 6 footprint, and ROADMAP/REQUIREMENTS/STATE reconciliation with the shipped code.
 
-Progress: 30/34 plans (88%).
+Progress: 34/34 planned plans (100%).
 
-Phase 5 is complete for its automated scope; its manual GUI UAT is still pending. Markdown, table and Mermaid rendering are shipped. Syntax highlighting is not implemented; only the optional `syntax` size seam exists.
+Phase 7 is partial: Markdown, tables, Mermaid, syntax highlighting and search marking ship; VIEW-06 (custom `.sublime-syntax` definitions) does not. Phase 8 has shipped slices (CLI, single instance, Windows/Linux default-app registration, session restore, tag release workflow) that are not yet broken into plans or verified.
 
 ## Performance Metrics
 
 **Velocity:**
 
-- Total plans completed: 30
+- Total plans completed: 34
 - Average duration: -
 - Total execution time: 0 hours
 
@@ -47,7 +47,7 @@ Phase 5 is complete for its automated scope; its manual GUI UAT is still pending
 | Phase | Plans | Total | Avg/Plan |
 |-------|-------|-------|----------|
 | 5 | 4 | 4 | - |
-| 6 | 2 | 6 | - |
+| 6 | 6 | 6 | - |
 
 **Recent Trend:**
 
@@ -55,6 +55,7 @@ Phase 5 is complete for its automated scope; its manual GUI UAT is still pending
 - Trend: -
 
 | Phase 5 P04 | 35 min | 5 tasks | 4 files |
+| Phase 6 P06 | verification pass | 4 tasks | 5 files |
 
 ## Accumulated Context
 
@@ -71,36 +72,34 @@ Decisions are logged in PROJECT.md Key Decisions table. Recent decisions affecti
 - [Phase 5]: External change detection is metadata-only `(len, modified)` polling every 2 s plus a window-focus edge; never a whole-file read.
 - [Phase 5]: "Keep editing" rebases via FileSource::reidentified + PieceTable::swap_original, keeping add-buffer edits at their offsets.
 - [Phase 5]: UI-SPEC Save/Save-As contradiction resolved toward the non-destructive rule: in-place Save disabled while path_gone, Save As stays enabled.
-- [Phase 5]: 05-04: integration target root tests/integration.rs added with #[path] so cargo test --test integration runs the encoding/tabs/safety module.
-- [Phase 5]: 05-04: tab flows validated at the per-document layer (Tab is private in app.rs); app strip/close/dialog remain covered by 05-02 unit tests + manual UAT.
-- [Phase 5]: 05-04: manual GUI UAT recorded as SKIP (automated agent) with automated proxies PASS; Phase 5 sign-off pending human UAT.
-- [Phase 5]: 05-04: idle RSS 70.4/72.3 MB is 0.6-3.3% over the 70 MB budget, documented as driver drift; size 6.40 MB (pre-Parquet) and startup 241.9 ms pass.
 - [Phase 6]: 06-01 search decodes each raw window at a decoder-safe boundary instead of carrying encoder state; a 1 KiB checkpoint map plus re-encoding maps matches to exact file bytes for UTF-8, UTF-16 and legacy codecs.
-- [Phase 6]: 06-01 trims only to the first unprocessed offset while a boundary match is deferred; this keeps long regex matches alive without retaining the whole file.
-- [Phase 6]: 06-02 Replace All reads every old span once before mutating, applies spans high-to-low, normalizes the undo group to document order, and commits the whole transaction as one group (with batch endpoint versions/selection).
+- [Phase 6]: 06-02 Replace All reads every old span once before mutating, applies spans high-to-low, normalizes the undo group to document order, and commits the whole transaction as one group.
+- [Phase 6]: 06-03 `Ctrl+H` opens Replace, so hex view moved to `Ctrl+Shift+H`; results are capped at 50,000 rows while the true total keeps counting.
+- [Phase 6]: 06-04 navigation works from the streamed rows and only wraps after the search finishes; Enter/Shift+Enter navigate only while no widget has focus so the editor keeps its newline.
+- [Phase 6]: 06-05 tail appends at most 8 MiB per 250 ms poll through a reidentified handle, never journals tail bytes, and leaves truncation/deletion to the Phase 5 paths.
 - [Plan 1]: Parquet is optional/default-on (`parquet-all`), with `parquet-snap` for constrained builds; the Linux default is 12.59 MiB and the hard gate is 15 MiB.
-- [Plan 1]: The optional `syntax` feature measures 14.60 MiB with a load probe, leaving 0.40 MiB for Plan 4's real integration; normal builds stay lazy.
+- [Plan 1]: The optional `syntax` feature measures 14.60 MiB with a load probe; the shipped syntax integration is 14.92 MiB on Linux, leaving 85,680 B under the 15 MiB gate.
 
 ### Pending Todos
 
-- 06-03: bottom search panel and app wiring
-- 06-04: find next/previous and replace UI
-- 06-05: tail mode
-- 06-06: cross-module verification, footprint/UAT
+- Human GUI UAT for Phase 5 (encoding/tabs/file-change) and Phase 6 (search/replace/tail) per the recorded checklists.
+- Phase 8 remaining: theme/font/zoom (UI-02/03), recents menu (OPEN-06), macOS associations + Apple Events (OPEN-04), release-artifact verification and final footprint audit (PERF-03).
+- Phase 7 remaining: VIEW-06 custom syntax definitions from a config directory.
+- ENC-02: in-place Re-interpret (Convert & Save already ships).
+- Journal replay should reject out-of-range `offset`/`old_len` before replay (hardening deferred from Plan 7).
+- Vendored `egui-mermaid` still has no upstream pin/isolated CI.
 
 ### Blockers/Concerns
 
-- Search/replace engines are stranded until 06-03/06-04 ship the panel and navigation; tail (OPEN-08) and search marking (SRCH-06) remain pending.
-- ENC-02 is partial: Convert & Save works, but in-place Re-interpret does not. The saved default encoding is written but not read by the open pipeline.
-- Phase 5 and Phase 4 manual GUI UAT remain pending; there is no real-process crash-recovery kill/relaunch test.
-- Journal replay validates parsing but does not yet reject an out-of-range `offset`/`old_len` before replay; Plan 7 owns that hardening.
-- Syntax highlighting is unimplemented. The Plan 1 syntax probe is 14.60 MiB against the 15 MiB gate, so Plan 4 has only 0.40 MiB of measured headroom.
-- Windows/Linux release artifacts, single-instance forwarding, associations, recents/session, theme/font preferences and macOS Apple Events are Phase 8 work and are not implemented.
-- Idle footprint is 70.4/72.3 MB in Phase 5, marginally over the 70 MB budget; re-measure at the next phase boundary.
-- The vendored `egui-mermaid` fork has no upstream pin/isolated CI yet (Plan 10).
+- Phase 6 is automated-complete but not release-signed: all interactive UAT items are SKIP, and there is no 20 GiB Replace All smoke test.
+- Idle RSS is 70.1 MB against the 70 MB budget (0.14 % over) and startup median is 292.5 ms against the 300 ms gate — only 7.5 ms of headroom. Both must be re-checked before Phase 8 packaging.
+- Syntax builds have 85,680 B (0.082 MiB) of headroom under the 15 MiB Linux gate; any added dependency needs a size measurement first.
+- ENC-02 is partial: Convert & Save works, but in-place Re-interpret does not, and the saved default encoding is still not read by the open pipeline.
+- Phase 4/5 manual GUI UAT remains pending; there is no real-process crash-recovery kill/relaunch test.
+- Phase 8 code exists without plans or verification: `src/instance.rs`, `src/assoc.rs`, `restore_session` and `.github/workflows/release.yml` need a Phase 8 plan set and UAT.
 
 ## Session Continuity
 
 Last session: 2026-12-07
-Stopped at: Plan 9 docs truth pass complete; Phase 6 remains at plan 2/6.
-Resume file: .planning/phases/06-search-replace-tail/06-03-PLAN.md
+Stopped at: Phase 6 closed out (automated PASS); next work is Phase 8 preferences or the Phase 7 VIEW-06 leftover.
+Resume file: .planning/ROADMAP.md (Phase 8 phase details)

@@ -17,7 +17,7 @@ Whim is built core-first. Phase 1 is a gate: it proves the toolkit and footprint
 - [x] **Phase 4: Safe Save & Recovery** - Atomic, cancellable save of edited huge files, in-place patching, Save As, crash recovery journal
   (completed 2026-12-05)
 - [x] **Phase 5: Encoding, Tabs & File-Change Safety** - Encoding/EOL detection and switching, multi-file tabs, external-change and truncation safety (completed 2026-12-05)
-- [ ] **Phase 6: Search, Replace & Tail** - Streaming find/replace with regex on huge files, results list, follow-a-growing-file mode
+- [x] **Phase 6: Search, Replace & Tail** - Streaming find/replace with regex on huge files, results list, follow-a-growing-file mode (completed 2026-12-07; manual GUI UAT pending)
 - [ ] **Phase 7: Syntax Highlighting & Markdown** - Viewport-only highlighting and a safe source/rendered Markdown toggle
 - [ ] **Phase 8: OS Integration, Preferences & Release** - CLI, single instance, file associations, session restore, themes, shippable binaries
 
@@ -141,10 +141,10 @@ Plans:
 Plans:
 - [x] 06-01-PLAN.md — Search engine: regex dep, literal/regex query compile with case/whole-word, chunked scanner with cancel/progress/result cap, encoding-aware offset map
 - [x] 06-02-PLAN.md — Replace transaction: grouped undo, streaming replace planner with `$1` expansion, one-undo batch apply, cancellable replace job
-- [ ] 06-03-PLAN.md — Bottom search panel: per-tab state, streaming results, virtualized clickable list, app wiring, Ctrl+H remap
-- [ ] 06-04-PLAN.md — Navigation & replace UI: F3/Shift+F3 wrap, replace-current, Replace All wiring, result offset maintenance
-- [ ] 06-05-PLAN.md — Tail mode: per-tab 250 ms follow, bounded append, Follow chip, read-only gating, truncation handoff to Phase 5
-- [ ] 06-06-PLAN.md — Verification & UAT: cross-module integration suite, manual checklist, footprint measurement, 06-VERIFICATION.md
+- [x] 06-03-PLAN.md — Bottom search panel: per-tab state, streaming results, virtualized clickable list, app wiring, Ctrl+H remap (shipped; `06-03-SUMMARY.md`)
+- [x] 06-04-PLAN.md — Navigation & replace UI: F3/Shift+F3 wrap, replace-current, Replace All wiring, result offset maintenance (shipped; `06-04-SUMMARY.md`)
+- [x] 06-05-PLAN.md — Tail mode: per-tab 250 ms follow, bounded append, Follow chip, read-only gating, truncation handoff to Phase 5 (shipped; `06-05-SUMMARY.md`)
+- [x] 06-06-PLAN.md — Verification & UAT: cross-module integration suite, manual checklist, footprint measurement, 06-VERIFICATION.md (automated PASS 2026-12-07; manual GUI checklist pending)
 
 ### Phase 7: Syntax Highlighting & Markdown
 **Goal**: User gets colored code and a safe rendered Markdown view without any cost on huge files
@@ -158,7 +158,7 @@ Plans:
   5. Code blocks inside rendered Markdown are syntax-highlighted, and standalone code files are highlighted on open based on their extension
   6. User can add custom syntax definitions (e.g. Sublime `.sublime-syntax` from a config directory) and apply them to a file
   7. All occurrences of the current search query are highlighted in the editor (marking), driven by the Phase 6 search engine
-**Plans**: Markdown/table/Mermaid shipped (VIEW-01/02); syntax plans TBD (VIEW-03…06, SRCH-06)
+**Plans**: Markdown/table/Mermaid (VIEW-01/02) and syntax highlighting, Markdown fences and search marking (VIEW-03…05, SRCH-06) shipped. Remaining: VIEW-06 (custom `.sublime-syntax` definitions).
 **UI hint**: yes
 
 ### Phase 8: OS Integration, Preferences & Release
@@ -171,7 +171,7 @@ Plans:
   3. User can reopen files from a recent-files list, and the last session's tabs and scroll positions are restored on launch
   4. User can choose light, dark or OS theme, pick editor font and size, and zoom
   5. Windows and Linux ship as a single portable binary under about 15 MB with no installer, and macOS ships as an unsigned `.app` bundle, with a final footprint audit passing
-**Plans**: TBD — not started; the release/forwarding slice is Plan 3
+**Plans**: Not yet broken into plans. Shipped slices: CLI (OPEN-03), single-instance forwarding (`src/instance.rs`), Windows/Linux default-app registration (`src/assoc.rs`), session restore (`restore_session`/`capture_session`) and the tag release workflow. Remaining: theme/font/zoom (UI-02/03), recents menu (OPEN-06), macOS associations + Apple Events (OPEN-04), release-artifact verification and the final footprint audit (PERF-03).
 **UI hint**: yes
 
 ## Progress
@@ -179,7 +179,7 @@ Plans:
 **Execution Order:**
 Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Phase 7 depends only on Phase 2 and may slip without blocking others)
 
-**Phase 6 Status**: 🔄 Executing (06-01 and 06-02 complete; 4 plans remaining). The 2026-12-07 Plan 9 docs truth pass did not add Phase 6 code.
+**Phase 6 Status**: ✅ Complete for its automated scope (06-01…06-06 all delivered; 442 unit + 31 integration + 26 xtask tests green). The manual GUI UAT is recorded as `[~] SKIP` in `06-VERIFICATION.md` and remains the human sign-off item for release.
 
 | Phase | Plans Complete | Status | Completed |
 |-------|----------------|--------|-----------|
@@ -188,6 +188,6 @@ Phases execute in numeric order: 1 → 2 → 3 → 4 → 5 → 6 → 7 → 8 (Ph
 | 3. Editing, Undo & Hex Overwrite | 4/4 | Complete   | 2026-11-20 |
 | 4. Safe Save & Recovery | 3/3 | Complete    | 2026-12-05 |
 | 5. Encoding, Tabs & File-Change Safety | 4/4 | Complete (manual UAT pending) | 2026-12-05 |
-| 6. Search, Replace & Tail | 2/6 | Executing | - |
-| 7. Syntax Highlighting & Markdown | 1/1 Markdown slice | Partial — Markdown/table/Mermaid shipped; syntax pending | - |
-| 8. OS Integration, Preferences & Release | 0/TBD | Not started | - |
+| 6. Search, Replace & Tail | 6/6 | Complete (manual UAT pending) | 2026-12-07 |
+| 7. Syntax Highlighting & Markdown | 1/1 planned slice | Partial — Markdown, syntax highlighting and marking shipped; VIEW-06 pending | - |
+| 8. OS Integration, Preferences & Release | 0/TBD | Partial — CLI, single instance, Win/Linux associations, session restore and release workflow shipped; UI-02/03, recents menu, macOS associations and artifacts pending | - |
