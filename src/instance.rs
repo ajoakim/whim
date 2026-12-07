@@ -13,9 +13,11 @@
 //! execution, no shell parsing, and every field is capped before allocation.
 //! Bench launches bypass the whole module so CI can run many instances.
 
+use eframe::egui::Context;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, OnceLock};
 
 const MAGIC: &[u8; 5] = b"WHIM1";
 const MAX_PATHS: usize = 32;
@@ -27,7 +29,45 @@ pub enum Startup {
     /// A running instance accepted the paths (or the empty wake-up frame).
     Forwarded,
     /// This process owns the endpoint; paths arrive on the receiver.
-    Primary(Receiver<Vec<PathBuf>>),
+    Primary(Incoming),
+}
+
+/// The receiving end of forwarding, owned by the primary instance.
+///
+/// Batches are drained on the UI thread. A second launch can arrive while the
+/// window is idle, so the server thread also wakes the UI: without that repaint
+/// the forwarded tab would wait for the next click or keystroke (OPEN-05).
+pub struct Incoming {
+    rx: Receiver<Vec<PathBuf>>,
+    ui: Arc<OnceLock<Context>>,
+}
+
+impl Incoming {
+    /// Connects the receiver to the UI so a forwarded batch forces a frame.
+    /// Called from the UI thread once the egui context exists.
+    pub fn attach_ui(&self, ctx: &Context) {
+        let _ = self.ui.set(ctx.clone());
+    }
+
+    /// Next forwarded batch, if one is already queued.
+    pub fn try_recv(&self) -> Result<Vec<PathBuf>, TryRecvError> {
+        self.rx.try_recv()
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<PathBuf>, mpsc::RecvTimeoutError> {
+        self.rx.recv_timeout(timeout)
+    }
+}
+
+/// A forwarded batch only becomes visible when the event loop draws again.
+fn wake_ui(ui: &OnceLock<Context>) {
+    if let Some(ctx) = ui.get() {
+        ctx.request_repaint();
+    }
 }
 
 impl std::fmt::Debug for Startup {
@@ -196,10 +236,12 @@ mod platform {
             Err(error) => return Err(error),
         };
         let (tx, rx) = mpsc::channel();
+        let ui = Arc::new(OnceLock::new());
+        let ui_thread = Arc::clone(&ui);
         std::thread::Builder::new()
             .name("whim-instance".into())
-            .spawn(move || accept_loop(listener, tx))?;
-        Ok(Startup::Primary(rx))
+            .spawn(move || accept_loop(listener, tx, ui_thread))?;
+        Ok(Startup::Primary(Incoming { rx, ui }))
     }
 
     fn socket_path() -> PathBuf {
@@ -328,7 +370,11 @@ mod platform {
         }
     }
 
-    fn accept_loop(listener: UnixListener, tx: mpsc::Sender<Vec<PathBuf>>) {
+    fn accept_loop(
+        listener: UnixListener,
+        tx: mpsc::Sender<Vec<PathBuf>>,
+        ui: Arc<OnceLock<Context>>,
+    ) {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else {
                 continue;
@@ -341,9 +387,12 @@ mod platform {
             let result = read_frame(&mut stream);
             match result {
                 Ok(paths) => {
-                    if !paths.is_empty() && tx.send(paths).is_err() {
-                        let _ = stream.write_all(b"NO");
-                        return;
+                    if !paths.is_empty() {
+                        if tx.send(paths).is_err() {
+                            let _ = stream.write_all(b"NO");
+                            return;
+                        }
+                        wake_ui(&ui);
                     }
                     let _ = stream.write_all(ACK);
                 }
@@ -589,10 +638,12 @@ mod platform {
         };
         let listener = SendPipe(create_listener(&name)?);
         let (tx, rx) = mpsc::channel();
+        let ui = Arc::new(OnceLock::new());
+        let ui_thread = Arc::clone(&ui);
         std::thread::Builder::new()
             .name("whim-instance".into())
-            .spawn(move || accept_loop(listener, name, tx))?;
-        Ok(Startup::Primary(rx))
+            .spawn(move || accept_loop(listener, name, tx, ui_thread))?;
+        Ok(Startup::Primary(Incoming { rx, ui }))
     }
 
     fn create_listener(name: &str) -> io::Result<HANDLE> {
@@ -692,7 +743,12 @@ mod platform {
         sid
     }
 
-    fn accept_loop(listener: SendPipe, _name: String, tx: mpsc::Sender<Vec<PathBuf>>) {
+    fn accept_loop(
+        listener: SendPipe,
+        _name: String,
+        tx: mpsc::Sender<Vec<PathBuf>>,
+        ui: Arc<OnceLock<Context>>,
+    ) {
         let expected = current_user_sid();
         let mut pipe = Pipe(listener.0);
         loop {
@@ -714,7 +770,11 @@ mod platform {
             } else {
                 match read_frame(&mut pipe) {
                     Ok(paths) => {
-                        if paths.is_empty() || tx.send(paths).is_ok() {
+                        if paths.is_empty() {
+                            // A no-path launch only proves the instance is alive.
+                            let _ = pipe.write_all(ACK);
+                        } else if tx.send(paths).is_ok() {
+                            wake_ui(&ui);
                             let _ = pipe.write_all(ACK);
                         } else {
                             let _ = pipe.write_all(b"NO");
@@ -798,15 +858,15 @@ mod tests {
     fn windows_forward_roundtrip() {
         let dir = crate::testutil::TempDir::new();
         let path = dir.file("forwarded.txt", b"hello");
-        let rx = match acquire(std::slice::from_ref(&path)).expect("primary") {
-            Startup::Primary(rx) => rx,
+        let incoming = match acquire(std::slice::from_ref(&path)).expect("primary") {
+            Startup::Primary(incoming) => incoming,
             Startup::Forwarded => panic!("a fresh pipe name should not be forwarded"),
         };
         assert!(matches!(
             acquire(std::slice::from_ref(&path)).expect("forward"),
             Startup::Forwarded
         ));
-        let received = rx
+        let received = incoming
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("forwarded path");
         assert_eq!(received, vec![std::path::absolute(&path).unwrap()]);

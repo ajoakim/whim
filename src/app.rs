@@ -15,6 +15,7 @@ use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, PollResult, SaveOutcome, Vi
 use crate::encoding::{self, Encoding};
 use crate::filesource::{self, FileIdentity, ProbeError};
 use crate::goto;
+use crate::instance::Incoming;
 use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, scan_journals};
 use crate::lineindex::Exactness;
 use crate::markdown;
@@ -164,8 +165,9 @@ pub struct WhimApp {
     save_conflict: Option<SaveConflictPending>,
     /// Last height of the bottom Find panel, preserved for the session.
     search_panel_height: f32,
-    /// Paths forwarded by a second launch (Phase 8). Drained on the UI thread.
-    incoming: Option<Receiver<Vec<PathBuf>>>,
+    /// Paths forwarded by a second launch (Phase 8). Drained on the UI thread;
+    /// the forwarding thread repaints so an idle window picks them up at once.
+    incoming: Option<Incoming>,
     /// Session positions waiting for a tab's background open to finish.
     restore_pending: HashMap<u64, (u64, u64)>,
     /// Tests and bench runs must not write the real user config/session.
@@ -176,7 +178,7 @@ impl WhimApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_paths: Vec<PathBuf>,
-        incoming: Option<Receiver<Vec<PathBuf>>>,
+        incoming: Option<Incoming>,
         clock: StartupClock,
         bench: bool,
         ppp: Option<f32>,
@@ -187,6 +189,9 @@ impl WhimApp {
             cc.egui_ctx.set_pixels_per_point(p);
         }
         let mut app = Self::bare(clock, bench);
+        if let Some(incoming) = incoming.as_ref() {
+            incoming.attach_ui(&cc.egui_ctx);
+        }
         app.incoming = incoming;
         app.persist_session = !bench;
         app.bench_options = bench_options;
