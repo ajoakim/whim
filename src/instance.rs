@@ -67,7 +67,7 @@ impl Incoming {
         self.rx.try_recv()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     fn recv_timeout(
         &self,
         timeout: std::time::Duration,
