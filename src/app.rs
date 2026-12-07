@@ -2109,57 +2109,24 @@ fn truncate_middle(name: &str, max_chars: usize) -> String {
 /// Windows focus path injects a synthetic Alt keypress to defeat the foreground
 /// lock, which can leak into whatever else is running. The forwarding process
 /// already handed this process the foreground right, so `SetForegroundWindow`
-/// is enough here.
+/// is enough here. The raise itself lives in [`crate::instance::raise_window`],
+/// which the accept thread also calls to restore a minimized window.
 #[cfg(windows)]
 fn raise_window(_ctx: &egui::Context, frame: &eframe::Frame) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
-        ShowWindow,
-    };
-    let Ok(handle) = frame.window_handle() else {
-        return;
-    };
-    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
-        return;
-    };
-    let hwnd = win32.hwnd.get() as *mut core::ffi::c_void;
-    // SAFETY: `hwnd` is eframe's live window handle, and these calls only change
-    // that window's activation state.
-    unsafe {
-        if IsIconic(hwnd) != 0 {
-            ShowWindow(hwnd, SW_RESTORE);
-        }
-        if SetForegroundWindow(hwnd) != 0 {
-            return;
-        }
+    if let Some(window) = window_handle(frame) {
+        crate::instance::raise_window(window);
     }
-    // No foreground grant (the launch came from a background process). Windows
-    // lets an input-queue-attached thread activate a window it would otherwise
-    // refuse, but attaching synchronizes with the foreground thread: if that
-    // app is hung, the call waits until it pumps again. Run the retry on a
-    // detached helper so a hung foreground app can never freeze the UI; the
-    // frame continues and the helper abandons its attempt if it ever returns.
-    let hwnd = hwnd as usize;
-    std::thread::spawn(move || {
-        let hwnd = hwnd as *mut core::ffi::c_void;
-        // SAFETY: `hwnd` belonged to eframe's window when the frame ran; a stale
-        // handle only makes these calls fail.
-        unsafe {
-            let mut fg_pid = 0u32;
-            let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut fg_pid);
-            let our_thread = GetCurrentThreadId();
-            if fg_thread == 0 || fg_thread == our_thread {
-                return;
-            }
-            if AttachThreadInput(our_thread, fg_thread, 1) == 0 {
-                return;
-            }
-            SetForegroundWindow(hwnd);
-            AttachThreadInput(our_thread, fg_thread, 0);
-        }
-    });
+}
+
+/// eframe's live Win32 window handle. The UI thread records it on every frame so
+/// the accept thread can restore a minimized window before asking for a repaint.
+#[cfg(windows)]
+fn window_handle(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
+    }
 }
 
 #[cfg(not(windows))]
@@ -2171,6 +2138,12 @@ fn raise_window(ctx: &egui::Context, _frame: &eframe::Frame) {
 impl eframe::App for WhimApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        if let Some(incoming) = self.incoming.as_ref()
+            && let Some(window) = window_handle(frame)
+        {
+            incoming.attach_window(window);
+        }
         if self.bench_scroll_active && !self.bench_finished {
             self.bench_frame_start = Some(Instant::now());
         }

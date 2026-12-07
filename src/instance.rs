@@ -40,6 +40,12 @@ pub enum Startup {
 pub struct Incoming {
     rx: Receiver<Vec<PathBuf>>,
     ui: Arc<OnceLock<Context>>,
+    /// The primary window's Win32 handle, recorded from the first UI frame so
+    /// the accept thread can restore a minimized window before it asks for a
+    /// frame: a minimized window is never asked to repaint, so without this
+    /// the queued batch would wait for the user to restore it.
+    #[cfg(windows)]
+    window: Arc<std::sync::atomic::AtomicIsize>,
 }
 
 impl Incoming {
@@ -47,6 +53,13 @@ impl Incoming {
     /// Called from the UI thread once the egui context exists.
     pub fn attach_ui(&self, ctx: &Context) {
         let _ = self.ui.set(ctx.clone());
+    }
+
+    /// Records the live window handle for the accept thread.
+    #[cfg(windows)]
+    pub(crate) fn attach_window(&self, window: isize) {
+        self.window
+            .store(window, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Next forwarded batch, if one is already queued.
@@ -122,6 +135,53 @@ fn prepare_paths(paths: &[PathBuf]) -> io::Result<Vec<PathBuf>> {
         out.push(absolute);
     }
     Ok(out)
+}
+
+/// Restores and raises the primary window when a forwarded batch arrives.
+///
+/// A minimized window is never asked to repaint, so the UI would not drain the
+/// queue until the user restored it; restoring here produces the frame that
+/// follows. `window` comes from [`Incoming::attach_window`], and a stale handle
+/// only makes these calls fail.
+///
+/// The input-queue retry runs on a detached helper: attaching synchronizes with
+/// the foreground thread, so a hung foreground app would otherwise stall
+/// whichever thread raised the window.
+#[cfg(windows)]
+pub(crate) fn raise_window(window: isize) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
+    };
+    let hwnd = window as *mut core::ffi::c_void;
+    // SAFETY: `hwnd` is the primary's top-level window, and these calls only
+    // change that window's activation state.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) != 0 {
+            return;
+        }
+    }
+    std::thread::spawn(move || {
+        let hwnd = window as *mut core::ffi::c_void;
+        // SAFETY: a stale handle only makes these calls fail.
+        unsafe {
+            let mut fg_pid = 0u32;
+            let fg_thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut fg_pid);
+            let our_thread = GetCurrentThreadId();
+            if fg_thread == 0 || fg_thread == our_thread {
+                return;
+            }
+            if AttachThreadInput(our_thread, fg_thread, 1) == 0 {
+                return;
+            }
+            SetForegroundWindow(hwnd);
+            AttachThreadInput(our_thread, fg_thread, 0);
+        }
+    });
 }
 
 fn write_frame<W: Write + ?Sized>(w: &mut W, paths: &[PathBuf]) -> io::Result<()> {
@@ -642,10 +702,12 @@ mod platform {
         let (tx, rx) = mpsc::channel();
         let ui = Arc::new(OnceLock::new());
         let ui_thread = Arc::clone(&ui);
+        let window = Arc::new(std::sync::atomic::AtomicIsize::new(0));
+        let window_thread = Arc::clone(&window);
         std::thread::Builder::new()
             .name("whim-instance".into())
-            .spawn(move || accept_loop(listener, name, tx, ui_thread))?;
-        Ok(Startup::Primary(Incoming { rx, ui }))
+            .spawn(move || accept_loop(listener, name, tx, ui_thread, window_thread))?;
+        Ok(Startup::Primary(Incoming { rx, ui, window }))
     }
 
     fn create_listener(name: &str) -> io::Result<HANDLE> {
@@ -765,6 +827,7 @@ mod platform {
         _name: String,
         tx: mpsc::Sender<Vec<PathBuf>>,
         ui: Arc<OnceLock<Context>>,
+        window: Arc<std::sync::atomic::AtomicIsize>,
     ) {
         let expected = current_user_sid();
         let mut pipe = Pipe(listener.0);
@@ -791,8 +854,12 @@ mod platform {
                             // A no-path launch only proves the instance is alive.
                             let _ = pipe.write_all(ACK);
                         } else if tx.send(paths).is_ok() {
-                            wake_ui(&ui);
                             let _ = pipe.write_all(ACK);
+                            let window = window.load(std::sync::atomic::Ordering::Relaxed);
+                            if window != 0 {
+                                raise_window(window);
+                            }
+                            wake_ui(&ui);
                         } else {
                             let _ = pipe.write_all(b"NO");
                         }
