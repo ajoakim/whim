@@ -80,7 +80,7 @@ Requirements for initial release. Each maps to roadmap phases.
 - [x] **OPEN-02**: User can open files by drag & drop onto the window
 - [x] **OPEN-03**: User can open a file from the terminal with `whim <file>` — `src/args.rs` and `src/main.rs`; release artifacts are still pending
 - [ ] **OPEN-04**: User can register Whim for "Open with" / file associations on Windows, Linux and macOS — `src/assoc.rs` registers `HKCU` ProgId/capabilities on Windows and a user `.desktop` entry on Linux; macOS needs `CFBundleDocumentTypes` + Apple Events
-- [x] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance) — `src/instance.rs` (user-scoped named pipe on Windows, `$XDG_RUNTIME_DIR` socket on Unix, peer SID/UID checks), wired in `src/main.rs`; 6 unit tests; two-process GUI UAT pending
+- [ ] **OPEN-05**: Opening another file while Whim is running adds a tab to the existing window (single instance) — **partial (two-process check, 2026-12-07):** the second launch forwards over the named pipe, gets an ACK and exits 0 in 107–124 ms with no second window or process, and the frame reaches the running instance's accept thread with the correct absolute path. But the tab is **not** opened while the window sits idle: the channel is drained only inside the App's `ui()` frame, and the accept thread never requests a repaint, so the queued path is not consumed until something else repaints the window (see evidence notes). Fix: `ctx.request_repaint()` (or an egui waker) from the accept callback.
 - [ ] **OPEN-06**: User can reopen recent files from a recent-files list — `recent_paths` is persisted and bounded in `src/config.rs`, but no menu lists it yet
 - [x] **OPEN-07**: Last session's tabs (and scroll positions) are restored on launch — `restore_session`/`capture_session` in `src/app.rs` persist file-backed tab paths, scroll and caret; GUI UAT pending
 - [x] **OPEN-08**: User can follow a growing file (tail mode) so new lines appear and auto-scroll — `src/doc.rs` tail state/250 ms polling/8 MiB appends, View > Tail, Follow chip; `tail_appends_cleanly_and_stops_on_truncate_and_delete`
@@ -205,7 +205,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | SRCH-06 | Phase 7 | Complete — Plan 4 search overlay |
 | OPEN-03 | Phase 8 | Complete — CLI path works; release artifacts pending |
 | OPEN-04 | Phase 8 | Partial — Windows/Linux registration shipped; macOS pending |
-| OPEN-05 | Phase 8 | Complete — single-instance forwarding shipped (GUI UAT pending) |
+| OPEN-05 | Phase 8 | Partial — forwarding verified with two processes; queued path not drained while the window is idle |
 | OPEN-06 | Phase 8 | Pending — paths persisted, no menu |
 | OPEN-07 | Phase 8 | Complete — session restore shipped (GUI UAT pending) |
 | UI-02 | Phase 8 | Pending |
@@ -221,7 +221,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 - **OPEN-03:** `Args.path` and `WhimApp::new` open the CLI path; this is shipped behavior, not a release-packaging claim.
 - **PERF-03:** both release builds are under the 15 MiB gate, but Windows/Linux downloadable artifacts are Phase 8 work and are not published.
 - **SRCH-02/03/04, OPEN-08:** `.planning/phases/06-search-replace-tail/06-VERIFICATION.md` and the 06-03/04/05 summaries. Automated PASS (442 unit + 31 integration + 26 xtask tests); the interactive GUI checks are recorded as SKIP pending human UAT. SRCH-04's 20 GiB Replace All smoke is not automated.
-- **OPEN-05/07:** implemented and unit-tested (`src/instance.rs` 6 tests, `config` session round-trip test), but neither has a two-process or relaunch GUI test; both are marked complete on code evidence with UAT still pending, the same convention as SAVE-09.
+- **OPEN-05:** two-process check on Windows 11 with the release binary at `555a7f9` and `APPDATA`/`LOCALAPPDATA` redirected to a temp directory (the user's config was not touched). Primary opened `a.txt`; a second launch with `b.txt` exited 0 in 107–124 ms, `tasklist` showed exactly one `whim.exe` before and after, and a third launch case on a 200 MB file behaved the same. Temporary instrumentation (since reverted) showed the accept thread receiving `count=1 paths=[…\b.txt]` while the App's poll never fired. In all four runs (forward at +1 s, +5 s, +6 s and +15 s) the gracefully-closed primary persisted only `a.txt` in `session_tabs`, so the forwarded tab was never created. Cause: `WhimApp::ui` drains `self.incoming` only when egui repaints, and `instance::platform::accept_loop` has no repaint wake-up. Not yet fixed; no synthetic input was used to force a repaint, so the "works after the next user event" behaviour is unverified.
+- **OPEN-07:** implemented and unit-tested (`restore_session`/`capture_session`, `config` session round-trip test), but there is no relaunch GUI test; marked complete on code evidence with UAT pending, the same convention as SAVE-09.
 
 **Coverage:**
 - v1 requirements: 62 total
