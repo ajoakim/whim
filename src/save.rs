@@ -72,7 +72,11 @@ pub fn free_space_bytes(dir: &Path) -> std::io::Result<u64> {
         return Err(std::io::Error::last_os_error());
     }
     let st = unsafe { st.assume_init() };
-    Ok(u64::try_from(st.f_bavail).unwrap_or(0) * u64::try_from(st.f_frsize).unwrap_or(0))
+    // `f_bavail`/`f_frsize` are `u64` on 64-bit unix and `u32` on 32-bit unix, so widen to
+    // `u128` first: that keeps the product from overflowing and avoids a conversion that is
+    // redundant (and therefore a clippy error) on the 64-bit targets.
+    let bytes = u128::from(st.f_bavail) * u128::from(st.f_frsize);
+    Ok(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 /// Formats a byte count as a short human-readable string ("1.5 GiB", "800.0 MiB", ...).
