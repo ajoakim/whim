@@ -1,4 +1,8 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// GUI subsystem in every profile: a console-subsystem debug build flashes a console
+// window before the GUI appears when the exe is launched from Explorer. Debug builds
+// that are started from a terminal attach to that terminal instead (see
+// `attach_dev_console`), so `cargo run` and `println!` diagnostics still work.
+#![windows_subsystem = "windows"]
 
 use whim::args::{USAGE, parse_args};
 use whim::backend::BACKEND;
@@ -37,7 +41,21 @@ fn attach_parent_console() {
 #[cfg(not(windows))]
 fn attach_parent_console() {}
 
+/// Debug builds keep their terminal diagnostics without owning a console: when one is
+/// launched from cmd/PowerShell (or `cargo run`), reattach to that console at startup so
+/// `println!`/`eprintln!` and panics still land in the terminal. A double-clicked build
+/// has no parent console, so nothing is shown. Release builds stay detached: attaching
+/// there would make closing the terminal kill the running editor.
+#[cfg(all(windows, debug_assertions))]
+fn attach_dev_console() {
+    attach_parent_console();
+}
+
+#[cfg(not(all(windows, debug_assertions)))]
+fn attach_dev_console() {}
+
 fn main() -> eframe::Result {
+    attach_dev_console();
     #[cfg(feature = "syntax")]
     if std::env::var_os("WHIM_SYNTAX_PROBE").is_some()
         && let Err(error) = whim::syntax::size_probe()
