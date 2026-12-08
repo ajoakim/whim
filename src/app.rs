@@ -5082,6 +5082,12 @@ impl eframe::App for WhimApp {
                 .and_then(|doc| doc.text_view.search_marks_key());
             (current != Some(key)).then(|| (key, tab.search.results.clone(), tab.search.active))
         });
+        // The rendered Markdown view tints matches from the compiled query
+        // itself; it has no buffer offsets to match the text view's ranges to.
+        let rendered_search = self
+            .tabs
+            .get(self.active)
+            .and_then(|tab| tab.search.compiled.clone());
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -5125,6 +5131,7 @@ impl eframe::App for WhimApp {
                                         doc.buffer.version(),
                                         markdown_margins,
                                         allow_table_editing,
+                                        rendered_search.as_ref(),
                                     );
                                 }
                             } else {

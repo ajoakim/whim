@@ -7,6 +7,7 @@
 //! `egui-mermaid` (no webview or JavaScript); unsupported diagrams fall back to their source.
 
 use crate::config::{DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V};
+use crate::search::CompiledQuery;
 use crate::theme;
 use eframe::egui::{self, RichText, Ui};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
@@ -836,12 +837,17 @@ impl Builder {
 
 pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownMargins) {
     let mut states = TableUiStates::default();
-    let _ = show_with_table_editing(ui, doc, tab_id, &mut states, 0, margins, false);
+    let _ = show_with_table_editing(ui, doc, tab_id, &mut states, 0, margins, false, None);
 }
 
 /// Renders the document and returns a source rewrite requested by a table control.
 /// Callers that can write the Markdown buffer apply the action after painting; the next
 /// frame reparses the table from the edited buffer.
+///
+/// `search` is the open Find query: its matches are tinted behind the body
+/// text (headings, paragraphs and list items) the way the source view tints
+/// them. Tables and fenced code blocks are not covered yet.
+#[allow(clippy::too_many_arguments)]
 pub fn show_with_table_editing(
     ui: &mut Ui,
     doc: &MarkdownDoc,
@@ -850,6 +856,7 @@ pub fn show_with_table_editing(
     revision: u64,
     margins: MarkdownMargins,
     allow_table_editing: bool,
+    search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     let vertical = margins.vertical as f32;
     ui.add_space(vertical);
@@ -904,6 +911,7 @@ pub fn show_with_table_editing(
                                 states,
                                 revision,
                                 allow_table_editing,
+                                search,
                             );
                         } else {
                             render_block(
@@ -914,6 +922,7 @@ pub fn show_with_table_editing(
                                 states,
                                 revision,
                                 false,
+                                search,
                             );
                         }
                         ui.add_space(6.0);
@@ -936,6 +945,7 @@ fn effective_horizontal_margin(available: f32, requested: u32) -> f32 {
     (requested as f32).min(maximum)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block(
     ui: &mut Ui,
     block: &Block,
@@ -944,6 +954,7 @@ fn render_block(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
+    search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     if block.indent > 0 {
         ui.horizontal(|ui| {
@@ -957,6 +968,7 @@ fn render_block(
                     states,
                     revision,
                     allow_table_editing,
+                    search,
                 )
             })
         })
@@ -971,10 +983,12 @@ fn render_block(
             states,
             revision,
             allow_table_editing,
+            search,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block_quoted(
     ui: &mut Ui,
     block: &Block,
@@ -983,6 +997,7 @@ fn render_block_quoted(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
+    search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     if block.quote > 0 {
         ui.horizontal(|ui| {
@@ -997,6 +1012,7 @@ fn render_block_quoted(
                     states,
                     revision,
                     allow_table_editing,
+                    search,
                 )
             })
         })
@@ -1011,10 +1027,12 @@ fn render_block_quoted(
             states,
             revision,
             allow_table_editing,
+            search,
         )
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block_body(
     ui: &mut Ui,
     block: &Block,
@@ -1023,6 +1041,7 @@ fn render_block_body(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
+    search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     match &block.kind {
         BlockKind::Heading { level, spans } => {
@@ -1033,12 +1052,12 @@ fn render_block_body(
                 4 => 17.0,
                 _ => 15.0,
             };
-            render_spans(ui, spans, size, true);
+            render_spans(ui, spans, size, true, search);
             ui.add_space(4.0);
             None
         }
         BlockKind::Paragraph(spans) => {
-            render_spans(ui, spans, 14.0, false);
+            render_spans(ui, spans, 14.0, false, search);
             None
         }
         BlockKind::ListItem {
@@ -1050,7 +1069,7 @@ fn render_block_body(
                 ui.add_space(*depth as f32 * 18.0);
                 ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
-                ui.vertical(|ui| render_spans(ui, spans, 14.0, false));
+                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, search));
             });
             None
         }
@@ -2445,50 +2464,132 @@ fn render_table_span(ui: &mut Ui, span: &Span, header: bool) {
     }
 }
 
-fn render_spans(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
+fn render_spans(
+    ui: &mut Ui,
+    spans: &[Span],
+    size: f32,
+    strong: bool,
+    search: Option<&CompiledQuery>,
+) {
     ui.horizontal_wrapped(|ui| {
-        render_spans_inline(ui, spans, size, strong);
+        render_spans_inline(ui, spans, size, strong, search);
     });
 }
 
-fn render_spans_inline(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
+/// Splits one span's text into runs, marking the parts the open Find query
+/// matches so the preview can tint them like the source view does.
+///
+/// Spans are scanned one at a time, so a match that straddles a style boundary
+/// (half bold, half plain) is not found. A zero-width match (e.g. `^`) is
+/// skipped after stepping one character, which keeps the scan finite.
+fn search_runs<'a>(search: Option<&CompiledQuery>, text: &'a str) -> Vec<(&'a str, bool)> {
+    let Some(query) = search else {
+        return vec![(text, false)];
+    };
+    let mut runs: Vec<(&str, bool)> = Vec::new();
+    let mut cursor = 0;
+    while let Some((start, end)) = query.find_at(text, cursor) {
+        if start < cursor {
+            break;
+        }
+        if end <= start {
+            // Zero-width match (e.g. `^`): keep the character and step past it,
+            // otherwise the scan would never advance.
+            if start > cursor {
+                runs.push((&text[cursor..start], false));
+            }
+            let Some(next) = text[start..].chars().next() else {
+                cursor = start;
+                break;
+            };
+            let next_end = start + next.len_utf8();
+            runs.push((&text[start..next_end], false));
+            cursor = next_end;
+            continue;
+        }
+        if start > cursor {
+            runs.push((&text[cursor..start], false));
+        }
+        runs.push((&text[start..end], true));
+        cursor = end;
+    }
+    if cursor < text.len() {
+        runs.push((&text[cursor..], false));
+    }
+    if runs.is_empty() {
+        runs.push((text, false));
+    }
+    runs
+}
+
+/// One span's text with its inline style, without any search tinting.
+fn span_rich(span: &Span, text: &str, size: f32, strong: bool) -> RichText {
+    let mut rich = RichText::new(text).size(size);
+    if strong || span.bold {
+        rich = rich.strong();
+    }
+    if span.italic {
+        rich = rich.italics();
+    }
+    if span.strike {
+        rich = rich.strikethrough();
+    }
+    if span.code {
+        rich = rich.monospace().background_color(theme::secondary());
+    }
+    if span.html {
+        rich = rich.monospace().color(theme::muted());
+    }
+    if span.link.is_some() {
+        rich = rich.color(theme::accent());
+    }
+    rich
+}
+
+/// Adds one run of a span as a label, keeping the link behaviour of the span.
+fn span_label(ui: &mut Ui, span: &Span, rich: RichText) {
+    if let Some(url) = &span.link {
+        if safe_link(url) {
+            let response = ui.add(egui::Label::new(rich).sense(egui::Sense::click()).wrap());
+            if response.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()));
+            }
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        } else {
+            ui.add(egui::Label::new(rich.color(theme::muted())).wrap())
+                .on_hover_text("Blocked unsafe link");
+        }
+    } else {
+        ui.add(egui::Label::new(rich).wrap());
+    }
+}
+
+fn render_spans_inline(
+    ui: &mut Ui,
+    spans: &[Span],
+    size: f32,
+    strong: bool,
+    search: Option<&CompiledQuery>,
+) {
     ui.spacing_mut().item_spacing.x = 0.0;
     for span in spans {
         if span.text.is_empty() {
             continue;
         }
-        let mut rich = RichText::new(&span.text).size(size);
-        if strong || span.bold {
-            rich = rich.strong();
+        if search.is_none() {
+            let rich = span_rich(span, &span.text, size, strong);
+            span_label(ui, span, rich);
+            continue;
         }
-        if span.italic {
-            rich = rich.italics();
-        }
-        if span.strike {
-            rich = rich.strikethrough();
-        }
-        if span.code {
-            rich = rich.monospace().background_color(theme::secondary());
-        }
-        if span.html {
-            rich = rich.monospace().color(theme::muted());
-        }
-        if span.link.is_some() {
-            rich = rich.color(theme::accent());
-        }
-        if let Some(url) = &span.link {
-            if safe_link(url) {
-                let response = ui.add(egui::Label::new(rich).sense(egui::Sense::click()).wrap());
-                if response.clicked() {
-                    ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()));
-                }
-                response.on_hover_cursor(egui::CursorIcon::PointingHand);
-            } else {
-                ui.add(egui::Label::new(rich.color(theme::muted())).wrap())
-                    .on_hover_text("Blocked unsafe link");
+        for (text, hit) in search_runs(search, &span.text) {
+            if text.is_empty() {
+                continue;
             }
-        } else {
-            ui.add(egui::Label::new(rich).wrap());
+            let mut rich = span_rich(span, text, size, strong);
+            if hit {
+                rich = rich.background_color(theme::search_inactive_fill());
+            }
+            span_label(ui, span, rich);
         }
     }
 }
@@ -3366,6 +3467,7 @@ mod tests {
                         vertical: 12,
                     },
                     true,
+                    None,
                 );
             });
             frame.textures_delta.clear();
@@ -3499,6 +3601,7 @@ mod tests {
                         vertical: 12,
                     },
                     true,
+                    None,
                 );
             });
             frame.textures_delta.clear();
@@ -3566,6 +3669,7 @@ mod tests {
                         vertical: 12,
                     },
                     true,
+                    None,
                 ) {
                     action = Some(next);
                 }
@@ -3647,6 +3751,7 @@ mod tests {
                         vertical: 12,
                     },
                     true,
+                    None,
                 ) {
                     action = Some(next);
                 }
@@ -3695,6 +3800,108 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    #[test]
+    fn search_runs_split_a_span_at_query_matches() {
+        let options = crate::search::SearchOptions::default();
+        let query = CompiledQuery::new("alpha", options).expect("query compiles");
+        assert_eq!(
+            search_runs(Some(&query), "alpha beta alpha"),
+            vec![("alpha", true), (" beta ", false), ("alpha", true)]
+        );
+        assert_eq!(search_runs(None, "alpha"), vec![("alpha", false)]);
+
+        // Case-insensitive matching follows the Find options.
+        let ci = CompiledQuery::new(
+            "alpha",
+            crate::search::SearchOptions {
+                case_sensitive: false,
+                ..options
+            },
+        )
+        .expect("query compiles");
+        assert_eq!(search_runs(Some(&ci), "Alpha"), vec![("Alpha", true)]);
+
+        // A regex query tints the matched text, not the whole span.
+        let re = CompiledQuery::new(
+            r"a\w+",
+            crate::search::SearchOptions {
+                regex: true,
+                ..options
+            },
+        )
+        .expect("query compiles");
+        assert_eq!(
+            search_runs(Some(&re), "ab cd"),
+            vec![("ab", true), (" cd", false)]
+        );
+
+        // A zero-width pattern keeps every character and still terminates.
+        let anchor = CompiledQuery::new(
+            "^",
+            crate::search::SearchOptions {
+                regex: true,
+                ..options
+            },
+        )
+        .expect("query compiles");
+        let runs = search_runs(Some(&anchor), "ab");
+        assert!(runs.iter().all(|(_, hit)| !hit), "{runs:?}");
+        assert_eq!(runs.iter().map(|(text, _)| *text).collect::<String>(), "ab");
+    }
+
+    #[test]
+    fn search_matches_are_split_out_of_preview_text() {
+        let doc = parse("alpha beta alpha\n", false);
+        let margins = MarkdownMargins::default();
+        let render = |search: Option<&CompiledQuery>| {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut states = TableUiStates::default();
+            let mut texts: Vec<(String, f32, f32, f32)> = Vec::new();
+            for _ in 0..2 {
+                let mut frame = ctx.run_ui(input.clone(), |ui| {
+                    let _ = show_with_table_editing(
+                        ui,
+                        &doc,
+                        1,
+                        &mut states,
+                        0,
+                        margins,
+                        false,
+                        search,
+                    );
+                });
+                frame.textures_delta.clear();
+                texts.clear();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+            }
+            texts
+        };
+
+        let plain = render(None);
+        assert!(
+            plain
+                .iter()
+                .any(|(text, ..)| text.contains("alpha beta alpha")),
+            "without a search the paragraph paints as one run: {plain:?}"
+        );
+        let query =
+            CompiledQuery::new("alpha", crate::search::SearchOptions::default()).expect("query");
+        let marked = render(Some(&query));
+        assert!(
+            marked.iter().filter(|(text, ..)| text == "alpha").count() >= 2,
+            "each match paints as its own run: {marked:?}"
+        );
     }
 
     #[test]
