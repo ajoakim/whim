@@ -25,6 +25,14 @@ use std::time::{Duration, Instant};
 const PROGRESS_CHUNKS: u32 = 16;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Hard cap on the spans one Replace All plan retains.
+///
+/// A zero-width pattern (`^`, `\b`, `$`, `a*`) matches once per position or
+/// line, so without a bound Replace All over a huge file could try to retain
+/// millions of spans and exhaust memory. The scan stops at the window boundary
+/// after the first match beyond this cap, so the work is bounded too.
+pub const MAX_PLAN_SPANS: usize = 200_000;
+
 /// One replacement at exact file byte offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReplaceSpan {
@@ -180,6 +188,34 @@ pub fn build_replace_plan(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<ReplacePlan, ReplaceError> {
+    build_replace_plan_limited(
+        source,
+        encoding,
+        has_bom,
+        query,
+        replacement,
+        config,
+        cancel,
+        progress,
+        MAX_PLAN_SPANS,
+    )
+}
+
+/// [`build_replace_plan`] with an explicit span cap. The scanner stops storing
+/// at the cap and reports `truncated`; that flag is the single signal for a plan
+/// that is too large to apply. Tests use small caps.
+#[allow(clippy::too_many_arguments)]
+fn build_replace_plan_limited(
+    source: &dyn TextSource,
+    encoding: Encoding,
+    has_bom: bool,
+    query: &CompiledQuery,
+    replacement: &str,
+    config: ScanConfig,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64, u64),
+    max_spans: usize,
+) -> Result<ReplacePlan, ReplaceError> {
     let config = ScanConfig {
         has_bom: config.has_bom || has_bom,
         ..config
@@ -201,7 +237,12 @@ pub fn build_replace_plan(
                 Err(message) => encode_error = Some(message),
             }
         };
-        let mut on_progress = |scanned: u64, total: u64, matches: u64, _truncated: bool| {
+        let mut on_progress = |scanned: u64, total: u64, matches: u64, truncated: bool| {
+            if truncated {
+                // A truncated plan can never be applied, so stop reading the
+                // file instead of counting matches nobody can use.
+                cancel.store(true, Ordering::Relaxed);
+            }
             progress(scanned, total, matches);
         };
         search::scan_with_progress(
@@ -209,13 +250,18 @@ pub fn build_replace_plan(
             encoding,
             query,
             config,
-            usize::MAX,
+            max_spans,
             cancel,
             &mut on_match,
             &mut on_progress,
         )?
     };
 
+    if outcome.truncated {
+        return Err(ReplaceError::Scan(format!(
+            "too many matches to replace safely: more than {max_spans} matches \u{2014} narrow the search or use Replace"
+        )));
+    }
     if cancel.load(Ordering::Relaxed) || outcome.cancelled {
         return Err(ReplaceError::Cancelled);
     }
@@ -225,11 +271,6 @@ pub fn build_replace_plan(
     if outcome.oversized {
         return Err(ReplaceError::Scan(
             "a match was too large to replace safely".to_owned(),
-        ));
-    }
-    if outcome.truncated {
-        return Err(ReplaceError::Scan(
-            "replace plan exceeded the match limit".to_owned(),
         ));
     }
 
@@ -398,6 +439,26 @@ mod tests {
             config,
             &AtomicBool::new(false),
             &mut |_, _, _| {},
+        )
+    }
+
+    fn build_limited(
+        source: &dyn TextSource,
+        query: &CompiledQuery,
+        replacement: &str,
+        cancel: &AtomicBool,
+        max_spans: usize,
+    ) -> Result<ReplacePlan, ReplaceError> {
+        build_replace_plan_limited(
+            source,
+            Encoding::Utf8,
+            false,
+            query,
+            replacement,
+            ScanConfig::default(),
+            cancel,
+            &mut |_, _, _| {},
+            max_spans,
         )
     }
 
@@ -609,6 +670,57 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![0..0, 4..4, 8..8]
         );
+    }
+
+    #[test]
+    fn replace_plan_allows_exactly_the_span_limit() {
+        let source = MemSource::new(vec!["a"; 8].join("\n").into_bytes());
+        let cancel = AtomicBool::new(false);
+        let plan = build_limited(&source, &query("(?m)^", true), "> ", &cancel, 8).unwrap();
+        assert_eq!(plan.spans.len(), 8);
+        assert!(!cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn zero_width_replace_over_the_span_limit_is_rejected() {
+        // Nine line starts with a cap of eight: the old plan would have retained
+        // every span and kept scanning; now the ninth match aborts the plan.
+        let source = MemSource::new(vec!["a"; 9].join("\n").into_bytes());
+        let cancel = AtomicBool::new(false);
+        let result = build_limited(&source, &query("(?m)^", true), "> ", &cancel, 8);
+        match result {
+            Err(ReplaceError::Scan(message)) => {
+                assert!(message.contains("too many matches"), "{message}");
+                assert!(message.contains('8'), "{message}");
+            }
+            other => panic!("expected a too-many-matches error, got {other:?}"),
+        }
+        assert!(
+            cancel.load(Ordering::Relaxed),
+            "the scan must be stopped at the cap, not run to the end"
+        );
+    }
+
+    #[test]
+    fn production_span_cap_stops_replace_all_of_every_line_start() {
+        // `(?m)^` on this fixture matches 200,001 times: one past the production
+        // cap. Without the bound this would retain a span per line.
+        let source = MemSource::new("a\n".repeat(MAX_PLAN_SPANS).into_bytes());
+        let result = build(
+            &source,
+            Encoding::Utf8,
+            false,
+            &query("(?m)^", true),
+            "",
+            ScanConfig::default(),
+        );
+        match result {
+            Err(ReplaceError::Scan(message)) => {
+                assert!(message.contains("too many matches"), "{message}");
+                assert!(message.contains(&MAX_PLAN_SPANS.to_string()), "{message}");
+            }
+            other => panic!("expected a too-many-matches error, got {other:?}"),
+        }
     }
 
     #[test]
