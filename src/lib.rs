@@ -17,6 +17,7 @@ pub mod encoding;
 pub mod filesource;
 pub mod fonts;
 pub mod goto;
+pub mod highlight;
 pub mod icon;
 pub mod ime;
 pub mod instance;

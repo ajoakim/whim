@@ -7,6 +7,7 @@
 
 use crate::encoding::Encoding;
 use crate::fonts::FontFallback;
+use crate::highlight::{self, SegmentView};
 use crate::ime::ImeProbe;
 use crate::lineindex::{Exactness, LineIndex};
 use crate::scroll::{self, Segment};
@@ -361,6 +362,9 @@ pub struct TextView {
     search_marks: Vec<SearchMatch>,
     active_search: Option<usize>,
     search_marks_key: Option<(u64, u64, Option<usize>, usize)>,
+    /// Occurrences of the selected text plus the bracket pair at the caret,
+    /// computed from the viewport's decoded segments each frame.
+    deco: highlight::Decorations,
     #[cfg(feature = "syntax")]
     highlighter: Option<Highlighter>,
 }
@@ -395,6 +399,7 @@ impl TextView {
             search_marks: Vec::new(),
             active_search: None,
             search_marks_key: None,
+            deco: highlight::Decorations::default(),
             #[cfg(feature = "syntax")]
             highlighter: None,
         }
@@ -411,6 +416,7 @@ impl TextView {
         self.cache.clear();
         self.cache_order.clear();
         self.last_good.clear();
+        self.deco = highlight::Decorations::default();
         self.focus_requested = false;
         self.reset_syntax();
     }
@@ -464,6 +470,22 @@ impl TextView {
         self.search_marks = marks;
         self.active_search = active;
         self.search_marks_key = Some(key);
+    }
+
+    /// Recomputes the selected-text and bracket decorations from the segments
+    /// already decoded for the viewport. No file reads happen here.
+    fn refresh_decorations(&mut self, sel: &Selection) {
+        let mut segments: Vec<SegmentView<'_>> = Vec::new();
+        for row in &self.last_good {
+            if segments.last().map(|s| s.start) != Some(row.seg.start) {
+                segments.push(SegmentView {
+                    start: row.seg.start,
+                    end: row.seg.end,
+                    decoded: row.decoded.as_ref(),
+                });
+            }
+        }
+        self.deco = highlight::decorations(&segments, sel.range(), sel.head);
     }
 
     /// Drops every cached layout so the next frame re-decodes and re-lays-out
@@ -1042,6 +1064,8 @@ impl TextView {
                 sel,
                 &self.search_marks,
                 self.active_search,
+                &self.deco.occurrences,
+                &self.deco.brackets,
                 false,
                 ui,
             );
@@ -1220,6 +1244,12 @@ impl TextView {
             }
         }
 
+        // Same-string and bracket highlights come from the rows built above, so
+        // they follow the selection without another read or a background scan.
+        if read_err.is_none() {
+            self.refresh_decorations(sel);
+        }
+
         // Paint visible rows (or last_good on error) with selection highlights.
         paint_rows(
             &painter,
@@ -1234,6 +1264,8 @@ impl TextView {
             sel,
             &self.search_marks,
             self.active_search,
+            &self.deco.occurrences,
+            &self.deco.brackets,
             focused,
             ui,
         );
@@ -1612,6 +1644,8 @@ fn paint_rows(
     sel: &Selection,
     search_marks: &[SearchMatch],
     active_search: Option<usize>,
+    occurrences: &[std::ops::Range<u64>],
+    brackets: &[std::ops::Range<u64>],
     focused: bool,
     ui: &egui::Ui,
 ) {
@@ -1644,30 +1678,40 @@ fn paint_rows(
         while idx < rows.len() && rows[idx].seg.start == first.seg.start {
             let r = &rows[idx];
             let ry = snap::row_y(text_rect.top(), idx, theme::ROW_HEIGHT, ppp);
-            if !search_marks.is_empty()
-                && let Some(placed) = r.galley.rows.get(r.row_in_seg)
-            {
+            // Occurrences of the selected text sit under find matches and the
+            // selection itself.
+            if !occurrences.is_empty() {
+                let first_hit = occurrences.partition_point(|m| m.end <= r.seg.start);
+                for m in occurrences.iter().skip(first_hit) {
+                    if m.start >= r.seg.end {
+                        break;
+                    }
+                    let rel_s = m.start.max(r.seg.start).saturating_sub(r.seg.start);
+                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
+                    let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
+                    let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
+                    if let Some((x0, x1)) =
+                        row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0)
+                    {
+                        let mrect =
+                            Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
+                        text_painter.rect_filled(mrect, 0.0, theme::ACCENT.gamma_multiply(0.16));
+                    }
+                }
+            }
+            if !search_marks.is_empty() {
                 let first_match = search_marks.partition_point(|m| m.end <= r.seg.start);
                 for (match_idx, m) in search_marks.iter().enumerate().skip(first_match) {
                     if m.start >= r.seg.end {
                         break;
                     }
-                    let rel_s = m.start.max(r.seg.start).saturating_sub(r.seg.start) as u32;
-                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start) as u32;
-                    let c_start = text::char_for_byte(&r.decoded, rel_s);
-                    let c_end = text::char_for_byte(&r.decoded, rel_e);
-                    let mut row_first_c = 0usize;
-                    for prev in r.galley.rows.iter().take(r.row_in_seg) {
-                        let c: usize = prev.row.char_count_excluding_newline().into();
-                        row_first_c += c;
-                    }
-                    let row_len: usize = placed.row.char_count_excluding_newline().into();
-                    let row_end_c = row_first_c + row_len;
-                    let lo = c_start.max(row_first_c).min(row_end_c) - row_first_c;
-                    let hi = c_end.max(row_first_c).min(row_end_c) - row_first_c;
-                    let x0 = text_rect.left() - hscroll_px + placed.row.x_offset(lo.into());
-                    let x1 = text_rect.left() - hscroll_px + placed.row.x_offset(hi.into());
-                    if x1 > x0 {
+                    let rel_s = m.start.max(r.seg.start).saturating_sub(r.seg.start);
+                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
+                    let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
+                    let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
+                    if let Some((x0, x1)) =
+                        row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0)
+                    {
                         let fill = if active_search == Some(match_idx) {
                             theme::ACCENT.gamma_multiply(0.55)
                         } else {
@@ -1679,33 +1723,44 @@ fn paint_rows(
                     }
                 }
             }
-            if !sel_range.is_empty()
-                && sel_range.start < r.seg.end
-                && sel_range.end > r.seg.start
-                && let Some(placed) = r.galley.rows.get(r.row_in_seg)
-            {
-                let rel_s = sel_range.start.saturating_sub(r.seg.start) as u32;
-                let rel_e = sel_range.end.min(r.seg.end).saturating_sub(r.seg.start) as u32;
-                let c_start = text::char_for_byte(&r.decoded, rel_s);
-                let c_end = text::char_for_byte(&r.decoded, rel_e);
-                let mut row_first_c = 0usize;
-                for prev in r.galley.rows.iter().take(r.row_in_seg) {
-                    let c: usize = prev.row.char_count_excluding_newline().into();
-                    row_first_c += c;
-                }
-                let row_len: usize = placed.row.char_count_excluding_newline().into();
-                let row_end_c = row_first_c + row_len;
-                let lo = c_start.max(row_first_c).min(row_end_c) - row_first_c;
-                let hi = c_end.max(row_first_c).min(row_end_c) - row_first_c;
-                let x0 = text_rect.left() - hscroll_px + placed.row.x_offset(lo.into());
-                let x1 = if sel_range.end >= r.seg.end && r.row_in_seg + 1 == r.galley.rows.len() {
-                    text_rect.left() - hscroll_px + placed.row.x_offset(hi.into()) + 6.0
+            if !sel_range.is_empty() && sel_range.start < r.seg.end && sel_range.end > r.seg.start {
+                let rel_s = sel_range.start.saturating_sub(r.seg.start);
+                let rel_e = sel_range.end.min(r.seg.end).saturating_sub(r.seg.start);
+                let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
+                let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
+                // A selection reaching the end of its segment gets a small tail
+                // so a selected newline stays visible.
+                let tail = if sel_range.end >= r.seg.end && r.row_in_seg + 1 == r.galley.rows.len()
+                {
+                    6.0
                 } else {
-                    text_rect.left() - hscroll_px + placed.row.x_offset(hi.into())
+                    0.0
                 };
-                if x1 > x0 {
+                if let Some((x0, x1)) = row_x_span(r, text_rect, hscroll_px, c_start, c_end, tail) {
                     let srect = Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
                     text_painter.rect_filled(srect, 0.0, sel_fill);
+                }
+            }
+            // Matching bracket pair at the caret, above the fills.
+            for m in brackets {
+                if m.start >= r.seg.end || m.end <= r.seg.start {
+                    continue;
+                }
+                let rel_s = m.start.saturating_sub(r.seg.start);
+                let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
+                let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
+                let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
+                if let Some((x0, x1)) = row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0) {
+                    let brect = Rect::from_min_max(
+                        pos2(x0 - 1.0, ry),
+                        pos2(x1 + 1.0, ry + theme::ROW_HEIGHT),
+                    );
+                    text_painter.rect_stroke(
+                        brect,
+                        2.0,
+                        Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)),
+                        egui::StrokeKind::Inside,
+                    );
                 }
             }
             if line_numbers {
@@ -1774,6 +1829,31 @@ fn paint_rows(
         let gy = snap::snap(y - seg_start_row_in_seg as f32 * theme::ROW_HEIGHT, ppp);
         seg_painter.galley(pos2(gx, gy), Arc::clone(&first.galley), theme::TEXT);
     }
+}
+
+/// Screen-space `(x0, x1)` of the display chars `c_start..c_end` on this row,
+/// clipped to the row. `pad` widens the right edge (selection tails).
+fn row_x_span(
+    row: &VisibleRow,
+    text_rect: Rect,
+    hscroll_px: f32,
+    c_start: usize,
+    c_end: usize,
+    pad: f32,
+) -> Option<(f32, f32)> {
+    let placed = row.galley.rows.get(row.row_in_seg)?;
+    let mut row_first_c = 0usize;
+    for prev in row.galley.rows.iter().take(row.row_in_seg) {
+        let c: usize = prev.row.char_count_excluding_newline().into();
+        row_first_c += c;
+    }
+    let row_len: usize = placed.row.char_count_excluding_newline().into();
+    let row_end_c = row_first_c + row_len;
+    let lo = c_start.max(row_first_c).min(row_end_c) - row_first_c;
+    let hi = c_end.max(row_first_c).min(row_end_c) - row_first_c;
+    let x0 = text_rect.left() - hscroll_px + placed.row.x_offset(lo.into());
+    let x1 = text_rect.left() - hscroll_px + placed.row.x_offset(hi.into()) + pad;
+    (x1 > x0).then_some((x0, x1))
 }
 
 #[cfg(test)]
@@ -1971,6 +2051,37 @@ mod tests {
         );
         assert_eq!(view.search_marks_key(), Some((7, 9, Some(1), 2)));
         assert_eq!(view.search_marks.len(), 1);
+    }
+
+    #[test]
+    fn selected_word_occurrences_and_bracket_pair_are_computed_from_the_viewport() {
+        // "(alpha) beta alpha x alpha": selecting the first word puts the caret
+        // on ')' so the same frame must also resolve the enclosing pair.
+        let data = b"(alpha) beta alpha x alpha".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection { anchor: 1, head: 6 };
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        full.textures_delta.clear();
+
+        assert_eq!(view.deco.occurrences, vec![1..6, 13..18, 21..26]);
+        assert_eq!(view.deco.brackets, vec![0..1, 6..7]);
     }
 
     #[cfg(feature = "syntax")]
