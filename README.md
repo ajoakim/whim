@@ -65,8 +65,8 @@ The release binaries include Parquet, the Phase 6–8 features and syntax highli
   large files or very long lines by design.
 - Byte-preserving **Re-interpret as** encoding switching. Convert & Save rewrites the file; the
   saved default encoding is written but is not yet read by the open pipeline.
-- Theme, editor-font and zoom preferences, and the recent-files menu (paths are persisted but nothing
-  lists them).
+- Editor font-size preferences (theme and interface scale are under Settings), and a recent-files
+  menu (recent paths are listed under Settings → Files but not in a menu yet).
 - macOS "Open with": Finder passes files as Apple Events, which the app does not handle yet. Windows
   and Linux associations work.
 - Manual GUI sign-off for the Phase 5 (encoding/tabs) and Phase 6 (search/replace/tail) flows, and a
@@ -155,7 +155,7 @@ variants; results are tracked in [docs/measurements.md](docs/measurements.md).
 7. **Syntax highlighting & Markdown view** — complete and included in the release builds: viewport
    highlighting, Markdown fences and search marking; custom syntax definitions pending.
 8. **OS integration, preferences & release** — CLI, single instance, Windows/Linux associations,
-   session restore and the tag release workflow shipped; theme/font/zoom, recent files, macOS
+   session restore and the tag release workflow shipped; font size, the recent-files menu, macOS
    associations and publishing pending.
 
 ## License
