@@ -44,6 +44,15 @@ use std::time::{Duration, Instant};
 
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
+/// How long the Settings interface-scale slider must sit still before the whole
+/// UI rescales. Zooming on every step would drag the control out from under the
+/// pointer mid-drag, which is disorienting.
+const UI_SCALE_SETTLE: Duration = Duration::from_millis(450);
+
+/// Tallest the Settings body gets before it scrolls; the window itself is only
+/// as tall as the current section needs.
+const SETTINGS_BODY_MAX_H: f32 = 360.0;
+
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
     Copy(CopyKind),
@@ -451,6 +460,9 @@ pub struct WhimApp {
     /// The stored interface scale still has to be handed to egui, which can
     /// only use it once a frame has reported the native pixels-per-point.
     ui_scale_dirty: bool,
+    /// Scale staged from the Settings slider, with the instant its settle delay
+    /// expires. The UI keeps its current size until the user pauses.
+    scale_pending: Option<(u32, Instant)>,
     show_about: bool,
     /// Encoding dropdown open (status-bar encoding label clicked, ENC-02).
     encoding_menu_open: bool,
@@ -571,6 +583,7 @@ impl WhimApp {
             show_settings: false,
             settings_section: SettingsSection::default(),
             ui_scale_dirty: true,
+            scale_pending: None,
             show_about: false,
             encoding_menu_open: false,
             eol_menu_open: false,
@@ -835,16 +848,23 @@ impl WhimApp {
         let mut open = true;
         let mut section = self.settings_section;
         let mut draft = SettingsDraft::from_config(&self.config);
+        // A staged scale is not in the config yet, but the slider has to keep
+        // showing the value the user just picked.
+        if let Some((pending, _)) = self.scale_pending {
+            draft.ui_scale = pending;
+        }
         let mut actions = SettingsActions::default();
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            .resizable(false)
+            // Shrink-wrap: the dialog is only as tall (and wide) as the current
+            // section needs, instead of the window default that left a tall
+            // empty panel under the short sections.
+            .auto_sized()
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(600.0)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_min_width(560.0);
+                ui.set_min_width(600.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(124.0);
@@ -857,10 +877,11 @@ impl WhimApp {
                     ui.separator();
                     ui.vertical(|ui| {
                         ui.set_min_width(400.0);
-                        ui.set_min_height(304.0);
+                        // No minimum height: the scroll area shrinks to its
+                        // content and only scrolls once it hits the cap.
                         egui::ScrollArea::vertical()
                             .id_salt("settings_body")
-                            .max_height(304.0)
+                            .max_height(SETTINGS_BODY_MAX_H)
                             .show(ui, |ui| {
                                 ui.set_min_width(392.0);
                                 settings_body(
@@ -897,11 +918,8 @@ impl WhimApp {
             self.set_theme(ctx, draft.theme);
         }
         let mut changed = false;
-        if draft.ui_scale != self.config.ui_scale {
-            self.config.ui_scale = draft.ui_scale;
-            self.ui_scale_dirty = true;
-            changed = true;
-        }
+        // Rescaling is deferred until the slider settles (see `stage_ui_scale`).
+        self.stage_ui_scale(ctx, draft.ui_scale);
         if draft.markdown_h != self.config.markdown_margin_h {
             self.config.markdown_margin_h = draft.markdown_h;
             changed = true;
@@ -979,12 +997,52 @@ impl WhimApp {
             }
             return;
         }
+        // Closing commits a scale the user was still adjusting.
+        if let Some((scale, _)) = self.scale_pending.take() {
+            self.apply_ui_scale(ctx, scale);
+        }
         if let Some(doc) = self.active_doc_mut() {
             match doc.mode {
                 ViewMode::Text => doc.text_view.request_focus(),
                 ViewMode::Hex => doc.hex_view.request_focus(),
             }
         }
+    }
+
+    /// Stages an interface scale picked in Settings. The UI keeps its current
+    /// size until the value has been still for [`UI_SCALE_SETTLE`], so dragging
+    /// the slider does not zoom the control out from under the pointer.
+    fn stage_ui_scale(&mut self, ctx: &egui::Context, scale: u32) {
+        if scale == self.config.ui_scale {
+            self.scale_pending = None;
+            return;
+        }
+        if self.scale_pending.is_some_and(|(value, _)| value == scale) {
+            return;
+        }
+        self.scale_pending = Some((scale, Instant::now() + UI_SCALE_SETTLE));
+        ctx.request_repaint_after(UI_SCALE_SETTLE);
+    }
+
+    /// Applies a staged scale once its settle delay has passed.
+    fn flush_pending_ui_scale(&mut self, ctx: &egui::Context) {
+        if let Some((scale, due)) = self.scale_pending
+            && Instant::now() >= due
+        {
+            self.scale_pending = None;
+            self.apply_ui_scale(ctx, scale);
+        }
+    }
+
+    /// Hands a settled scale to egui, the config and the disk.
+    fn apply_ui_scale(&mut self, ctx: &egui::Context, scale: u32) {
+        if self.config.ui_scale == scale {
+            return;
+        }
+        self.config.ui_scale = scale;
+        self.ui_scale_dirty = true;
+        self.persist_config();
+        ctx.request_repaint();
     }
 
     /// Switches the built-in appearance from a user control. The process mode is
@@ -3592,6 +3650,7 @@ impl eframe::App for WhimApp {
             ctx.set_zoom_factor(self.config.ui_scale as f32 / 100.0);
             ctx.request_repaint();
         }
+        self.flush_pending_ui_scale(&ctx);
         if self.bench_pending_finish {
             self.bench_finish();
         }
@@ -5938,6 +5997,44 @@ mod tests {
             2,
             "the editor types again once Settings closes"
         );
+    }
+
+    #[test]
+    fn interface_scale_waits_for_the_slider_to_settle() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let stored = app.config.ui_scale;
+
+        app.stage_ui_scale(&ctx, 125);
+        assert_eq!(app.config.ui_scale, stored, "a slider move does not zoom");
+        app.flush_pending_ui_scale(&ctx);
+        assert_eq!(
+            app.config.ui_scale, stored,
+            "the delay keeps running while the value is fresh"
+        );
+
+        // Once the settle delay has passed, the staged value lands.
+        app.scale_pending = app.scale_pending.map(|(scale, _)| (scale, Instant::now()));
+        app.flush_pending_ui_scale(&ctx);
+        assert_eq!(app.config.ui_scale, 125);
+        assert!(app.scale_pending.is_none());
+        assert!(app.ui_scale_dirty, "egui is asked to rescale");
+
+        // Dragging back to the stored value cancels the pending change.
+        app.stage_ui_scale(&ctx, 140);
+        app.stage_ui_scale(&ctx, 125);
+        assert!(app.scale_pending.is_none());
+    }
+
+    #[test]
+    fn closing_settings_commits_a_staged_scale() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.set_settings_open(&ctx, true);
+        app.stage_ui_scale(&ctx, 130);
+        app.set_settings_open(&ctx, false);
+        assert_eq!(app.config.ui_scale, 130, "closing keeps the new scale");
+        assert!(app.scale_pending.is_none());
     }
 
     #[test]
