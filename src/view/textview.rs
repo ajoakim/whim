@@ -1790,7 +1790,7 @@ fn paint_rows(
                     {
                         let mrect =
                             Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
-                        text_painter.rect_filled(mrect, 0.0, theme::accent().gamma_multiply(0.16));
+                        text_painter.rect_filled(mrect, 0.0, theme::occurrence_fill());
                     }
                 }
             }

@@ -842,12 +842,35 @@ pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownMargin
 }
 
 /// Renders the document and returns a source rewrite requested by a table control.
+/// What the preview tints behind its text: the open Find query and the word
+/// selected with a click in the body.
+#[derive(Clone, Copy, Default)]
+struct PreviewMarks<'a> {
+    query: Option<&'a CompiledQuery>,
+    selected: Option<&'a str>,
+}
+
+/// What is tinted behind one run of text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum RunKind {
+    Plain = 0,
+    Search = 1,
+    Occurrence = 2,
+}
+
+/// Where one tab's preview keeps the word selected with a click.
+fn selection_id(tab_id: u64) -> egui::Id {
+    egui::Id::unique(("md_preview_selection", tab_id))
+}
+
 /// Callers that can write the Markdown buffer apply the action after painting; the next
 /// frame reparses the table from the edited buffer.
 ///
-/// `search` is the open Find query: its matches are tinted behind the body
-/// text (headings, paragraphs and list items) the way the source view tints
-/// them. Tables and fenced code blocks are not covered yet.
+/// `search` is the open Find query: its matches are tinted the way the source
+/// view tints them, in body text, table cells and fenced code blocks. Clicking a
+/// word in the body selects it for this tab, and every occurrence of it is
+/// tinted like the source view's occurrence highlight.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_table_editing(
     ui: &mut Ui,
@@ -859,6 +882,14 @@ pub fn show_with_table_editing(
     allow_table_editing: bool,
     search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
+    let selection = selection_id(tab_id);
+    let selected = ui
+        .data(|data| data.get_temp::<Option<String>>(selection))
+        .flatten();
+    let marks = PreviewMarks {
+        query: search,
+        selected: selected.as_deref(),
+    };
     let vertical = margins.vertical as f32;
     ui.add_space(vertical);
     let header_margin = effective_horizontal_margin(ui.available_width(), margins.horizontal);
@@ -912,7 +943,8 @@ pub fn show_with_table_editing(
                                 states,
                                 revision,
                                 allow_table_editing,
-                                search,
+                                marks,
+                                selection,
                             );
                         } else {
                             render_block(
@@ -923,7 +955,8 @@ pub fn show_with_table_editing(
                                 states,
                                 revision,
                                 false,
-                                search,
+                                marks,
+                                selection,
                             );
                         }
                         ui.add_space(6.0);
@@ -955,7 +988,8 @@ fn render_block(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
+    selection: egui::Id,
 ) -> Option<TableAction> {
     if block.indent > 0 {
         ui.horizontal(|ui| {
@@ -969,7 +1003,8 @@ fn render_block(
                     states,
                     revision,
                     allow_table_editing,
-                    search,
+                    marks,
+                    selection,
                 )
             })
         })
@@ -984,7 +1019,8 @@ fn render_block(
             states,
             revision,
             allow_table_editing,
-            search,
+            marks,
+            selection,
         )
     }
 }
@@ -998,7 +1034,8 @@ fn render_block_quoted(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
+    selection: egui::Id,
 ) -> Option<TableAction> {
     if block.quote > 0 {
         ui.horizontal(|ui| {
@@ -1013,7 +1050,8 @@ fn render_block_quoted(
                     states,
                     revision,
                     allow_table_editing,
-                    search,
+                    marks,
+                    selection,
                 )
             })
         })
@@ -1028,7 +1066,8 @@ fn render_block_quoted(
             states,
             revision,
             allow_table_editing,
-            search,
+            marks,
+            selection,
         )
     }
 }
@@ -1042,7 +1081,8 @@ fn render_block_body(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
+    selection: egui::Id,
 ) -> Option<TableAction> {
     match &block.kind {
         BlockKind::Heading { level, spans } => {
@@ -1053,12 +1093,12 @@ fn render_block_body(
                 4 => 17.0,
                 _ => 15.0,
             };
-            render_spans(ui, spans, size, true, search);
+            render_spans(ui, spans, size, true, marks, selection);
             ui.add_space(4.0);
             None
         }
         BlockKind::Paragraph(spans) => {
-            render_spans(ui, spans, 14.0, false, search);
+            render_spans(ui, spans, 14.0, false, marks, selection);
             None
         }
         BlockKind::ListItem {
@@ -1070,7 +1110,7 @@ fn render_block_body(
                 ui.add_space(*depth as f32 * 18.0);
                 ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
-                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, search));
+                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, marks, selection));
             });
             None
         }
@@ -1079,9 +1119,9 @@ fn render_block_body(
                 .as_deref()
                 .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
             {
-                render_mermaid(ui, text, index, tab_id, search);
+                render_mermaid(ui, text, index, tab_id, marks);
             } else {
-                render_code_block(ui, lang.as_deref(), text, index, search);
+                render_code_block(ui, lang.as_deref(), text, index, marks);
             }
             None
         }
@@ -1107,7 +1147,7 @@ fn render_block_body(
             states,
             revision,
             allow_table_editing,
-            search,
+            marks,
         ),
     }
 }
@@ -1117,7 +1157,7 @@ fn render_code_block(
     lang: Option<&str>,
     text: &str,
     index: usize,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
 ) {
     ui.add_space(2.0);
     egui::Frame::NONE
@@ -1130,7 +1170,7 @@ fn render_code_block(
             egui::ScrollArea::horizontal()
                 .id_salt(("md_code", index))
                 .show(ui, |ui| {
-                    render_code_text(ui, lang, text, search);
+                    render_code_text(ui, lang, text, marks);
                 });
         });
 }
@@ -1144,11 +1184,11 @@ fn append_tinted(
     start: usize,
     end: usize,
     color: egui::Color32,
-    hits: &[(Range<usize>, bool)],
+    hits: &[(Range<usize>, RunKind)],
 ) {
     let font = egui::FontId::monospace(13.0);
     let mut at = start;
-    for (range, hit) in hits {
+    for (range, kind) in hits {
         if range.end <= at || range.start >= end {
             continue;
         }
@@ -1170,9 +1210,7 @@ fn append_tinted(
             color,
             ..Default::default()
         };
-        if *hit {
-            format.background = theme::search_inactive_fill();
-        }
+        format.background = run_fill(*kind);
         job.append(&text[lo..hi], 0.0, format);
         at = hi;
     }
@@ -1189,9 +1227,9 @@ fn append_tinted(
     }
 }
 
-fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, search: Option<&CompiledQuery>) {
+fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewMarks<'_>) {
     let trimmed = text.trim_end_matches('\n');
-    let hits = search_ranges(search, trimmed);
+    let hits = mark_runs(marks, trimmed);
     #[cfg(not(feature = "syntax"))]
     let _ = lang;
     #[cfg(feature = "syntax")]
@@ -1227,28 +1265,20 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, search: Option<
         ui.add(egui::Label::new(job));
         return;
     }
-    if hits.iter().any(|(_, hit)| *hit) {
-        let mut job = LayoutJob::default();
-        for (range, hit) in &hits {
-            let mut format = TextFormat {
+    let mut job = LayoutJob::default();
+    for (range, kind) in &hits {
+        job.append(
+            &trimmed[range.clone()],
+            0.0,
+            TextFormat {
                 font_id: egui::FontId::monospace(13.0),
                 color: theme::text(),
+                background: run_fill(*kind),
                 ..Default::default()
-            };
-            if *hit {
-                format.background = theme::search_inactive_fill();
-            }
-            job.append(&trimmed[range.clone()], 0.0, format);
-        }
-        ui.add(egui::Label::new(job));
-        return;
+            },
+        );
     }
-    ui.add(egui::Label::new(
-        RichText::new(trimmed)
-            .monospace()
-            .size(13.0)
-            .color(theme::text()),
-    ));
+    ui.add(egui::Label::new(job));
 }
 
 /// Renders a Mermaid fenced block with the pure-Rust `egui-mermaid` renderer. Supported diagram
@@ -1413,13 +1443,7 @@ fn mermaid_initial_zoom(natural: egui::Vec2, width: f32) -> f32 {
     }
 }
 
-fn render_mermaid(
-    ui: &mut Ui,
-    text: &str,
-    index: usize,
-    tab_id: u64,
-    search: Option<&CompiledQuery>,
-) {
+fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64, marks: PreviewMarks<'_>) {
     let too_large = text.len() > MAX_MERMAID_BYTES;
     let source = if too_large {
         prefix_on_char_boundary(text, MAX_MERMAID_BYTES)
@@ -1538,13 +1562,13 @@ fn render_mermaid(
                         index,
                         "Diagram is empty or exceeds the 32 KiB render limit; showing source.",
                         text,
-                        search,
+                        marks,
                     );
                     ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
                     return;
                 }
                 if let Some(error) = state.error.clone() {
-                    render_mermaid_fallback(ui, index, &error, text, search);
+                    render_mermaid_fallback(ui, index, &error, text, marks);
                     ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
                     return;
                 }
@@ -1686,7 +1710,7 @@ fn render_mermaid(
                             index,
                             &format!("Mermaid diagram not rendered: {kind}"),
                             text,
-                            search,
+                            marks,
                         );
                     }
                     Err(_) => {
@@ -1696,7 +1720,7 @@ fn render_mermaid(
                             index,
                             "Mermaid renderer failed safely; showing source.",
                             text,
-                            search,
+                            marks,
                         );
                     }
                 }
@@ -1720,7 +1744,7 @@ fn render_mermaid_fallback(
     index: usize,
     message: &str,
     text: &str,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
 ) {
     ui.label(
         RichText::new(message)
@@ -1732,7 +1756,7 @@ fn render_mermaid_fallback(
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("md_mermaid_fallback_code", index))
-                .show(ui, |ui| render_code_text(ui, None, text, search));
+                .show(ui, |ui| render_code_text(ui, None, text, marks));
         });
 }
 
@@ -2014,7 +2038,7 @@ struct TableCellContext<'a> {
     index: usize,
     tab_id: u64,
     align: &'a [TableAlignment],
-    search: Option<&'a CompiledQuery>,
+    marks: PreviewMarks<'a>,
     committed: &'a mut Option<(TableCell, String)>,
 }
 
@@ -2027,7 +2051,7 @@ fn render_table(
     states: &mut TableUiStates,
     revision: u64,
     allow_table_editing: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
 ) -> Option<TableAction> {
     use egui_extras::{Column, TableBuilder};
 
@@ -2193,7 +2217,7 @@ fn render_table(
                         index,
                         tab_id,
                         align,
-                        search,
+                        marks,
                         committed: &mut committed,
                     };
                     let (_, cell_response) = header.col(|ui| {
@@ -2231,7 +2255,7 @@ fn render_table(
                             index,
                             tab_id,
                             align,
-                            search,
+                            marks,
                             committed: &mut committed,
                         };
                         let (_, cell_response) = row.col(|ui| {
@@ -2459,18 +2483,18 @@ fn render_table_cell(
     {
         TableAlignment::Right => {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_table_spans_reversed(ui, spans, header, context.search);
+                render_table_spans_reversed(ui, spans, header, context.marks);
             });
         }
         TableAlignment::Center => {
             ui.with_layout(
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                |ui| render_table_spans(ui, spans, header, context.search),
+                |ui| render_table_spans(ui, spans, header, context.marks),
             );
         }
         TableAlignment::None | TableAlignment::Left => {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                render_table_spans(ui, spans, header, context.search);
+                render_table_spans(ui, spans, header, context.marks);
             });
         }
     }
@@ -2495,19 +2519,14 @@ fn render_table_cell(
     }
 }
 
-fn render_table_spans(ui: &mut Ui, spans: &[Span], header: bool, search: Option<&CompiledQuery>) {
-    render_table_spans_ordered(ui, spans, header, false, search);
+fn render_table_spans(ui: &mut Ui, spans: &[Span], header: bool, marks: PreviewMarks<'_>) {
+    render_table_spans_ordered(ui, spans, header, false, marks);
 }
 
 /// Right-aligned cells lay out from the right edge, so feed their spans in
 /// reverse to keep the visual reading order correct.
-fn render_table_spans_reversed(
-    ui: &mut Ui,
-    spans: &[Span],
-    header: bool,
-    search: Option<&CompiledQuery>,
-) {
-    render_table_spans_ordered(ui, spans, header, true, search);
+fn render_table_spans_reversed(ui: &mut Ui, spans: &[Span], header: bool, marks: PreviewMarks<'_>) {
+    render_table_spans_ordered(ui, spans, header, true, marks);
 }
 
 fn render_table_spans_ordered(
@@ -2515,7 +2534,7 @@ fn render_table_spans_ordered(
     spans: &[Span],
     header: bool,
     reversed: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
 ) {
     ui.spacing_mut().item_spacing.x = 0.0;
     if spans.iter().all(|span| span.text.is_empty()) {
@@ -2524,25 +2543,21 @@ fn render_table_spans_ordered(
     }
     if reversed {
         for span in spans.iter().rev() {
-            render_table_span(ui, span, header, search);
+            render_table_span(ui, span, header, marks);
         }
     } else {
         for span in spans {
-            render_table_span(ui, span, header, search);
+            render_table_span(ui, span, header, marks);
         }
     }
 }
 
-fn render_table_span(ui: &mut Ui, span: &Span, header: bool, search: Option<&CompiledQuery>) {
+fn render_table_span(ui: &mut Ui, span: &Span, header: bool, marks: PreviewMarks<'_>) {
     if span.text.is_empty() {
         return;
     }
-    if let Some(job) = span_job(ui, span, 14.0, header, search) {
-        span_label(ui, span, job, true);
-        return;
-    }
-    let rich = span_rich(span, &span.text, 14.0, header);
-    span_label(ui, span, rich, true);
+    let job = span_job(ui, span, 14.0, header, marks);
+    span_label(ui, span, job, true);
 }
 
 fn render_spans(
@@ -2550,107 +2565,87 @@ fn render_spans(
     spans: &[Span],
     size: f32,
     strong: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
+    selection: egui::Id,
 ) {
     ui.horizontal_wrapped(|ui| {
-        render_spans_inline(ui, spans, size, strong, search);
+        render_spans_inline(ui, spans, size, strong, marks, selection);
     });
 }
 
-/// Splits one span's text into runs, marking the parts the open Find query
-/// matches so the preview can tint them like the source view does.
+/// Splits `text` into consecutive runs, each labelled with what is tinted
+/// behind it: Find hits first, then occurrences of the word selected in the
+/// preview (the same exact-match rule the source view uses).
 ///
 /// Spans are scanned one at a time, so a match that straddles a style boundary
-/// (half bold, half plain) is not found. A zero-width match (e.g. `^`) is
-/// skipped after stepping one character, which keeps the scan finite.
-fn search_runs<'a>(search: Option<&CompiledQuery>, text: &'a str) -> Vec<(&'a str, bool)> {
-    let Some(query) = search else {
-        return vec![(text, false)];
-    };
-    let mut runs: Vec<(&str, bool)> = Vec::new();
-    let mut cursor = 0;
-    while let Some((start, end)) = query.find_at(text, cursor) {
-        if start < cursor {
-            break;
-        }
-        if end <= start {
-            // Zero-width match (e.g. `^`): keep the character and step past it,
-            // otherwise the scan would never advance.
-            if start > cursor {
-                runs.push((&text[cursor..start], false));
-            }
-            let Some(next) = text[start..].chars().next() else {
-                cursor = start;
+/// (half bold, half plain) is not found. A zero-width match (e.g. `^`) steps one
+/// character, which keeps the scan finite.
+fn mark_runs(marks: PreviewMarks<'_>, text: &str) -> Vec<(Range<usize>, RunKind)> {
+    let mut hits: Vec<(usize, usize, RunKind)> = Vec::new();
+    if let Some(query) = marks.query {
+        let mut cursor = 0;
+        while let Some((start, end)) = query.find_at(text, cursor) {
+            if start < cursor {
                 break;
-            };
-            let next_end = start + next.len_utf8();
-            runs.push((&text[start..next_end], false));
-            cursor = next_end;
+            }
+            if end <= start {
+                let Some(next) = text[start..].chars().next() else {
+                    break;
+                };
+                cursor = start + next.len_utf8();
+                continue;
+            }
+            hits.push((start, end, RunKind::Search));
+            cursor = end;
+        }
+    }
+    if let Some(needle) = marks.selected.filter(|needle| !needle.is_empty()) {
+        for start in memchr::memmem::find_iter(text.as_bytes(), needle.as_bytes()) {
+            hits.push((start, start + needle.len(), RunKind::Occurrence));
+        }
+    }
+    if hits.is_empty() {
+        return vec![(0..text.len(), RunKind::Plain)];
+    }
+    // Find hits sort ahead of occurrences at one offset and win where they
+    // overlap, so the runs still tile the text exactly once.
+    hits.sort_by_key(|(start, _, kind)| (*start, *kind as u8));
+    let mut runs = Vec::new();
+    let mut cursor = 0;
+    for (start, end, kind) in hits {
+        if start < cursor || end > text.len() || end <= start {
             continue;
         }
         if start > cursor {
-            runs.push((&text[cursor..start], false));
+            runs.push((cursor..start, RunKind::Plain));
         }
-        runs.push((&text[start..end], true));
+        runs.push((start..end, kind));
         cursor = end;
     }
     if cursor < text.len() {
-        runs.push((&text[cursor..], false));
+        runs.push((cursor..text.len(), RunKind::Plain));
     }
     if runs.is_empty() {
-        runs.push((text, false));
+        runs.push((0..text.len(), RunKind::Plain));
     }
     runs
 }
 
-/// Byte ranges of the runs [`search_runs`] produced, for callers that have to
-/// intersect them with other spans (syntax colours, table cells).
-fn search_ranges(search: Option<&CompiledQuery>, text: &str) -> Vec<(Range<usize>, bool)> {
-    let mut out = Vec::new();
-    let mut cursor = 0;
-    for (run, hit) in search_runs(search, text) {
-        if run.is_empty() {
-            continue;
-        }
-        let start = cursor;
-        cursor += run.len();
-        out.push((start..cursor, hit));
+/// The fill painted behind a run: none, a Find match, or an occurrence of the
+/// selected word.
+fn run_fill(kind: RunKind) -> egui::Color32 {
+    match kind {
+        RunKind::Plain => egui::Color32::TRANSPARENT,
+        RunKind::Search => theme::search_inactive_fill(),
+        RunKind::Occurrence => theme::occurrence_fill(),
     }
-    out
 }
 
-/// One span's text with its inline style, without any search tinting.
-fn span_rich(span: &Span, text: &str, size: f32, strong: bool) -> RichText {
-    let mut rich = RichText::new(text).size(size);
-    if strong || span.bold {
-        rich = rich.strong();
-    }
-    if span.italic {
-        rich = rich.italics();
-    }
-    if span.strike {
-        rich = rich.strikethrough();
-    }
-    if span.code {
-        rich = rich.monospace().background_color(theme::secondary());
-    }
-    if span.html {
-        rich = rich.monospace().color(theme::muted());
-    }
-    if let Some(url) = &span.link {
-        rich = rich.color(if safe_link(url) {
-            theme::accent()
-        } else {
-            theme::muted()
-        });
-    }
-    rich
-}
-
-/// The span style as a [`TextFormat`], so text with Find hits can be laid out as
-/// one wrapped job. Splitting it into one label per run would offer a line break
-/// between the runs, which can cut a matched word in half at a line end.
-fn span_format(ui: &Ui, span: &Span, size: f32, strong: bool, hit: bool) -> TextFormat {
+/// The span style as a [`TextFormat`], plus the tint for the run. Every span is
+/// laid out as one wrapped job through this, highlighted or not: painting a
+/// highlighted span as one label per run would offer a line break between the
+/// runs and could cut a matched word in half at a line end.
+fn span_format(ui: &Ui, span: &Span, size: f32, strong: bool, kind: RunKind) -> TextFormat {
     let visuals = &ui.style().visuals;
     let mut color = if strong || span.bold {
         visuals.strong_text_color()
@@ -2672,8 +2667,9 @@ fn span_format(ui: &Ui, span: &Span, size: f32, strong: bool, hit: bool) -> Text
             theme::muted()
         };
     }
-    if hit {
-        background = theme::search_inactive_fill();
+    let fill = run_fill(kind);
+    if fill != egui::Color32::TRANSPARENT {
+        background = fill;
     }
     TextFormat {
         font_id: egui::FontId::new(
@@ -2696,36 +2692,33 @@ fn span_format(ui: &Ui, span: &Span, size: f32, strong: bool, hit: bool) -> Text
     }
 }
 
-/// One wrapped layout for a span that contains Find matches, or `None` when it
-/// has none (the caller then keeps the plain rich-text path).
-fn span_job(
-    ui: &Ui,
-    span: &Span,
-    size: f32,
-    strong: bool,
-    search: Option<&CompiledQuery>,
-) -> Option<LayoutJob> {
-    let query = search?;
-    let runs = search_runs(Some(query), &span.text);
-    if !runs.iter().any(|(_, hit)| *hit) {
-        return None;
-    }
+/// One wrapped, styled layout for a span, tinted according to `marks`.
+fn span_job(ui: &Ui, span: &Span, size: f32, strong: bool, marks: PreviewMarks<'_>) -> LayoutJob {
     let mut job = LayoutJob::default();
-    for (text, hit) in runs {
-        if text.is_empty() {
+    for (range, kind) in mark_runs(marks, &span.text) {
+        if range.is_empty() {
             continue;
         }
-        job.append(text, 0.0, span_format(ui, span, size, strong, hit));
+        job.append(
+            &span.text[range],
+            0.0,
+            span_format(ui, span, size, strong, kind),
+        );
     }
-    Some(job)
+    job
 }
 
-/// Adds one span (or one highlighted run of it) as a label, keeping the link
-/// behaviour of the span.
-fn span_label(ui: &mut Ui, span: &Span, text: impl Into<egui::WidgetText>, truncate: bool) {
+/// Adds one span as a label, keeping the link behaviour of the span, and hands
+/// back the response so the preview can turn a click into a selection.
+fn span_label(
+    ui: &mut Ui,
+    span: &Span,
+    text: impl Into<egui::WidgetText>,
+    truncate: bool,
+) -> egui::Response {
     let blocked = span.link.as_deref().is_some_and(|url| !safe_link(url));
     let widget = |text: egui::WidgetText| {
-        let label = egui::Label::new(text);
+        let label = egui::Label::new(text).sense(egui::Sense::click());
         if truncate {
             label.truncate()
         } else {
@@ -2733,17 +2726,58 @@ fn span_label(ui: &mut Ui, span: &Span, text: impl Into<egui::WidgetText>, trunc
         }
     };
     if let Some(url) = span.link.as_deref().filter(|url| safe_link(url)) {
-        let response = ui.add(widget(text.into()).sense(egui::Sense::click()));
+        let response = ui.add(widget(text.into()));
         if response.clicked() {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url.to_string()));
         }
-        response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    } else if blocked {
-        ui.add(widget(text.into()))
-            .on_hover_text("Blocked unsafe link");
-    } else {
-        ui.add(widget(text.into()));
+        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
+    if blocked {
+        return ui
+            .add(widget(text.into()))
+            .on_hover_text("Blocked unsafe link");
+    }
+    ui.add(widget(text.into()))
+}
+
+/// The word (letters, digits, `_` and `-`) around `byte`, if there is one.
+fn word_at(text: &str, byte: usize) -> Option<String> {
+    let mut byte = (0..=byte.min(text.len()))
+        .rev()
+        .find(|byte| text.is_char_boundary(*byte))
+        .unwrap_or(0);
+    if byte == text.len() && byte > 0 {
+        // A click past the last character still means the word it follows.
+        byte = text[..byte]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(index, _)| index);
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    let clicked = text[byte..].chars().next()?;
+    if !is_word(clicked) {
+        return None;
+    }
+    let start = text[..byte]
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !is_word(*c))
+        .map_or(0, |(index, c)| index + c.len_utf8());
+    let end = text[byte..]
+        .char_indices()
+        .find(|(_, c)| !is_word(*c))
+        .map_or(text.len(), |(index, _)| byte + index);
+    let word = text.get(start..end)?;
+    word.chars()
+        .any(|c| c.is_alphanumeric())
+        .then(|| word.to_owned())
+}
+
+/// Byte offset of a character index in `text`.
+fn byte_of_char(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 fn render_spans_inline(
@@ -2751,18 +2785,27 @@ fn render_spans_inline(
     spans: &[Span],
     size: f32,
     strong: bool,
-    search: Option<&CompiledQuery>,
+    marks: PreviewMarks<'_>,
+    selection: egui::Id,
 ) {
     ui.spacing_mut().item_spacing.x = 0.0;
     for span in spans {
         if span.text.is_empty() {
             continue;
         }
-        if let Some(job) = span_job(ui, span, size, strong, search) {
-            span_label(ui, span, job, false);
-        } else {
-            let rich = span_rich(span, &span.text, size, strong);
-            span_label(ui, span, rich, false);
+        let mut job = span_job(ui, span, size, strong, marks);
+        job.wrap.max_width = ui.available_width();
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let response = span_label(ui, span, galley.clone(), false);
+        if span.link.is_none()
+            && response.clicked()
+            && let Some(pos) = response.interact_pointer_pos()
+        {
+            let local = pos - response.rect.min;
+            let char_index = galley.cursor_from_pos(local).index.0;
+            let byte = byte_of_char(&galley.job.text, char_index);
+            let word = word_at(&galley.job.text, byte);
+            ui.data_mut(|data| data.insert_temp(selection, word));
         }
     }
 }
@@ -3975,15 +4018,29 @@ mod tests {
         }
     }
 
+    fn query_marks(query: &CompiledQuery) -> PreviewMarks<'_> {
+        PreviewMarks {
+            query: Some(query),
+            selected: None,
+        }
+    }
+
     #[test]
-    fn search_runs_split_a_span_at_query_matches() {
+    fn mark_runs_split_a_span_at_query_matches() {
         let options = crate::search::SearchOptions::default();
         let query = CompiledQuery::new("alpha", options).expect("query compiles");
         assert_eq!(
-            search_runs(Some(&query), "alpha beta alpha"),
-            vec![("alpha", true), (" beta ", false), ("alpha", true)]
+            mark_runs(query_marks(&query), "alpha beta alpha"),
+            vec![
+                (0..5, RunKind::Search),
+                (5..11, RunKind::Plain),
+                (11..16, RunKind::Search),
+            ]
         );
-        assert_eq!(search_runs(None, "alpha"), vec![("alpha", false)]);
+        assert_eq!(
+            mark_runs(PreviewMarks::default(), "alpha"),
+            vec![(0..5, RunKind::Plain)]
+        );
 
         // Case-insensitive matching follows the Find options.
         let ci = CompiledQuery::new(
@@ -3994,7 +4051,10 @@ mod tests {
             },
         )
         .expect("query compiles");
-        assert_eq!(search_runs(Some(&ci), "Alpha"), vec![("Alpha", true)]);
+        assert_eq!(
+            mark_runs(query_marks(&ci), "Alpha"),
+            vec![(0..5, RunKind::Search)]
+        );
 
         // A regex query tints the matched text, not the whole span.
         let re = CompiledQuery::new(
@@ -4006,8 +4066,8 @@ mod tests {
         )
         .expect("query compiles");
         assert_eq!(
-            search_runs(Some(&re), "ab cd"),
-            vec![("ab", true), (" cd", false)]
+            mark_runs(query_marks(&re), "ab cd"),
+            vec![(0..2, RunKind::Search), (2..5, RunKind::Plain)]
         );
 
         // A zero-width pattern keeps every character and still terminates.
@@ -4019,17 +4079,60 @@ mod tests {
             },
         )
         .expect("query compiles");
-        let runs = search_runs(Some(&anchor), "ab");
-        assert!(runs.iter().all(|(_, hit)| !hit), "{runs:?}");
-        assert_eq!(runs.iter().map(|(text, _)| *text).collect::<String>(), "ab");
+        let runs = mark_runs(query_marks(&anchor), "ab");
+        assert!(
+            runs.iter().all(|(_, kind)| *kind == RunKind::Plain),
+            "{runs:?}"
+        );
+        assert_eq!(
+            runs.iter()
+                .map(|(range, _)| &"ab"[range.clone()])
+                .collect::<String>(),
+            "ab"
+        );
     }
 
-    /// Text of every galley section painted with the search tint.
-    fn tinted_sections(shape: &egui::Shape, out: &mut Vec<String>) {
+    #[test]
+    fn mark_runs_tint_every_occurrence_of_the_selected_word() {
+        let marks = PreviewMarks {
+            query: None,
+            selected: Some("beta"),
+        };
+        assert_eq!(
+            mark_runs(marks, "beta alpha beta"),
+            vec![
+                (0..4, RunKind::Occurrence),
+                (4..11, RunKind::Plain),
+                (11..15, RunKind::Occurrence),
+            ]
+        );
+
+        // A Find match wins where the two overlap, so runs still tile the text.
+        let query = CompiledQuery::new("alpha", crate::search::SearchOptions::default())
+            .expect("query compiles");
+        let both = PreviewMarks {
+            query: Some(&query),
+            selected: Some("alpha"),
+        };
+        assert_eq!(mark_runs(both, "alpha"), vec![(0..5, RunKind::Search)]);
+    }
+
+    #[test]
+    fn word_at_picks_the_word_under_a_click() {
+        assert_eq!(word_at("alpha beta", 0).as_deref(), Some("alpha"));
+        assert_eq!(word_at("alpha beta", 7).as_deref(), Some("beta"));
+        assert_eq!(word_at("alpha beta", 5), None, "the gap between words");
+        assert_eq!(word_at("tab\there", 3), None, "punctuation is not a word");
+        assert_eq!(word_at("caf\u{e9} noir", 4).as_deref(), Some("caf\u{e9}"));
+        assert_eq!(word_at("end", 99).as_deref(), Some("end"));
+    }
+
+    /// Text of every galley section painted with `fill`.
+    fn tinted_sections(shape: &egui::Shape, fill: egui::Color32, out: &mut Vec<String>) {
         match shape {
             egui::Shape::Text(text) => {
                 for section in &text.galley.job.sections {
-                    if section.format.background == theme::search_inactive_fill() {
+                    if section.format.background == fill {
                         let range = section.byte_range.clone();
                         out.push(
                             text.galley.job.text[usize::from(range.start)..usize::from(range.end)]
@@ -4040,7 +4143,7 @@ mod tests {
             }
             egui::Shape::Vec(shapes) => {
                 for shape in shapes {
-                    tinted_sections(shape, out);
+                    tinted_sections(shape, fill, out);
                 }
             }
             _ => {}
@@ -4097,7 +4200,7 @@ mod tests {
 
         let mut tinted = Vec::new();
         for clipped in &frame.shapes {
-            tinted_sections(&clipped.shape, &mut tinted);
+            tinted_sections(&clipped.shape, theme::search_inactive_fill(), &mut tinted);
         }
         assert_eq!(
             tinted
@@ -4121,7 +4224,7 @@ mod tests {
 
         let mut tinted = Vec::new();
         for clipped in &frame.shapes {
-            tinted_sections(&clipped.shape, &mut tinted);
+            tinted_sections(&clipped.shape, theme::search_inactive_fill(), &mut tinted);
         }
         assert_eq!(
             tinted
@@ -4130,6 +4233,79 @@ mod tests {
                 .count(),
             4,
             "heading, paragraph, table cell and code line are all tinted: {tinted:?}"
+        );
+    }
+
+    #[test]
+    fn clicking_a_word_selects_it_and_tints_its_occurrences() {
+        let doc = parse("alpha beta alpha\n\nbeta\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut target = None;
+        let mut tinted = Vec::new();
+        for frame_index in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some(pos) = target {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame_index == 2,
+                    modifiers: egui::Modifiers::default(),
+                });
+                if frame_index == 3 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            if frame_index == 1 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                target = texts
+                    .iter()
+                    .find(|(text, ..)| text == "alpha beta alpha")
+                    .map(|(_, x, _, y)| egui::pos2(x + 45.0, y + 7.0));
+            }
+            tinted.clear();
+            if frame_index >= 4 {
+                for clipped in &frame.shapes {
+                    tinted_sections(&clipped.shape, theme::occurrence_fill(), &mut tinted);
+                }
+            }
+        }
+
+        let selected = ctx
+            .data(|data| data.get_temp::<Option<String>>(selection_id(1)))
+            .flatten();
+        assert_eq!(selected.as_deref(), Some("beta"));
+        assert_eq!(
+            tinted.iter().filter(|text| text.as_str() == "beta").count(),
+            2,
+            "the selected word is tinted everywhere it appears: {tinted:?}"
         );
     }
 

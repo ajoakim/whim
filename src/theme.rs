@@ -189,6 +189,12 @@ pub fn search_inactive_fill() -> Color32 {
     })
 }
 
+/// Every occurrence of the selected text, in the source view and in the preview.
+/// Lighter than a Find match so the two can sit on screen together.
+pub fn occurrence_fill() -> Color32 {
+    accent().gamma_multiply(0.16)
+}
+
 /// WCAG relative-luminance contrast between two opaque colors.
 pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     fn channel(v: u8) -> f32 {
