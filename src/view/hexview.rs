@@ -369,7 +369,7 @@ impl HexView {
         self.pending_edits.clear();
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::DOMINANT);
+        painter.rect_filled(rect, 0.0, theme::dominant());
 
         let len = source.len();
         if len == 0 && !self.frozen {
@@ -379,7 +379,7 @@ impl HexView {
                 Align2::CENTER_CENTER,
                 "This file is empty.",
                 FontId::proportional(theme::MONO_SIZE),
-                theme::MUTED,
+                theme::muted(),
             );
             return response;
         }
@@ -761,14 +761,14 @@ fn paint_hex_rows(
             pos2(sep_x, content_rect.top()),
             pos2(sep_x, content_rect.bottom()),
         ],
-        Stroke::new(1.0, theme::SEPARATOR),
+        Stroke::new(1.0, theme::separator()),
     );
 
     let sel_range = sel.range();
     let sel_fill = if focused {
-        theme::SELECTION
+        theme::selection()
     } else {
-        theme::SELECTION_INACTIVE
+        theme::selection_inactive()
     };
     let half_gap = cols.cell_w * 0.5;
     let hex_digits = b"0123456789ABCDEF";
@@ -810,7 +810,7 @@ fn paint_hex_rows(
             painter.rect_stroke(
                 hrect,
                 0.0,
-                Stroke::new(1.0, theme::ACCENT),
+                Stroke::new(1.0, theme::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -822,7 +822,7 @@ fn paint_hex_rows(
             Align2::LEFT_CENTER,
             off_s,
             font.clone(),
-            theme::MUTED,
+            theme::muted(),
         );
 
         let any_row_mod = modified
@@ -839,7 +839,7 @@ fn paint_hex_rows(
                     Align2::LEFT_CENTER,
                     group_buf.as_str(),
                     font.clone(),
-                    theme::TEXT,
+                    theme::text(),
                 );
             }
         } else {
@@ -849,11 +849,18 @@ fn paint_hex_rows(
                 let (label, color) = match pending_nibble {
                     Some((po, hi)) if po == abs_off => {
                         let s = format!("{}·", hex_digits[hi as usize] as char);
-                        (s, theme::ACCENT)
+                        (s, theme::accent())
                     }
                     _ => {
                         let s = format!("{b:02X}");
-                        (s, if is_mod { theme::ACCENT } else { theme::TEXT })
+                        (
+                            s,
+                            if is_mod {
+                                theme::accent()
+                            } else {
+                                theme::text()
+                            },
+                        )
                     }
                 };
                 let hx = snap::snap(cols.hex_byte_x(col), ppp);
@@ -868,7 +875,7 @@ fn paint_hex_rows(
                     let uy = y + theme::ROW_HEIGHT - 2.0;
                     painter.line_segment(
                         [pos2(hx, uy), pos2(hx + 2.0 * cols.cell_w, uy)],
-                        Stroke::new(1.5, theme::ACCENT),
+                        Stroke::new(1.5, theme::accent()),
                     );
                 }
             }
@@ -878,11 +885,11 @@ fn paint_hex_rows(
             let is_mod = modified.get(row_base_idx + i).copied().unwrap_or(false);
             let (ch, is_dim) = ascii_cell(b);
             let color = if is_mod {
-                theme::ACCENT
+                theme::accent()
             } else if is_dim {
-                theme::MUTED_DIM
+                theme::muted_dim()
             } else {
-                theme::TEXT
+                theme::text()
             };
             painter.text(
                 pos2(snap::snap(cols.ascii_byte_x(i), ppp), cy),

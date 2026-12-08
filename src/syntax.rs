@@ -62,28 +62,71 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
+/// Loads one bundled theme, falling back to a related bundled theme and then
+/// to the first available theme. Whim never loads user theme files.
+fn load_theme(preferred: &str, fallback: &str) -> Theme {
+    let themes = ThemeSet::load_defaults();
+    themes
+        .themes
+        .get(preferred)
+        .or_else(|| themes.themes.get(fallback))
+        .or_else(|| themes.themes.values().next())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn theme_for(mode: theme::ThemeMode) -> &'static Theme {
+    static DARK: OnceLock<Theme> = OnceLock::new();
+    static LIGHT: OnceLock<Theme> = OnceLock::new();
+    match mode {
+        theme::ThemeMode::Dark => {
+            DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)"))
+        }
+        theme::ThemeMode::Light => {
+            LIGHT.get_or_init(|| load_theme("InspiredGitHub", "base16-ocean.light"))
+        }
+    }
+}
+
 fn theme() -> &'static Theme {
-    static THEME: OnceLock<Theme> = OnceLock::new();
-    THEME.get_or_init(|| {
-        let themes = ThemeSet::load_defaults();
-        themes
-            .themes
-            .get("base16-ocean.dark")
-            .cloned()
-            .or_else(|| themes.themes.values().next().cloned())
-            .unwrap_or_default()
-    })
+    theme_for(theme::mode())
 }
 
-fn color_of(style: syntect::highlighting::Style) -> Color32 {
-    Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b)
+/// Theme foregrounds are chosen by syntect for general use; a few (for
+/// example InspiredGitHub's teal constants) fall below 4.5:1 on a light code
+/// block. Darken just those colors, preserving the hue, so light-mode source
+/// and fenced code remain readable. Dark mode keeps syntect's exact colors.
+fn readable_on_light(mut color: Color32) -> Color32 {
+    let background = theme::palette_for(theme::ThemeMode::Light).secondary;
+    let mut factor = 1.0f32;
+    while theme::contrast_ratio(color, background) < 4.5 && factor > 0.08 {
+        factor -= 0.07;
+        color = Color32::from_rgb(
+            (f32::from(color.r()) * factor).round() as u8,
+            (f32::from(color.g()) * factor).round() as u8,
+            (f32::from(color.b()) * factor).round() as u8,
+        );
+    }
+    color
 }
 
-fn plain(text: &str) -> Vec<StyledSpan> {
+fn color_of(style: syntect::highlighting::Style, mode: theme::ThemeMode) -> Color32 {
+    let color = Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b);
+    match mode {
+        theme::ThemeMode::Dark => color,
+        theme::ThemeMode::Light => readable_on_light(color),
+    }
+}
+
+fn plain(text: &str, mode: theme::ThemeMode) -> Vec<StyledSpan> {
     if text.is_empty() {
         Vec::new()
     } else {
-        vec![StyledSpan::new(0, text.len(), theme::TEXT)]
+        vec![StyledSpan::new(
+            0,
+            text.len(),
+            theme::palette_for(mode).text,
+        )]
     }
 }
 
@@ -146,6 +189,7 @@ fn syntax_for_language(language: &str) -> Option<&'static SyntaxReference> {
 pub struct Highlighter {
     syntax: &'static SyntaxReference,
     theme: &'static Theme,
+    mode: theme::ThemeMode,
     next_line: u64,
     state: Option<(HighlightState, ParseState)>,
     checkpoints: BTreeMap<u64, (HighlightState, ParseState)>,
@@ -154,10 +198,17 @@ pub struct Highlighter {
 
 impl Highlighter {
     pub fn for_language(language: &str) -> Option<Self> {
+        Self::for_language_in(language, theme::mode())
+    }
+
+    /// Builds a highlighter for an explicit appearance. Tests use this to
+    /// inspect light-mode spans without changing the process theme.
+    pub fn for_language_in(language: &str, mode: theme::ThemeMode) -> Option<Self> {
         let syntax = syntax_for_language(language)?;
         Some(Self {
             syntax,
-            theme: theme(),
+            theme: theme_for(mode),
+            mode,
             next_line: 0,
             state: None,
             checkpoints: BTreeMap::new(),
@@ -195,7 +246,7 @@ impl Highlighter {
             return Vec::new();
         }
         if text.chars().count() > MAX_LINE_CHARS {
-            return plain(text);
+            return plain(text, self.mode);
         }
 
         let mut hasher = DefaultHasher::new();
@@ -219,7 +270,7 @@ impl Highlighter {
             Ok(ranges) => ranges,
             Err(_) => {
                 self.state = None;
-                return plain(text);
+                return plain(text, self.mode);
             }
         };
 
@@ -228,12 +279,12 @@ impl Highlighter {
         for (style, chunk) in ranges {
             let end = offset.saturating_add(chunk.len()).min(text.len());
             if end > offset {
-                spans.push(StyledSpan::new(offset, end, color_of(style)));
+                spans.push(StyledSpan::new(offset, end, color_of(style, self.mode)));
             }
             offset = end;
         }
         if spans.is_empty() {
-            spans = plain(text);
+            spans = plain(text, self.mode);
         }
 
         let state = highlighter.state();
@@ -291,6 +342,9 @@ pub fn highlight_block_cached(language: Option<&str>, text: &str) -> Option<Arc<
     static CACHE: OnceLock<Mutex<BTreeMap<u64, Arc<Vec<StyledSpan>>>>> = OnceLock::new();
     let language = language?;
     let mut hasher = DefaultHasher::new();
+    // Syntax colors come from a mode-specific theme, so the same fence must
+    // cache separately for dark and light.
+    theme::mode().label().hash(&mut hasher);
     language.hash(&mut hasher);
     text.hash(&mut hasher);
     let key = hasher.finish();
@@ -387,9 +441,53 @@ mod tests {
         let long = "x".repeat(MAX_LINE_CHARS + 1);
         let spans = h.spans_for_line(0, &long);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].color, theme::TEXT);
+        assert_eq!(spans[0].color, theme::text());
         assert!(Highlighter::for_language("definitely-not-a-language").is_none());
         assert!(Highlighter::for_language("mermaid").is_none());
+    }
+
+    #[test]
+    fn light_syntax_weak_colors_are_darkened_to_contrast() {
+        let background = theme::palette_for(theme::ThemeMode::Light).secondary;
+        for weak in [
+            Color32::from_rgb(0x00, 0x86, 0xB3), // InspiredGitHub constants
+            Color32::from_rgb(0x6A, 0x73, 0x7D), // comments
+        ] {
+            assert!(
+                theme::contrast_ratio(weak, background) < 4.5,
+                "fixture should start below the threshold: {weak:?}"
+            );
+            let readable = readable_on_light(weak);
+            assert!(
+                theme::contrast_ratio(readable, background) >= 4.5,
+                "readable color {readable:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn light_highlighter_spans_meet_contrast() {
+        let mut h =
+            Highlighter::for_language_in("rs", theme::ThemeMode::Light).expect("rust syntax");
+        let spans = h.spans_for_line(0, "fn main() { let value = 123; // comment\n");
+        assert!(!spans.is_empty());
+        let background = theme::palette_for(theme::ThemeMode::Light).secondary;
+        for span in &spans {
+            assert!(
+                theme::contrast_ratio(span.color, background) >= 4.5,
+                "light span below contrast: {span:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dark_and_light_syntax_themes_are_distinct() {
+        let dark = theme_for(theme::ThemeMode::Dark);
+        let light = theme_for(theme::ThemeMode::Light);
+        assert_ne!(
+            dark.settings.foreground, light.settings.foreground,
+            "light mode must not reuse the dark syntax foreground"
+        );
     }
 
     #[test]

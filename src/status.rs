@@ -189,7 +189,7 @@ fn small(text: impl Into<String>, color: egui::Color32) -> RichText {
 
 fn divider(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(1.0, 14.0), Sense::hover());
-    ui.painter().rect_filled(r, 0.0, theme::SEPARATOR);
+    ui.painter().rect_filled(r, 0.0, theme::separator());
 }
 
 pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction {
@@ -207,9 +207,9 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
     ui.horizontal_centered(|ui| {
         if let Some(t) = cx.transient {
             let color = if t.destructive {
-                theme::DESTRUCTIVE
+                theme::destructive()
             } else {
-                theme::TEXT
+                theme::text()
             };
             ui.label(small(&t.text, color));
         } else if cx.has_doc {
@@ -276,7 +276,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 match seg.kind {
                     SegmentKind::Encoding => {
                         if ui
-                            .add(egui::Button::new(small(&seg.text, theme::MUTED)).frame(false))
+                            .add(egui::Button::new(small(&seg.text, theme::muted())).frame(false))
                             .on_hover_text("Change encoding")
                             .clicked()
                         {
@@ -285,7 +285,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     }
                     SegmentKind::Eol => {
                         if ui
-                            .add(egui::Button::new(small(&seg.text, theme::MUTED)).frame(false))
+                            .add(egui::Button::new(small(&seg.text, theme::muted())).frame(false))
                             .on_hover_text("Change line endings")
                             .clicked()
                         {
@@ -293,7 +293,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                         }
                     }
                     _ => {
-                        ui.label(small(&seg.text, theme::MUTED));
+                        ui.label(small(&seg.text, theme::muted()));
                     }
                 }
             }
@@ -302,7 +302,7 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(offer) = cx.convert_offer {
                 if ui
-                    .add(egui::Button::new(small(offer, theme::ACCENT)).frame(false))
+                    .add(egui::Button::new(small(offer, theme::accent())).frame(false))
                     .on_hover_text("Rewrite the file in this encoding / line-ending style")
                     .clicked()
                 {
@@ -313,69 +313,69 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
             if cx.tail {
                 if cx.tail_paused
                     && ui
-                        .add(egui::Button::new(small("Follow", theme::ACCENT)).frame(false))
+                        .add(egui::Button::new(small("Follow", theme::accent())).frame(false))
                         .on_hover_text("Jump to the end and resume following")
                         .clicked()
                 {
                     action.follow_clicked = true;
                 }
-                ui.label(small("TAIL", theme::ACCENT));
+                ui.label(small("TAIL", theme::accent()));
                 divider(ui);
             }
             if cx.bench {
-                ui.label(small(BACKEND, theme::MUTED));
+                ui.label(small(BACKEND, theme::muted()));
                 divider(ui);
                 let s = match cx.startup_ms {
                     Some(ms) => format!("Startup {ms} ms"),
                     None => "Startup \u{2014} ms".to_owned(),
                 };
-                ui.label(small(s, theme::MUTED));
+                ui.label(small(s, theme::muted()));
             }
             if let Some(search_lbl) = cx.search_text {
                 if cx.search_cancel
                     && ui
-                        .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                        .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
                         .on_hover_text("Cancel search (Esc)")
                         .clicked()
                 {
                     action.cancel_search = true;
                 }
-                ui.label(small(search_lbl, theme::MUTED));
+                ui.label(small(search_lbl, theme::muted()));
                 divider(ui);
             }
             if let Some(saving_lbl) = cx.saving_text {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
                     .on_hover_text("Cancel save (Esc)")
                     .clicked()
                 {
                     action.cancel_saving = true;
                 }
-                ui.label(small(saving_lbl, theme::MUTED));
+                ui.label(small(saving_lbl, theme::muted()));
             } else if let Some(pct) = cx.indexing_pct {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
                     .on_hover_text("Cancel indexing (Esc)")
                     .clicked()
                 {
                     action.cancel_indexing = true;
                 }
                 let (bar_rect, _) = ui.allocate_exact_size(vec2(48.0, 2.0), Sense::hover());
-                ui.painter().rect_filled(bar_rect, 0.0, theme::SEPARATOR);
+                ui.painter().rect_filled(bar_rect, 0.0, theme::separator());
                 let fill_w = bar_rect.width() * (f32::from(pct.min(100)) / 100.0);
                 let fill = egui::Rect::from_min_size(bar_rect.min, vec2(fill_w, 2.0));
-                ui.painter().rect_filled(fill, 0.0, theme::ACCENT);
-                ui.label(small(indexing_text(pct), theme::MUTED));
+                ui.painter().rect_filled(fill, 0.0, theme::accent());
+                ui.label(small(indexing_text(pct), theme::muted()));
             } else if let Some(copy_lbl) = cx.copying_text {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::MUTED)).frame(false))
+                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
                     .on_hover_text("Cancel copy (Esc)")
                     .clicked()
                 {
                     action.cancel_copy = true;
                 }
                 let _ = pos2(0.0, 0.0);
-                ui.label(small(copy_lbl, theme::MUTED));
+                ui.label(small(copy_lbl, theme::muted()));
             }
         });
     });

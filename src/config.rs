@@ -4,12 +4,12 @@
 //! `~/Library/Application Support`, Linux `$XDG_CONFIG_HOME` or `~/.config`).
 //! Config is best-effort: a missing or unreadable file yields defaults, and
 //! save errors are returned so the UI can report them without failing. The
-//! JSON shape is tiny and fixed
-//! (an optional encoding label and two Markdown margin numbers), so it is
-//! parsed and written by hand — no serde dependency, keeping the binary
-//! footprint lean.
+//! JSON shape is tiny and fixed (an optional encoding label, the appearance
+//! mode and two Markdown margin numbers), so it is parsed and written by hand —
+//! no serde dependency, keeping the binary footprint lean.
 
 use crate::encoding::Encoding;
+use crate::theme::ThemeMode;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -37,6 +37,8 @@ pub struct Config {
     /// Label of the encoding to prefer when detection has no signal
     /// (see [`Encoding::from_label`]); `None` means "fall back to Latin-1".
     pub default_encoding: Option<String>,
+    /// Built-in appearance, persisted by its stable label.
+    pub theme: ThemeMode,
     /// Left/right padding around rendered Markdown, in logical pixels.
     pub markdown_margin_h: u32,
     /// Top/bottom padding around rendered Markdown, in logical pixels.
@@ -51,6 +53,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_encoding: None,
+            theme: ThemeMode::Dark,
             markdown_margin_h: DEFAULT_MARKDOWN_MARGIN_H,
             markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
             recent_paths: Vec::new(),
@@ -136,8 +139,12 @@ impl Config {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
-            self.markdown_margin_h, self.markdown_margin_v, recent, session
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
+            self.theme.label(),
+            self.markdown_margin_h,
+            self.markdown_margin_v,
+            recent,
+            session
         )
     }
 
@@ -165,6 +172,13 @@ impl Config {
                         config.default_encoding = Some(label);
                         rest = after;
                     }
+                }
+                "theme" => {
+                    let (label, after) = parse_json_string(rest)?;
+                    // Unknown labels fall back rather than rejecting the whole
+                    // config: a downgrade should not lose margins and recents.
+                    config.theme = ThemeMode::from_label(&label).unwrap_or_default();
+                    rest = after;
                 }
                 "markdown_margin_h" => {
                     let (value, after) = parse_u32(rest)?;
@@ -393,6 +407,7 @@ mod tests {
         let dir = TempDir::new();
         let cfg = Config {
             default_encoding: Some("UTF-16 LE".to_owned()),
+            theme: ThemeMode::Light,
             markdown_margin_h: 44,
             markdown_margin_v: 18,
             ..Config::default()
@@ -435,11 +450,26 @@ mod tests {
     fn older_single_field_config_still_loads() {
         let parsed = Config::parse("{\n  \"default_encoding\": null\n}\n").unwrap();
         assert_eq!(parsed, Config::default());
+        assert_eq!(parsed.theme, ThemeMode::Dark);
 
         let parsed = Config::parse("{\"default_encoding\":\"UTF-8\"}").expect("old shape parses");
         assert_eq!(parsed.default_encoding(), Some(Encoding::Utf8));
         assert_eq!(parsed.markdown_margin_h, DEFAULT_MARKDOWN_MARGIN_H);
         assert_eq!(parsed.markdown_margin_v, DEFAULT_MARKDOWN_MARGIN_V);
+    }
+
+    #[test]
+    fn theme_roundtrips_and_unknown_labels_fall_back() {
+        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+            let cfg = Config {
+                theme,
+                ..Config::default()
+            };
+            assert_eq!(Config::parse(&cfg.to_json()).unwrap().theme, theme);
+        }
+        let parsed = Config::parse("{\"default_encoding\":null,\"theme\":\"solarized\"}").unwrap();
+        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(parsed.markdown_margin_h, DEFAULT_MARKDOWN_MARGIN_H);
     }
 
     #[test]

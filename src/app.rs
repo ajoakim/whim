@@ -194,10 +194,6 @@ impl WhimApp {
         ppp: Option<f32>,
         bench_options: BenchOptions,
     ) -> Self {
-        theme::apply(&cc.egui_ctx);
-        if let Some(p) = ppp {
-            cc.egui_ctx.set_pixels_per_point(p);
-        }
         let mut app = Self::bare(clock, bench);
         if let Some(incoming) = incoming.as_ref() {
             incoming.attach_ui(&cc.egui_ctx);
@@ -206,6 +202,11 @@ impl WhimApp {
         app.persist_session = !bench;
         app.bench_options = bench_options;
         app.config = crate::config::load();
+        theme::set_mode(app.config.theme);
+        theme::apply(&cc.egui_ctx);
+        if let Some(p) = ppp {
+            cc.egui_ctx.set_pixels_per_point(p);
+        }
         // Crash recovery (D-11): leftover journals from a previous crash drive the
         // startup recovery banner. Journals are removed on clean exit, so an empty
         // list is the normal case.
@@ -502,6 +503,37 @@ impl WhimApp {
 
     fn active_doc_mut(&mut self) -> Option<&mut Doc> {
         self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
+    }
+
+    /// Switches the built-in appearance from a user control. The process mode is
+    /// updated before the UI-wide state so paint-only code sees the new palette
+    /// on the same frame.
+    fn set_theme(&mut self, ctx: &egui::Context, mode: theme::ThemeMode) {
+        if self.config.theme == mode && theme::mode() == mode {
+            return;
+        }
+        theme::set_mode(mode);
+        self.apply_theme(ctx, mode);
+    }
+
+    /// Applies a mode to the config, egui widgets and cached document layouts.
+    /// Split from [`Self::set_theme`] so tests can exercise the app orchestration
+    /// without mutating the process-wide mode used by other tests.
+    fn apply_theme(&mut self, ctx: &egui::Context, mode: theme::ThemeMode) {
+        self.config.theme = mode;
+        theme::apply_theme(ctx, mode);
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.doc.as_mut() {
+                doc.text_view.invalidate_theme();
+            }
+        }
+        if self.persist_session
+            && let Err(error) = self.config.save()
+        {
+            self.status
+                .show_error(format!("Could not save theme: {error}"));
+        }
+        ctx.request_repaint();
     }
 
     // ---- Find/Replace panel (06-03/06-04, SRCH-01..05) ----
@@ -2749,7 +2781,7 @@ impl eframe::App for WhimApp {
             .exact_size(24.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SECONDARY)
+                    .fill(theme::secondary())
                     .inner_margin(egui::Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| {
@@ -3086,6 +3118,24 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         ui.separator();
+                        ui.menu_button("Theme", |ui| {
+                            let current = theme::mode();
+                            if ui
+                                .selectable_label(current == theme::ThemeMode::Dark, "Dark")
+                                .clicked()
+                            {
+                                self.set_theme(&ctx, theme::ThemeMode::Dark);
+                                ui.close();
+                            }
+                            if ui
+                                .selectable_label(current == theme::ThemeMode::Light, "Light")
+                                .clicked()
+                            {
+                                self.set_theme(&ctx, theme::ThemeMode::Light);
+                                ui.close();
+                            }
+                        });
+                        ui.separator();
                         if ui
                             .add_enabled(
                                 has_doc,
@@ -3129,7 +3179,7 @@ impl eframe::App for WhimApp {
                 .exact_size(theme::TAB_H)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::SECONDARY)
+                        .fill(theme::secondary())
                         .inner_margin(egui::Margin::symmetric(8, 0)),
                 )
                 .show(ui, |ui| {
@@ -3155,7 +3205,11 @@ impl eframe::App for WhimApp {
                                                 .unwrap_or_else(|| doc.name.clone());
                                             (
                                                 title,
-                                                if is_active { theme::TEXT } else { theme::MUTED },
+                                                if is_active {
+                                                    theme::text()
+                                                } else {
+                                                    theme::muted()
+                                                },
                                                 path,
                                             )
                                         }
@@ -3172,7 +3226,11 @@ impl eframe::App for WhimApp {
                                                     )
                                                 })
                                                 .unwrap_or_else(|| "Untitled".to_owned());
-                                            (format!("{name}\u{2026}"), theme::MUTED, String::new())
+                                            (
+                                                format!("{name}\u{2026}"),
+                                                theme::muted(),
+                                                String::new(),
+                                            )
                                         }
                                     };
                                     let resp = ui.add(
@@ -3193,7 +3251,7 @@ impl eframe::App for WhimApp {
                                                 egui::pos2(r.left(), r.bottom() + 2.0),
                                                 egui::pos2(r.right(), r.bottom() + 2.0),
                                             ],
-                                            Stroke::new(2.0, theme::ACCENT),
+                                            Stroke::new(2.0, theme::accent()),
                                         );
                                     }
                                     if resp.clicked() {
@@ -3207,7 +3265,7 @@ impl eframe::App for WhimApp {
                                             egui::Button::new(
                                                 RichText::new("\u{d7}")
                                                     .size(12.0)
-                                                    .color(theme::MUTED),
+                                                    .color(theme::muted()),
                                             )
                                             .frame(false),
                                         );
@@ -3241,7 +3299,7 @@ impl eframe::App for WhimApp {
                 .exact_size(theme::BANNER_H)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::SECONDARY)
+                        .fill(theme::secondary())
                         .inner_margin(egui::Margin::symmetric(12, 0)),
                 )
                 .show(ui, |ui| {
@@ -3249,12 +3307,12 @@ impl eframe::App for WhimApp {
                         ui.label(
                             RichText::new(format!("Unsaved edits found for {banner_name}."))
                                 .size(12.0)
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Recover").size(12.0).color(theme::ACCENT),
+                                    RichText::new("Recover").size(12.0).color(theme::accent()),
                                 )
                                 .frame(false),
                             )
@@ -3265,7 +3323,7 @@ impl eframe::App for WhimApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Discard").size(12.0).color(theme::MUTED),
+                                    RichText::new("Discard").size(12.0).color(theme::muted()),
                                 )
                                 .frame(false),
                             )
@@ -3299,7 +3357,7 @@ impl eframe::App for WhimApp {
                 .exact_size(theme::BANNER_H)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::SECONDARY)
+                        .fill(theme::secondary())
                         .inner_margin(egui::Margin::symmetric(12, 0)),
                 )
                 .show(ui, |ui| {
@@ -3307,12 +3365,14 @@ impl eframe::App for WhimApp {
                         ui.label(
                             RichText::new("This looks like a binary file.")
                                 .size(12.0)
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("View as hex").size(12.0).color(theme::ACCENT),
+                                    RichText::new("View as hex")
+                                        .size(12.0)
+                                        .color(theme::accent()),
                                 )
                                 .frame(false),
                             )
@@ -3324,7 +3384,7 @@ impl eframe::App for WhimApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("\u{2715}").size(12.0).color(theme::MUTED),
+                                        RichText::new("\u{2715}").size(12.0).color(theme::muted()),
                                     )
                                     .frame(false),
                                 )
@@ -3357,7 +3417,7 @@ impl eframe::App for WhimApp {
                 .exact_size(theme::BANNER_H)
                 .frame(
                     egui::Frame::NONE
-                        .fill(theme::SECONDARY)
+                        .fill(theme::secondary())
                         .inner_margin(egui::Margin::symmetric(12, 0)),
                 )
                 .show(ui, |ui| {
@@ -3365,12 +3425,12 @@ impl eframe::App for WhimApp {
                         ui.label(
                             RichText::new("File changed on disk.")
                                 .size(12.0)
-                                .color(theme::TEXT),
+                                .color(theme::text()),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Reload").size(12.0).color(theme::ACCENT),
+                                    RichText::new("Reload").size(12.0).color(theme::accent()),
                                 )
                                 .frame(false),
                             )
@@ -3381,7 +3441,9 @@ impl eframe::App for WhimApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Keep editing").size(12.0).color(theme::MUTED),
+                                    RichText::new("Keep editing")
+                                        .size(12.0)
+                                        .color(theme::muted()),
                                 )
                                 .frame(false),
                             )
@@ -3392,7 +3454,7 @@ impl eframe::App for WhimApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Ignore").size(12.0).color(theme::MUTED),
+                                    RichText::new("Ignore").size(12.0).color(theme::muted()),
                                 )
                                 .frame(false),
                             )
@@ -3504,7 +3566,7 @@ impl eframe::App for WhimApp {
             .exact_size(24.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(theme::SECONDARY)
+                    .fill(theme::secondary())
                     .inner_margin(egui::Margin::symmetric(8, 0)),
             )
             .show(ui, |ui| {
@@ -3598,7 +3660,7 @@ impl eframe::App for WhimApp {
                         .min_size(110.0)
                         .frame(
                             egui::Frame::NONE
-                                .fill(theme::SECONDARY)
+                                .fill(theme::secondary())
                                 .inner_margin(egui::Margin::symmetric(8, 2)),
                         )
                         .show(ui, |ui| searchpanel::show(ui, &panel_ctx, search_state));
@@ -3659,7 +3721,7 @@ impl eframe::App for WhimApp {
                     ui.label(
                         RichText::new("Re-interpret (file bytes stay unchanged)")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     for enc in Encoding::ALL {
                         if ui
@@ -3680,7 +3742,7 @@ impl eframe::App for WhimApp {
                                 "Re-encode the document and replace the file on disk. This changes the original.",
                             )
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                         for enc in Encoding::ALL {
                             if enc != cur_enc
@@ -3924,18 +3986,22 @@ impl eframe::App for WhimApp {
                     }
                 } else if let Some(err) = &self.open_error {
                     ui.centered_and_justified(|ui| {
-                        ui.label(RichText::new(err).size(14.0).color(theme::DESTRUCTIVE));
+                        ui.label(RichText::new(err).size(14.0).color(theme::destructive()));
                     });
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space((ui.available_height() / 2.0 - 20.0).max(0.0));
-                        ui.label(RichText::new("No file open").size(14.0).color(theme::TEXT));
+                        ui.label(
+                            RichText::new("No file open")
+                                .size(14.0)
+                                .color(theme::text()),
+                        );
                         ui.label(
                             RichText::new(
                                 "Drop a file here, or choose File > Open (or File > New) to start.",
                             )
                             .size(14.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                         );
                     });
                 }
@@ -4119,8 +4185,8 @@ impl eframe::App for WhimApp {
                 .anchor(Align2::CENTER_TOP, vec2(0.0, 56.0))
                 .frame(
                     egui::Frame::window(&ctx.global_style())
-                        .fill(theme::SECONDARY)
-                        .stroke(Stroke::new(1.0, theme::SEPARATOR))
+                        .fill(theme::secondary())
+                        .stroke(Stroke::new(1.0, theme::separator()))
                         .inner_margin(egui::Margin::same(10)),
                 )
                 .show(&ctx, |ui| {
@@ -4139,9 +4205,9 @@ impl eframe::App for WhimApp {
                     }
                     let prev = goto::preview(&self.goto_input, hex_mode, doc_len, total_lines);
                     let color = if prev.valid || self.goto_input.trim().is_empty() {
-                        theme::MUTED
+                        theme::muted()
                     } else {
-                        theme::DESTRUCTIVE
+                        theme::destructive()
                     };
                     let lbl = if self.goto_input.trim().is_empty() {
                         goto::hint(hex_mode).to_owned()
@@ -4238,13 +4304,15 @@ impl eframe::App for WhimApp {
                 .fixed_pos(screen.min)
                 .show(&ctx, |ui| {
                     let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 0.0, theme::OVERLAY_SCRIM);
+                    ui.painter().rect_filled(rect, 0.0, theme::overlay_scrim());
                 });
             let mut open = true;
             let mut horizontal = self.config.markdown_margin_h;
             let mut vertical = self.config.markdown_margin_v;
             let mut changed = false;
             let mut close = false;
+            let mut theme_choice = theme::mode();
+            let mut theme_changed = false;
             egui::Window::new("Settings")
                 .open(&mut open)
                 .collapsible(false)
@@ -4252,11 +4320,28 @@ impl eframe::App for WhimApp {
                 .default_width(360.0)
                 .order(egui::Order::Foreground)
                 .show(&ctx, |ui| {
+                    ui.heading("Appearance");
+                    ui.label(
+                        RichText::new("Theme for the editor, panels and menus.")
+                            .size(12.0)
+                            .color(theme::muted()),
+                    );
+                    ui.horizontal(|ui| {
+                        theme_changed |= ui
+                            .radio_value(&mut theme_choice, theme::ThemeMode::Dark, "Dark")
+                            .changed();
+                        theme_changed |= ui
+                            .radio_value(&mut theme_choice, theme::ThemeMode::Light, "Light")
+                            .changed();
+                    });
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                     ui.heading("Markdown preview");
                     ui.label(
                         RichText::new("Margins around rendered Markdown, in logical pixels.")
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -4298,7 +4383,7 @@ impl eframe::App for WhimApp {
                     ui.label(
                         RichText::new("Changes save automatically.")
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -4314,6 +4399,9 @@ impl eframe::App for WhimApp {
                 });
             if close {
                 open = false;
+            }
+            if theme_changed {
+                self.set_theme(&ctx, theme_choice);
             }
             if changed {
                 self.config.markdown_margin_h = horizontal;
@@ -4891,6 +4979,38 @@ mod tests {
         // Out-of-range closes are no-ops.
         app.close_tab(5);
         assert!(app.tabs.is_empty());
+    }
+
+    #[test]
+    fn applying_a_theme_updates_config_visuals_and_open_views() {
+        let dir = TempDir::new();
+        let path = dir.file("theme.txt", b"alpha\n");
+        let mut app = test_app();
+        app.add_tab();
+        let mut doc = Doc::new(
+            open_blocking(&path).expect("open fixture"),
+            1,
+            Box::new(|| {}),
+        );
+        doc.journal_broken = true;
+        app.tabs[0].doc = Some(doc);
+        let ctx = egui::Context::default();
+
+        app.apply_theme(&ctx, theme::ThemeMode::Light);
+        assert_eq!(app.config.theme, theme::ThemeMode::Light);
+        assert_eq!(ctx.theme(), egui::Theme::Light);
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            theme::palette_for(theme::ThemeMode::Light).dominant
+        );
+
+        app.apply_theme(&ctx, theme::ThemeMode::Dark);
+        assert_eq!(app.config.theme, theme::ThemeMode::Dark);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            theme::palette_for(theme::ThemeMode::Dark).dominant
+        );
     }
 
     #[test]

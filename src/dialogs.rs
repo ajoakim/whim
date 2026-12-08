@@ -293,7 +293,7 @@ pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<C
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
             let (r, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-            ui.painter().rect_filled(r, 0.0, theme::OVERLAY_SCRIM);
+            ui.painter().rect_filled(r, 0.0, theme::overlay_scrim());
         });
 
     let mut result = None;
@@ -313,7 +313,7 @@ pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<C
         .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            ui.label(RichText::new(body).size(14.0).color(theme::TEXT));
+            ui.label(RichText::new(body).size(14.0).color(theme::text()));
             ui.add_space(12.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;

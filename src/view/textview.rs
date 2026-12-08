@@ -359,6 +359,12 @@ pub struct TextView {
     cache: HashMap<u64, ParaLayout>,
     cache_order: Vec<u64>,
     last_good: Vec<VisibleRow>,
+    /// Palette the cached `last_good` galleys were painted with. Frozen views
+    /// rebuild those galleys when this no longer matches the active mode.
+    theme_mode: Option<theme::ThemeMode>,
+    /// Content width used for `last_good`, so a frozen recolor keeps the same
+    /// wrapping instead of reflowing against a resized window.
+    last_good_content_w: f32,
     fonts: FontFallback,
     ime: ImeProbe,
     focus_requested: bool,
@@ -396,6 +402,8 @@ impl TextView {
             cache: HashMap::new(),
             cache_order: Vec::new(),
             last_good: Vec::new(),
+            theme_mode: None,
+            last_good_content_w: 0.0,
             fonts: FontFallback::new(),
             ime: ImeProbe::new(),
             focus_requested: false,
@@ -421,6 +429,8 @@ impl TextView {
         self.cache.clear();
         self.cache_order.clear();
         self.last_good.clear();
+        self.theme_mode = None;
+        self.last_good_content_w = 0.0;
         self.deco = highlight::Decorations::default();
         self.focus_requested = false;
         self.reset_syntax();
@@ -521,6 +531,37 @@ impl TextView {
         self.layout_key = None;
         self.cache.clear();
         self.cache_order.clear();
+    }
+
+    /// Drops layouts and parser/theme state after an appearance change. Galleys
+    /// bake their colors, so keeping them would leave dark syntax colors in a
+    /// light editor (or vice versa).
+    pub fn invalidate_theme(&mut self) {
+        // Keep `last_good` on purpose: a frozen view paints only that buffer,
+        // and clearing it would blank a document that hit a read error. The
+        // frozen branch rebuilds those galleys in the new palette; normal views
+        // replace them before painting the next successful frame.
+        self.theme_mode = None;
+        self.reset_syntax();
+    }
+
+    /// Rebuilds frozen rows without syntax spans so read-error content follows
+    /// the active palette instead of keeping colors from the previous theme.
+    fn recolor_frozen(&mut self, ui: &egui::Ui, content_w: f32, mode: theme::ThemeMode) {
+        let wrap = self.wrap;
+        let font = FontId::monospace(theme::MONO_SIZE);
+        let mut built: HashMap<u64, Arc<Galley>> = HashMap::new();
+        for row in &mut self.last_good {
+            if let Some(galley) = built.get(&row.seg.start) {
+                row.galley = Arc::clone(galley);
+                continue;
+            }
+            let job = build_layout_job(&row.decoded, font.clone(), wrap, content_w, &[], mode);
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            row.galley = Arc::clone(&galley);
+            built.insert(row.seg.start, galley);
+        }
+        self.theme_mode = Some(mode);
     }
 
     pub fn top(&self) -> u64 {
@@ -760,7 +801,7 @@ impl TextView {
                 }
             }
         }
-        let job = build_layout_job(&decoded, font, self.wrap, content_w, &spans);
+        let job = build_layout_job(&decoded, font, self.wrap, content_w, &spans, theme::mode());
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         let rows = spans_from_galley(&galley, decoded.char_count());
         let row_w = galley.size().x;
@@ -966,7 +1007,7 @@ impl TextView {
     ) -> TextViewOutput {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::DOMINANT);
+        painter.rect_filled(rect, 0.0, theme::dominant());
 
         let ppp = ui.pixels_per_point();
         let font = FontId::monospace(theme::MONO_SIZE);
@@ -997,20 +1038,20 @@ impl TextView {
                     let pre = painter.layout_no_wrap(
                         self.ime.preedit().to_owned(),
                         font.clone(),
-                        theme::TEXT,
+                        theme::text(),
                     );
                     let w = pre.size().x;
-                    painter.galley(pos2(ox, oy), pre, theme::TEXT);
+                    painter.galley(pos2(ox, oy), pre, theme::text());
                     let uy = oy + theme::ROW_HEIGHT - 3.0;
                     painter.line_segment(
                         [pos2(ox, uy), pos2(ox + w, uy)],
-                        Stroke::new(1.0, theme::ACCENT),
+                        Stroke::new(1.0, theme::accent()),
                     );
                     caret_x = snap::snap(ox + w, ppp);
                 }
                 let caret_rect =
                     Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
-                painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
+                painter.rect_filled(caret_rect, 0.0, theme::accent());
                 ui.ctx().output_mut(|o| {
                     o.ime = Some(egui::output::IMEOutput {
                         purpose: egui::IMEPurpose::Normal,
@@ -1025,7 +1066,7 @@ impl TextView {
                     Align2::CENTER_CENTER,
                     "This file is empty.",
                     FontId::proportional(theme::MONO_SIZE),
-                    theme::MUTED,
+                    theme::muted(),
                 );
             }
             return TextViewOutput {
@@ -1073,6 +1114,9 @@ impl TextView {
 
         // Frozen state: paint last good rows dimmed to 40%, no I/O, no input.
         if cx.frozen {
+            if self.theme_mode != Some(theme::mode()) {
+                self.recolor_frozen(ui, self.last_good_content_w, theme::mode());
+            }
             let mut dim_painter = ui.painter_at(rect);
             dim_painter.set_opacity(0.4);
             paint_rows(
@@ -1217,6 +1261,8 @@ impl TextView {
 
         if read_err.is_none() {
             self.last_good = built;
+            self.theme_mode = Some(theme::mode());
+            self.last_good_content_w = content_w;
             self.at_bottom = if len == 0 {
                 true
             } else {
@@ -1302,23 +1348,23 @@ impl TextView {
                 let pre = painter.layout_no_wrap(
                     self.ime.preedit().to_owned(),
                     font.clone(),
-                    theme::TEXT,
+                    theme::text(),
                 );
                 let w = pre.size().x;
                 let bg =
                     Rect::from_min_size(pos2(caret_x, oy), vec2(w.max(2.0), theme::ROW_HEIGHT));
-                painter.rect_filled(bg, 0.0, theme::SECONDARY);
-                painter.galley(pos2(caret_x, oy), pre, theme::TEXT);
+                painter.rect_filled(bg, 0.0, theme::secondary());
+                painter.galley(pos2(caret_x, oy), pre, theme::text());
                 let underline_y = oy + theme::ROW_HEIGHT - 3.0;
                 painter.line_segment(
                     [pos2(caret_x, underline_y), pos2(caret_x + w, underline_y)],
-                    Stroke::new(1.0, theme::ACCENT),
+                    Stroke::new(1.0, theme::accent()),
                 );
                 caret_x = snap::snap(caret_x + w, ppp);
             }
             let caret_rect = Rect::from_min_size(pos2(caret_x, oy), vec2(2.0, theme::ROW_HEIGHT));
             if text_rect.contains(caret_rect.center()) {
-                painter.rect_filled(caret_rect, 0.0, theme::ACCENT);
+                painter.rect_filled(caret_rect, 0.0, theme::accent());
             }
             ui.ctx().output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
@@ -1498,7 +1544,14 @@ impl RowLayouter for EguiLayouter<'_> {
         {
             *self.notice = Some(msg);
         }
-        let job = build_layout_job(decoded, font, self.view.wrap, self.content_w, &[]);
+        let job = build_layout_job(
+            decoded,
+            font,
+            self.view.wrap,
+            self.content_w,
+            &[],
+            theme::mode(),
+        );
         let galley = self.ui.fonts_mut(|f| f.layout_job(job));
         let rows = spans_from_galley(&galley, decoded.char_count());
         let row_w = galley.size().x;
@@ -1566,7 +1619,9 @@ fn build_layout_job(
     wrap: bool,
     content_w: f32,
     spans: &[HighlightSpan],
+    mode: theme::ThemeMode,
 ) -> LayoutJob {
+    let palette = theme::palette_for(mode);
     let mut job = LayoutJob {
         wrap: if wrap {
             TextWrapping::wrap_at_width(content_w)
@@ -1592,7 +1647,7 @@ fn build_layout_job(
     // Build a color per character so overlapping spans (a string inside a
     // comment, an invalid control inside a keyword) resolve predictably: dim
     // markers always win, then the last syntax span wins, then body text.
-    let mut colors = vec![theme::TEXT; total_chars];
+    let mut colors = vec![palette.text; total_chars];
     let boundaries: Vec<usize> = decoded
         .text
         .char_indices()
@@ -1615,12 +1670,12 @@ fn build_layout_job(
         let start = range.start.min(total_chars);
         let end = range.end.min(total_chars);
         for color in &mut colors[start..end] {
-            *color = theme::MUTED_DIM;
+            *color = palette.muted_dim;
         }
     }
 
     if spans.is_empty() && decoded.dim.is_empty() {
-        job.append(&decoded.text, 0.0, fmt(theme::TEXT));
+        job.append(&decoded.text, 0.0, fmt(palette.text));
         return job;
     }
 
@@ -1680,7 +1735,7 @@ fn paint_rows(
         let sep_x = snap::snap(rect.left() + gutter_w + 0.5, ppp);
         painter.line_segment(
             [pos2(sep_x, rect.top()), pos2(sep_x, text_rect.bottom())],
-            Stroke::new(1.0, theme::SEPARATOR),
+            Stroke::new(1.0, theme::separator()),
         );
     }
 
@@ -1689,9 +1744,9 @@ fn paint_rows(
     let hover_pos = ui.input(|i| i.pointer.hover_pos());
     let sel_range = sel.range();
     let sel_fill = if focused {
-        theme::SELECTION
+        theme::selection()
     } else {
-        theme::SELECTION_INACTIVE
+        theme::selection_inactive()
     };
     // Paint matching brackets only when both strokes land fully inside the
     // visible text area. Filtering each range independently would leave a
@@ -1729,7 +1784,7 @@ fn paint_rows(
                     {
                         let mrect =
                             Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
-                        text_painter.rect_filled(mrect, 0.0, theme::ACCENT.gamma_multiply(0.16));
+                        text_painter.rect_filled(mrect, 0.0, theme::accent().gamma_multiply(0.16));
                     }
                 }
             }
@@ -1747,9 +1802,9 @@ fn paint_rows(
                         row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0)
                     {
                         let fill = if active_search == Some(match_idx) {
-                            theme::ACCENT.gamma_multiply(0.55)
+                            theme::search_active_fill()
                         } else {
-                            theme::ACCENT.gamma_multiply(0.22)
+                            theme::search_inactive_fill()
                         };
                         let mrect =
                             Rect::from_min_max(pos2(x0, ry), pos2(x1, ry + theme::ROW_HEIGHT));
@@ -1795,7 +1850,7 @@ fn paint_rows(
                         text_painter.rect_stroke(
                             brect,
                             2.0,
-                            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)),
+                            Stroke::new(1.0, theme::accent().gamma_multiply(0.8)),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -1805,8 +1860,8 @@ fn paint_rows(
                 match r.mark {
                     GutterMark::Number(n, ex) => {
                         let (label, color) = match ex {
-                            Exactness::Exact => (n.to_string(), theme::MUTED),
-                            Exactness::Estimated => (format!("~{n}"), theme::MUTED_DIM),
+                            Exactness::Exact => (n.to_string(), theme::muted()),
+                            Exactness::Estimated => (format!("~{n}"), theme::muted_dim()),
                         };
                         painter.text(
                             pos2(snap::snap(gutter_right, ppp), ry + theme::ROW_HEIGHT * 0.5),
@@ -1822,7 +1877,7 @@ fn paint_rows(
                             Align2::RIGHT_CENTER,
                             "\u{203A}",
                             font.clone(),
-                            theme::MUTED,
+                            theme::muted(),
                         );
                         let cell_rect = Rect::from_min_size(
                             pos2(rect.left(), ry),
@@ -1865,7 +1920,7 @@ fn paint_rows(
         let seg_painter = text_painter.with_clip_rect(seg_clip);
         let gx = snap::snap(text_rect.left() - hscroll_px, ppp);
         let gy = snap::snap(y - seg_start_row_in_seg as f32 * theme::ROW_HEIGHT, ppp);
-        seg_painter.galley(pos2(gx, gy), Arc::clone(&first.galley), theme::TEXT);
+        seg_painter.galley(pos2(gx, gy), Arc::clone(&first.galley), theme::text());
     }
 }
 
@@ -2117,6 +2172,7 @@ mod tests {
             false,
             800.0,
             &spans,
+            theme::ThemeMode::Dark,
         );
         assert!(job.sections.len() >= 3);
         assert!(
@@ -2142,6 +2198,79 @@ mod tests {
         );
         assert_eq!(view.search_marks_key(), Some((7, 9, Some(1), 2)));
         assert_eq!(view.search_marks.len(), 1);
+    }
+
+    #[test]
+    fn theme_invalidation_keeps_the_frozen_content_buffer() {
+        let data = b"alpha\nbeta\ngamma\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let _ = view.show(ui, &cx, &mut sel);
+        });
+        full.textures_delta.clear();
+        let painted = view.last_good.len();
+        assert!(painted > 0, "a normal frame caches the visible rows");
+
+        view.invalidate_theme();
+        assert_eq!(
+            view.last_good.len(),
+            painted,
+            "frozen views must keep content when the theme changes"
+        );
+    }
+
+    #[test]
+    fn frozen_rows_are_recolored_for_a_new_theme() {
+        let data = b"alpha\nbeta\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input.clone(), |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let _ = view.show(ui, &cx, &mut sel);
+        });
+        full.textures_delta.clear();
+        assert!(!view.last_good.is_empty());
+
+        let mut full = ctx.run_ui(input, |ui| {
+            view.recolor_frozen(ui, 700.0, theme::ThemeMode::Light);
+        });
+        full.textures_delta.clear();
+
+        assert_eq!(view.theme_mode, Some(theme::ThemeMode::Light));
+        let row = view.last_good.first().expect("cached row");
+        let section = row.galley.job.sections.first().expect("text section");
+        assert_eq!(
+            section.format.color,
+            theme::palette_for(theme::ThemeMode::Light).text
+        );
     }
 
     #[test]
@@ -2200,7 +2329,7 @@ mod tests {
             let out = view.show(ui, &cx, &mut sel);
             assert!(out.error.is_none());
         });
-        let bracket_strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        let bracket_strokes = stroke_tops(&full.shapes, theme::accent().gamma_multiply(0.8));
         full.textures_delta.clear();
 
         assert_eq!(view.deco.brackets, vec![0..1, 4..5]);
@@ -2243,7 +2372,7 @@ mod tests {
             let out = view.show(ui, &cx, &mut sel);
             assert!(out.error.is_none());
         });
-        let strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        let strokes = stroke_tops(&full.shapes, theme::accent().gamma_multiply(0.8));
         full.textures_delta.clear();
 
         assert!(view.deco.brackets.is_empty());
@@ -2276,7 +2405,7 @@ mod tests {
             let out = view.show(ui, &cx, &mut sel);
             assert!(out.error.is_none());
         });
-        let strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        let strokes = stroke_tops(&full.shapes, theme::accent().gamma_multiply(0.8));
         full.textures_delta.clear();
 
         // The `{` is visible, but `}` is far to the right. Neither should get

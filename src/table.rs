@@ -649,7 +649,7 @@ pub fn show_loading(ui: &mut Ui, kind: TableKind) {
         ui.label(
             RichText::new(kind.read_only_label())
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     });
     ui.vertical_centered(|ui| {
@@ -658,7 +658,7 @@ pub fn show_loading(ui: &mut Ui, kind: TableKind) {
         ui.label(
             RichText::new("Reading Parquet preview\u{2026}")
                 .size(13.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     });
 }
@@ -673,7 +673,7 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
         ui.label(
             RichText::new(kind.read_only_label())
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     });
     ui.add_space(2.0);
@@ -685,7 +685,7 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                 ui.add_space(margin);
                 ui.vertical(|ui| {
                     if let Some(error) = &doc.error {
-                        ui.label(RichText::new(error).size(13.0).color(theme::DESTRUCTIVE))
+                        ui.label(RichText::new(error).size(13.0).color(theme::destructive()))
                             .on_hover_text(error);
                         return;
                     }
@@ -700,11 +700,11 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                                 "Preview truncated at the bounded row/column limit. {action}"
                             ))
                             .size(12.0)
-                            .color(theme::DESTRUCTIVE),
+                            .color(theme::destructive()),
                         );
                     }
                     if let Some(note) = &doc.note {
-                        ui.label(RichText::new(note).size(12.0).color(theme::MUTED));
+                        ui.label(RichText::new(note).size(12.0).color(theme::muted()));
                     }
                     let shown_rows = doc.rows.len();
                     let total = doc
@@ -717,10 +717,10 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                         total,
                         doc.headers.len()
                     );
-                    ui.label(RichText::new(summary).size(11.0).color(theme::MUTED));
+                    ui.label(RichText::new(summary).size(11.0).color(theme::muted()));
                     ui.add_space(8.0);
                     if doc.headers.is_empty() {
-                        ui.label(RichText::new("No rows to preview.").color(theme::MUTED));
+                        ui.label(RichText::new("No rows to preview.").color(theme::muted()));
                         return;
                     }
                     egui::Grid::new(("table_grid", tab_id))
@@ -728,11 +728,11 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                         .spacing([16.0, 5.0])
                         .min_col_width(42.0)
                         .show(ui, |ui| {
-                            ui.label(RichText::new("#").size(11.0).strong().color(theme::MUTED));
+                            ui.label(RichText::new("#").size(11.0).strong().color(theme::muted()));
                             for header in &doc.headers {
                                 let text = display_cell(header);
                                 ui.label(
-                                    RichText::new(text).size(12.0).strong().color(theme::TEXT),
+                                    RichText::new(text).size(12.0).strong().color(theme::text()),
                                 )
                                 .on_hover_text(header);
                             }
@@ -742,7 +742,7 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                                     RichText::new((index + 1).to_string())
                                         .size(11.0)
                                         .monospace()
-                                        .color(theme::MUTED),
+                                        .color(theme::muted()),
                                 );
                                 for cell in row {
                                     let text = display_cell(cell);
@@ -750,7 +750,7 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                                         RichText::new(text)
                                             .size(12.0)
                                             .monospace()
-                                            .color(theme::TEXT),
+                                            .color(theme::text()),
                                     )
                                     .on_hover_text(cell);
                                 }

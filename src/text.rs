@@ -20,7 +20,7 @@ pub struct Decoded {
     /// `byte_of_char[i]` is the segment-relative byte offset of display char `i`;
     /// one extra sentinel entry at the end equals the content end (before stripped EOL).
     pub byte_of_char: Vec<u32>,
-    /// Display-char index ranges rendered in `theme::MUTED_DIM` (controls and invalid bytes).
+    /// Display-char index ranges rendered in `theme::muted_dim()` (controls and invalid bytes).
     pub dim: Vec<Range<usize>>,
 }
 

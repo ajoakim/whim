@@ -1,12 +1,11 @@
 //! Reusable vertical/horizontal scrollbar widget for both views (UI-SPEC).
 
 use crate::theme;
-use eframe::egui::{self, Color32, Id, Rect, Sense, pos2, vec2};
+use eframe::egui::{self, Id, Rect, Sense, pos2, vec2};
 
 pub const VBAR_W: f32 = 12.0;
 pub const HBAR_H: f32 = 8.0;
 pub const MIN_THUMB: f32 = 24.0;
-pub const THUMB: Color32 = Color32::from_rgb(0x8B, 0x8F, 0x98);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Axis {
@@ -105,11 +104,11 @@ pub fn scrollbar(
     }
 
     let painter = ui.painter_at(track);
-    painter.rect_filled(track, 0.0, theme::SECONDARY);
+    painter.rect_filled(track, 0.0, theme::secondary());
     let fill = if resp.hovered() || resp.dragged() {
-        THUMB
+        theme::muted()
     } else {
-        theme::MUTED_DIM
+        theme::muted_dim()
     };
     painter.rect_filled(thumb_rect, 0.0, fill);
 

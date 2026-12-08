@@ -476,9 +476,9 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
         let toggled = |ui: &mut egui::Ui, on: bool, label: &str| -> bool {
             let resp = ui.add(
                 egui::Button::new(RichText::new(label).size(12.0).color(if on {
-                    theme::ACCENT
+                    theme::accent()
                 } else {
-                    theme::MUTED
+                    theme::muted()
                 }))
                 .frame(false)
                 .selected(on),
@@ -514,7 +514,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("\u{2715}").size(12.0).color(theme::MUTED))
+                    egui::Button::new(RichText::new("\u{2715}").size(12.0).color(theme::muted()))
                         .frame(false),
                 )
                 .on_hover_text("Close find (Esc)")
@@ -522,7 +522,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
             {
                 action = SearchAction::Close;
             } else if let Some(text) = state.status_text() {
-                ui.label(RichText::new(text).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(text).size(11.0).color(theme::muted()));
             }
         });
     });
@@ -530,7 +530,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
     if let Some(error) = &state.error {
         ui.horizontal(|ui| {
             ui.add_space(2.0);
-            ui.label(RichText::new(error).size(11.0).color(theme::DESTRUCTIVE));
+            ui.label(RichText::new(error).size(11.0).color(theme::destructive()));
         });
     }
 
@@ -585,7 +585,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
                     egui::Button::new(
                         RichText::new("Replace\u{2026}")
                             .size(12.0)
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     )
                     .frame(false),
                 )
@@ -604,11 +604,11 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
         ui.label(
             RichText::new("Type to search")
                 .size(12.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     } else if state.results.is_empty() && !state.running {
         ui.add_space(6.0);
-        ui.label(RichText::new("No matches").size(12.0).color(theme::MUTED));
+        ui.label(RichText::new("No matches").size(12.0).color(theme::muted()));
     } else {
         egui::ScrollArea::vertical()
             .id_salt("search_results")
@@ -622,14 +622,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
                     let label = result_label(ctx, m);
                     let active = state.active == Some(i);
                     let text = RichText::new(label).font(mono.clone()).color(if active {
-                        theme::TEXT
+                        theme::text()
                     } else {
-                        theme::MUTED
+                        theme::muted()
                     });
                     let resp = ui.add_sized(
                         [ui.available_width(), theme::ROW_HEIGHT],
                         egui::Button::new(text).frame(false).fill(if active {
-                            theme::SELECTION
+                            theme::selection()
                         } else {
                             egui::Color32::TRANSPARENT
                         }),
@@ -645,7 +645,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
         ui.label(
             RichText::new(format!("{RESULT_CAP}+ matches \u{2014} refine your search"))
                 .size(11.0)
-                .color(theme::MUTED),
+                .color(theme::muted()),
         );
     }
 

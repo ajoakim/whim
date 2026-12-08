@@ -863,7 +863,7 @@ pub fn show_with_table_editing(
                 "Rendered Markdown \u{00b7} read-only"
             })
             .size(11.0)
-            .color(theme::MUTED),
+            .color(theme::muted()),
         );
     });
     ui.add_space(2.0);
@@ -885,12 +885,12 @@ pub fn show_with_table_editing(
                                 "Preview truncated (large file or very complex Markdown). Switch to Source to view the whole file.",
                             )
                             .size(12.0)
-                            .color(theme::DESTRUCTIVE),
+                            .color(theme::destructive()),
                         );
                         ui.add_space(8.0);
                     }
                     if doc.blocks.is_empty() {
-                        ui.label(RichText::new("This Markdown file is empty.").color(theme::MUTED));
+                        ui.label(RichText::new("This Markdown file is empty.").color(theme::muted()));
                         return None;
                     }
                     let mut action = None;
@@ -987,7 +987,7 @@ fn render_block_quoted(
     if block.quote > 0 {
         ui.horizontal(|ui| {
             ui.add_space(block.quote as f32 * 14.0);
-            ui.label(RichText::new("\u{2502}").color(theme::MUTED));
+            ui.label(RichText::new("\u{2502}").color(theme::muted()));
             ui.vertical(|ui| {
                 render_block_body(
                     ui,
@@ -1048,7 +1048,7 @@ fn render_block_body(
         } => {
             ui.horizontal(|ui| {
                 ui.add_space(*depth as f32 * 18.0);
-                ui.label(RichText::new(marker).color(theme::ACCENT));
+                ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
                 ui.vertical(|ui| render_spans(ui, spans, 14.0, false));
             });
@@ -1094,11 +1094,11 @@ fn render_block_body(
 fn render_code_block(ui: &mut Ui, lang: Option<&str>, text: &str, index: usize) {
     ui.add_space(2.0);
     egui::Frame::NONE
-        .fill(theme::SECONDARY)
+        .fill(theme::secondary())
         .inner_margin(8)
         .show(ui, |ui| {
             if let Some(lang) = lang {
-                ui.label(RichText::new(lang).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(lang).size(11.0).color(theme::muted()));
             }
             egui::ScrollArea::horizontal()
                 .id_salt(("md_code", index))
@@ -1130,7 +1130,7 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str) {
             let start = span.start.min(trimmed.len());
             let end = span.end.min(trimmed.len());
             if start > cursor {
-                job.append(&trimmed[cursor..start], 0.0, fmt(theme::TEXT));
+                job.append(&trimmed[cursor..start], 0.0, fmt(theme::text()));
             }
             if end > start {
                 job.append(&trimmed[start..end], 0.0, fmt(span.color));
@@ -1138,7 +1138,7 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str) {
             cursor = cursor.max(end);
         }
         if cursor < trimmed.len() {
-            job.append(&trimmed[cursor..], 0.0, fmt(theme::TEXT));
+            job.append(&trimmed[cursor..], 0.0, fmt(theme::text()));
         }
         ui.add(egui::Label::new(job));
         return;
@@ -1147,7 +1147,7 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str) {
         RichText::new(text.trim_end_matches('\n'))
             .monospace()
             .size(13.0)
-            .color(theme::TEXT),
+            .color(theme::text()),
     ));
 }
 
@@ -1334,7 +1334,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
             mermaid_view_state(ui, source, state_id)
         };
         egui::Frame::NONE
-            .fill(theme::SECONDARY)
+            .fill(theme::secondary())
             .inner_margin(8)
             .show(ui, |ui| {
                 let width = ui.available_width().max(1.0);
@@ -1355,13 +1355,13 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
                         RichText::new("MERMAID")
                             .size(10.0)
                             .strong()
-                            .color(theme::MUTED),
+                            .color(theme::muted()),
                     );
                     if !state.kind.is_empty() {
                         ui.label(
                             RichText::new(&state.kind)
                                 .size(10.0)
-                                .color(theme::MUTED_DIM),
+                                .color(theme::muted_dim()),
                         );
                     }
                     let hint = mermaid_geometry(
@@ -1375,7 +1375,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
                         ui.label(
                             RichText::new("drag / scroll to pan")
                                 .size(9.0)
-                                .color(theme::MUTED_DIM),
+                                .color(theme::muted_dim()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1421,7 +1421,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
                             ui.label(
                                 RichText::new(format!("{:.0}%", effective_scale * 100.0))
                                     .size(10.0)
-                                    .color(theme::MUTED_DIM),
+                                    .color(theme::muted_dim()),
                             );
                         }
                     });
@@ -1557,7 +1557,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64) {
                 }
 
                 ui.painter()
-                    .rect_filled(viewport_rect, 4.0, theme::DOMINANT);
+                    .rect_filled(viewport_rect, 4.0, theme::dominant());
                 let to_global = egui::emath::TSTransform::from_translation(
                     viewport_rect.min.to_vec2() + geometry.offset,
                 );
@@ -1602,12 +1602,16 @@ fn paint_mermaid_error(ui: &Ui, rect: egui::Rect, message: &str) {
         egui::Align2::CENTER_CENTER,
         message,
         egui::FontId::proportional(12.0),
-        theme::DESTRUCTIVE,
+        theme::destructive(),
     );
 }
 
 fn render_mermaid_fallback(ui: &mut Ui, index: usize, message: &str, text: &str) {
-    ui.label(RichText::new(message).size(12.0).color(theme::DESTRUCTIVE));
+    ui.label(
+        RichText::new(message)
+            .size(12.0)
+            .color(theme::destructive()),
+    );
     egui::CollapsingHeader::new("Show source")
         .id_salt(("md_mermaid_fallback", index))
         .show(ui, |ui| {
@@ -1944,7 +1948,7 @@ fn render_table(
 
     let mut requested: Option<TableOp> = None;
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Table").size(11.0).color(theme::MUTED))
+        ui.label(RichText::new("Table").size(11.0).color(theme::muted()))
             .on_hover_text(
                 "Drag column edges to resize. Widths are view-only; Markdown has no width syntax.",
             );
@@ -2005,27 +2009,27 @@ fn render_table(
                 } else {
                     format!("Row {} \u{00b7} Col {}", cell.row, cell.col + 1)
                 };
-                ui.label(RichText::new(where_).size(11.0).color(theme::MUTED));
+                ui.label(RichText::new(where_).size(11.0).color(theme::muted()));
             } else {
                 ui.label(
                     RichText::new(
                         "Select a cell, then Edit \u{00b7} double-click a plain cell \u{00b7} drag column edges to resize",
                     )
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
                 );
             }
         } else if source.is_none() {
             ui.label(
                 RichText::new("(table is truncated)")
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             );
         } else {
             ui.label(
                 RichText::new("(read-only here)")
                     .size(11.0)
-                    .color(theme::MUTED),
+                    .color(theme::muted()),
             )
             .on_hover_text("Tables inside quotes or list items can be edited from Source view.");
         }
@@ -2325,7 +2329,7 @@ fn render_table_cell(
     }
     if state.selected == Some(cell) {
         ui.painter()
-            .rect_filled(ui.max_rect(), 2.0, theme::ACCENT.gamma_multiply(0.14));
+            .rect_filled(ui.max_rect(), 2.0, theme::accent().gamma_multiply(0.14));
     }
     match context
         .align
@@ -2413,13 +2417,13 @@ fn render_table_span(ui: &mut Ui, span: &Span, header: bool) {
         rich = rich.strikethrough();
     }
     if span.code {
-        rich = rich.monospace().background_color(theme::SECONDARY);
+        rich = rich.monospace().background_color(theme::secondary());
     }
     if span.html {
-        rich = rich.monospace().color(theme::MUTED);
+        rich = rich.monospace().color(theme::muted());
     }
     if span.link.is_some() {
-        rich = rich.color(theme::ACCENT);
+        rich = rich.color(theme::accent());
     }
     if let Some(url) = &span.link {
         if safe_link(url) {
@@ -2433,7 +2437,7 @@ fn render_table_span(ui: &mut Ui, span: &Span, header: bool) {
             }
             response.on_hover_cursor(egui::CursorIcon::PointingHand);
         } else {
-            ui.add(egui::Label::new(rich.color(theme::MUTED)).truncate())
+            ui.add(egui::Label::new(rich.color(theme::muted())).truncate())
                 .on_hover_text("Blocked unsafe link");
         }
     } else {
@@ -2464,13 +2468,13 @@ fn render_spans_inline(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
             rich = rich.strikethrough();
         }
         if span.code {
-            rich = rich.monospace().background_color(theme::SECONDARY);
+            rich = rich.monospace().background_color(theme::secondary());
         }
         if span.html {
-            rich = rich.monospace().color(theme::MUTED);
+            rich = rich.monospace().color(theme::muted());
         }
         if span.link.is_some() {
-            rich = rich.color(theme::ACCENT);
+            rich = rich.color(theme::accent());
         }
         if let Some(url) = &span.link {
             if safe_link(url) {
@@ -2480,7 +2484,7 @@ fn render_spans_inline(ui: &mut Ui, spans: &[Span], size: f32, strong: bool) {
                 }
                 response.on_hover_cursor(egui::CursorIcon::PointingHand);
             } else {
-                ui.add(egui::Label::new(rich.color(theme::MUTED)).wrap())
+                ui.add(egui::Label::new(rich.color(theme::muted())).wrap())
                     .on_hover_text("Blocked unsafe link");
             }
         } else {
@@ -2604,7 +2608,7 @@ mod tests {
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
                     egui::Shape::Rect(rect)
-                        if rect.fill == theme::DOMINANT
+                        if rect.fill == theme::dominant()
                             && rect.rect.width() > 200.0
                             && rect.rect.height() >= MERMAID_MIN_VIEWPORT_HEIGHT =>
                     {
@@ -2692,7 +2696,7 @@ mod tests {
                 .iter()
                 .find_map(|clipped| match &clipped.shape {
                     egui::Shape::Rect(rect)
-                        if rect.fill == theme::DOMINANT
+                        if rect.fill == theme::dominant()
                             && rect.rect.width() > 200.0
                             && rect.rect.height() >= MERMAID_MIN_VIEWPORT_HEIGHT =>
                     {
