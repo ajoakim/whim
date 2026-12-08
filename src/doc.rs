@@ -14,7 +14,7 @@ use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newline
 use crate::markdown::{self, MarkdownDoc};
 use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
-use crate::replace::{ReplaceJob, ReplaceMsg, ReplacePlan, ReplaceSpan, spawn_replace_plan};
+use crate::replace::{ReplaceJob, ReplaceMsg, ReplacePlan, spawn_replace_plan};
 use crate::save::{SaveJob, SaveMsg, SavePlan, spawn_save};
 use crate::search::{CompiledQuery, ScanConfig};
 use crate::selection::Selection;
@@ -861,17 +861,31 @@ impl Doc {
         coalescable: bool,
         old_bytes: Vec<u8>,
     ) -> Result<UndoEntry, SourceError> {
+        self.apply_edit_entry_owned(range, insert.to_vec(), origin, coalescable, old_bytes)
+    }
+
+    /// Edit entry that takes the replacement bytes by value, so the undo entry
+    /// keeps them without a second allocation. Replace All uses this for every
+    /// span; a plan can hold hundreds of thousands of replacements.
+    fn apply_edit_entry_owned(
+        &mut self,
+        range: Range<u64>,
+        insert: Vec<u8>,
+        origin: EditOrigin,
+        coalescable: bool,
+        old_bytes: Vec<u8>,
+    ) -> Result<UndoEntry, SourceError> {
         let len = self.buffer.len();
         let start = range.start.min(len);
         let end = range.end.min(len);
         let del_len = end - start;
         debug_assert_eq!(old_bytes.len() as u64, del_len);
         let old_nl = self.nl_count(&old_bytes, start);
-        let new_nl = self.nl_count(insert, start);
+        let new_nl = self.nl_count(&insert, start);
 
         let sel_before = self.sel;
         let version_before = self.buffer.version();
-        self.buffer.replace(start..end, insert);
+        self.buffer.replace(start..end, &insert);
         let version_after = self.buffer.version();
         self.index
             .apply_edit(start, del_len, old_nl, insert.len() as u64, new_nl);
@@ -883,7 +897,7 @@ impl Doc {
         let entry = UndoEntry {
             offset: start,
             old_bytes,
-            new_bytes: insert.to_vec(),
+            new_bytes: insert,
             sel_before,
             sel_after,
             origin,
@@ -892,7 +906,7 @@ impl Doc {
             coalescable,
             timestamp: Instant::now(),
         };
-        self.journal_edit(start, del_len, insert);
+        self.journal_edit(start, del_len, &entry.new_bytes);
         Ok(entry)
     }
 
@@ -919,21 +933,18 @@ impl Doc {
     /// resulting entries are normalized back into document order (with higher
     /// offsets shifted by lower replacements) and pushed as one undo group; one
     /// Ctrl+Z therefore restores the whole Replace All.
-    pub fn apply_replace_plan(
-        &mut self,
-        plan: &ReplacePlan,
-    ) -> Result<ReplaceSummary, SourceError> {
+    pub fn apply_replace_plan(&mut self, plan: ReplacePlan) -> Result<ReplaceSummary, SourceError> {
         if plan.is_empty() {
             return Ok(ReplaceSummary::default());
         }
 
         let len = self.buffer.len();
-        let mut ordered: Vec<&ReplaceSpan> = plan.spans.iter().collect();
-        ordered.sort_by_key(|span| (span.range.start, span.range.end));
+        let mut spans = plan.spans;
+        spans.sort_by_key(|span| (span.range.start, span.range.end));
 
         let mut previous_end = 0u64;
         let mut have_previous = false;
-        for span in &ordered {
+        for span in &spans {
             if span.range.start > span.range.end || span.range.start > len || span.range.end > len {
                 return Err(SourceError::Changed);
             }
@@ -949,7 +960,7 @@ impl Doc {
         // instead of leaving earlier spans replaced without an undo group. The
         // same bytes are then moved into the undo entries, so no span is read
         // or allocated twice.
-        let old_bytes: Vec<Vec<u8>> = ordered
+        let old_bytes: Vec<Vec<u8>> = spans
             .iter()
             .map(|span| {
                 let old_len = span.range.end - span.range.start;
@@ -962,22 +973,19 @@ impl Doc {
             })
             .collect::<Result<_, SourceError>>()?;
 
-        let first_offset = ordered.first().map(|span| span.range.start);
-        let first_len = ordered.first().map_or(0, |span| span.bytes.len() as u64);
-        let mut entries: Vec<UndoEntry> = Vec::with_capacity(ordered.len());
+        let first_offset = spans.first().map(|span| span.range.start);
+        let first_len = spans.first().map_or(0, |span| span.bytes.len() as u64);
+        let mut entries: Vec<UndoEntry> = Vec::with_capacity(spans.len());
         let mut byte_delta = 0i128;
 
-        for (span, old) in ordered.iter().zip(old_bytes).rev() {
+        // Consume the plan so each replacement moves into its undo entry rather
+        // than being copied again. Spans apply highest-offset first.
+        for (span, old) in spans.into_iter().rev().zip(old_bytes.into_iter().rev()) {
             if span.range.start == span.range.end && span.bytes.is_empty() {
                 continue;
             }
-            let entry = self.apply_edit_entry_with_old(
-                span.range.clone(),
-                &span.bytes,
-                EditOrigin::Text,
-                false,
-                old,
-            )?;
+            let entry =
+                self.apply_edit_entry_owned(span.range, span.bytes, EditOrigin::Text, false, old)?;
             byte_delta += entry.new_bytes.len() as i128 - entry.old_bytes.len() as i128;
             entries.push(entry);
         }
@@ -2107,7 +2115,7 @@ impl Doc {
                     ));
                 }
                 Some(
-                    self.apply_replace_plan(&plan)
+                    self.apply_replace_plan(plan)
                         .map_err(|error| format!("Replace All failed: {error}")),
                 )
             }
@@ -2164,6 +2172,7 @@ impl Doc {
 mod tests {
     use super::*;
     use crate::open::open_blocking;
+    use crate::replace::ReplaceSpan;
     use crate::testutil::TempDir;
 
     #[test]
@@ -3608,7 +3617,7 @@ mod tests {
         let start_version = doc.buffer.version();
         let plan = replace_plan(vec![(1..2, b"Y"), (3..4, b"Y")]);
 
-        let summary = doc.apply_replace_plan(&plan).unwrap();
+        let summary = doc.apply_replace_plan(plan).unwrap();
         assert_eq!(summary.count, 2);
         assert_eq!(summary.first_offset, Some(1));
         assert_eq!(summary.byte_delta, 0);
@@ -3631,7 +3640,7 @@ mod tests {
     fn replace_plan_changing_lengths_keeps_offsets_and_index_correct() {
         let mut doc = seeded_doc(b"foo\nbar\n");
         let plan = replace_plan(vec![(0..3, b"longer\nline")]);
-        let summary = doc.apply_replace_plan(&plan).unwrap();
+        let summary = doc.apply_replace_plan(plan).unwrap();
         assert_eq!(summary.byte_delta, 8);
         assert_eq!(
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
@@ -3643,7 +3652,7 @@ mod tests {
         // later span first keeps its original offset valid.
         let mut doc = seeded_doc(b"foo foo");
         let plan = replace_plan(vec![(0..3, b"much-longer"), (4..7, b"x")]);
-        let summary = doc.apply_replace_plan(&plan).unwrap();
+        let summary = doc.apply_replace_plan(plan).unwrap();
         assert_eq!(summary.count, 2);
         assert_eq!(summary.byte_delta, 6);
         assert_eq!(
@@ -3684,7 +3693,7 @@ mod tests {
         attach_test_journal(&mut doc, jdir.path());
 
         let plan = replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]);
-        doc.apply_replace_plan(&plan).unwrap();
+        doc.apply_replace_plan(plan).unwrap();
         let records = {
             let mut journal = doc.journal.take().unwrap();
             journal.keep();
@@ -3862,7 +3871,7 @@ mod tests {
     fn replace_plan_counts_three_and_accepts_unordered_spans() {
         let mut doc = seeded_doc(b"foo foo foo");
         let plan = replace_plan(vec![(8..11, b"bar"), (0..3, b"bar"), (4..7, b"bar")]);
-        let summary = doc.apply_replace_plan(&plan).unwrap();
+        let summary = doc.apply_replace_plan(plan).unwrap();
         assert_eq!(summary.count, 3);
         assert_eq!(summary.first_offset, Some(0));
         assert_eq!(summary.byte_delta, 0);
@@ -3916,7 +3925,7 @@ mod tests {
         doc.apply_edit(doc.len()..doc.len(), b"!", EditOrigin::Text, false)
             .unwrap();
         let plan = replace_plan(vec![(0..3, b"longer"), (4..7, b"x")]);
-        doc.apply_replace_plan(&plan).unwrap();
+        doc.apply_replace_plan(plan).unwrap();
         assert_eq!(
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
             b"longer x!"
@@ -3985,7 +3994,7 @@ mod tests {
         doc.undo.clear(doc.buffer.version());
         let version = doc.buffer.version();
         let plan = replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]);
-        assert!(doc.apply_replace_plan(&plan).is_err());
+        assert!(doc.apply_replace_plan(plan).is_err());
         assert_eq!(doc.buffer.version(), version);
         assert_eq!(doc.undo.undo_len(), 0);
     }
@@ -4016,7 +4025,7 @@ mod tests {
         assert_eq!(plan.spans.len(), 2);
         assert_eq!(plan.spans[0].range, 0..0);
         assert_eq!(plan.spans[1].range, 4..4);
-        doc.apply_replace_plan(&plan).unwrap();
+        doc.apply_replace_plan(plan).unwrap();
         assert_eq!(
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
             b"> foo\n> bar"
@@ -4058,7 +4067,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.spans.len(), 1);
-        doc.apply_replace_plan(&plan).unwrap();
+        doc.apply_replace_plan(plan).unwrap();
         let expected = [0xE5, 0x65, 0x2C, 0x67, 0x20, 0x00, 0xE5, 0x65, 0x2C, 0x67];
         assert_eq!(
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
@@ -4100,7 +4109,7 @@ mod tests {
     fn three_length_changing_spans_undo_and_redo_in_offset_order() {
         let mut doc = seeded_doc(b"aXbXcXd");
         let plan = replace_plan(vec![(5..6, b""), (1..2, b"LONG"), (3..4, b"Y")]);
-        let summary = doc.apply_replace_plan(&plan).unwrap();
+        let summary = doc.apply_replace_plan(plan).unwrap();
         assert_eq!(summary.count, 3);
         assert_eq!(summary.byte_delta, 2);
         assert_eq!(
@@ -4123,7 +4132,7 @@ mod tests {
     fn zero_width_insert_combines_with_length_changing_spans() {
         let mut doc = seeded_doc(b"foo bar");
         let plan = replace_plan(vec![(0..0, b">> "), (0..3, b"LONG"), (4..7, b"X")]);
-        doc.apply_replace_plan(&plan).unwrap();
+        doc.apply_replace_plan(plan).unwrap();
         assert_eq!(
             read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
             b">> LONG X"

@@ -12,10 +12,15 @@ use crate::selection::Selection;
 use crate::source::{TextSource, read_clamped};
 use crate::theme;
 use eframe::egui::{self, Align, Layout, RichText};
+use std::time::{Duration, Instant};
 
 /// Hard cap on stored rows. Matching continues past this so the true count is
 /// still reported in [`SearchState::total`].
 pub const RESULT_CAP: usize = 50_000;
+
+/// Wait after a query edit before restarting the scan, so typing in a huge file
+/// does not start one whole-file worker per keystroke.
+pub const QUERY_DEBOUNCE: Duration = Duration::from_millis(180);
 
 /// Per-tab Find/Replace state. The worker handle lives here so a tab switch or
 /// close cancels only that tab's scan.
@@ -48,6 +53,9 @@ pub struct SearchState {
     /// True after a wrap until the search/caret changes again, so the
     /// "Wrapped" notice is shown once per wrap sequence.
     pub wrapped_notice: bool,
+    /// Deadline for a debounced restart after a query edit; `None` when no
+    /// restart is pending.
+    pub pending_restart: Option<Instant>,
 }
 
 impl Default for SearchState {
@@ -73,6 +81,7 @@ impl Default for SearchState {
             scanned: 0,
             scan_total: 0,
             wrapped_notice: false,
+            pending_restart: None,
         }
     }
 }
@@ -88,6 +97,36 @@ impl SearchState {
     pub fn close(&mut self) {
         self.open = false;
         self.focus_query = false;
+        self.pending_restart = None;
+    }
+
+    /// Schedules a restart after [`QUERY_DEBOUNCE`] and returns how long the UI
+    /// should wait. The running scan is cancelled now, so typing never leaves
+    /// several workers reading the same huge file.
+    pub fn schedule_restart(&mut self) -> Duration {
+        self.cancel_running();
+        self.pending_restart = Some(Instant::now() + QUERY_DEBOUNCE);
+        QUERY_DEBOUNCE
+    }
+
+    /// True once the debounce window elapsed; clears the deadline.
+    pub fn take_due_restart(&mut self, now: Instant) -> bool {
+        if self.pending_restart.is_some_and(|deadline| now >= deadline) {
+            self.pending_restart = None;
+            return true;
+        }
+        false
+    }
+
+    /// Time left before a pending restart is due.
+    pub fn restart_wait(&self, now: Instant) -> Option<Duration> {
+        self.pending_restart
+            .map(|deadline| deadline.saturating_duration_since(now))
+    }
+
+    /// Drops a pending restart without running it; true if one existed.
+    pub fn flush_restart(&mut self) -> bool {
+        self.pending_restart.take().is_some()
     }
 
     /// Clears the current result set and starts a new generation. The caller
@@ -101,6 +140,7 @@ impl SearchState {
     /// Prepares the state for a worker started with `generation`.
     pub fn begin(&mut self, generation: u64, version: u64) {
         self.cancel_running();
+        self.pending_restart = None;
         self.generation = generation;
         self.running = true;
         self.started_version = Some(version);
@@ -764,6 +804,44 @@ mod tests {
         assert_eq!(nav_index(&rows, 99, true), (Some(0), true));
         assert_eq!(nav_index(&rows, 0, false), (Some(2), true));
         assert_eq!(nav_index(&[], 0, true), (None, false));
+    }
+
+    #[test]
+    fn query_restart_is_debounced_until_the_window_elapses() {
+        let mut state = SearchState::default();
+        assert_eq!(state.schedule_restart(), QUERY_DEBOUNCE);
+        // Pin the deadline so the assertions do not depend on wall time.
+        let start = Instant::now();
+        state.pending_restart = Some(start + QUERY_DEBOUNCE);
+        assert!(!state.take_due_restart(start));
+        assert_eq!(state.restart_wait(start), Some(QUERY_DEBOUNCE));
+        assert!(!state.take_due_restart(start + QUERY_DEBOUNCE - Duration::from_millis(1)));
+        assert!(state.take_due_restart(start + QUERY_DEBOUNCE));
+        assert!(state.restart_wait(start).is_none());
+        assert!(!state.take_due_restart(start));
+    }
+
+    #[test]
+    fn scheduling_a_restart_cancels_the_running_scan() {
+        let mut state = SearchState {
+            running: true,
+            ..SearchState::default()
+        };
+        state.schedule_restart();
+        assert!(!state.running);
+        assert!(state.job.is_none());
+    }
+
+    #[test]
+    fn flush_drops_a_pending_restart() {
+        let mut state = SearchState::default();
+        assert!(!state.flush_restart());
+        state.schedule_restart();
+        assert!(state.flush_restart());
+        assert!(state.pending_restart.is_none());
+        state.schedule_restart();
+        state.close();
+        assert!(state.pending_restart.is_none(), "closing drops the restart");
     }
 
     #[test]

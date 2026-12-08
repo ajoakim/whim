@@ -32,11 +32,11 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// A match count alone is the wrong bound. It rejects a legitimate bulk replace
 /// (cleaning a large CSV) where every match is tiny, while a handful of large
 /// replacements can exhaust memory long before the count is reached. Charging
-/// what the transaction actually retains — span structures, replacement bytes
-/// (kept once in the plan and once in the undo entry), and the removed bytes
-/// undo must restore — keeps the peak near this number instead of several
-/// times it. At the charge below this allows roughly 860,000 empty or one-byte
-/// replacements, or about 125 one-megabyte ones.
+/// what the transaction actually retains — span structures, the replacement
+/// bytes (moved from the plan into the undo entry, never held twice), and the
+/// removed bytes undo must restore — keeps the peak near this number instead of
+/// several times it. At the charge below this allows roughly 860,000 empty or
+/// one-byte replacements, or about 250 one-megabyte ones.
 pub const MAX_REPLACE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Bytes charged per span before its byte payloads.
@@ -247,13 +247,13 @@ fn build_replace_plan_limited(
             let expanded = query.expand_replacement(text, replacement);
             match encode_replacement(encoding, &expanded) {
                 Ok(bytes) => {
-                    // The plan keeps the replacement, and applying it keeps a
-                    // second copy plus the removed bytes in the undo entry.
+                    // Applying moves the replacement into the undo entry, so it
+                    // is charged once alongside the bytes undo must restore.
                     let removed = usize::try_from(matched.end.saturating_sub(matched.start))
                         .unwrap_or(usize::MAX);
                     let cost = SPAN_OVERHEAD_BYTES
                         .saturating_add(removed)
-                        .saturating_add(bytes.len().saturating_mul(2));
+                        .saturating_add(bytes.len());
                     if plan_bytes.saturating_add(cost) > max_bytes {
                         // A plan over budget can never be applied, so stop
                         // reading the file instead of building the rest of it.
@@ -705,9 +705,9 @@ mod tests {
 
     #[test]
     fn replace_plan_allows_exactly_the_byte_budget() {
-        // Two spans whose charge (overhead, one removed byte, and the one-byte
-        // replacement kept twice) is exactly the budget.
-        let cost = SPAN_OVERHEAD_BYTES + 1 + 2;
+        // Two spans whose charge (overhead, one removed byte, one replacement
+        // byte) is exactly the budget.
+        let cost = SPAN_OVERHEAD_BYTES + 1 + 1;
         let source = MemSource::new(b"a a".to_vec());
         let cancel = AtomicBool::new(false);
         let plan = build_limited(&source, &query("a", false), "x", &cancel, 2 * cost)
@@ -726,7 +726,7 @@ mod tests {
             &query("a", false),
             "x",
             &cancel,
-            2 * (SPAN_OVERHEAD_BYTES + 1 + 2),
+            2 * (SPAN_OVERHEAD_BYTES + 1 + 1),
         );
         match result {
             Err(ReplaceError::Scan(message)) => {

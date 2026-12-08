@@ -576,6 +576,18 @@ impl WhimApp {
     }
 
     fn handle_search_action(&mut self, ctx: &egui::Context, action: SearchAction) {
+        // Rows can lag the query by one debounce window; an explicit nav or
+        // replace must start the scan rather than act on the previous query.
+        let needs_live_rows = matches!(
+            &action,
+            SearchAction::FindNext
+                | SearchAction::FindPrev
+                | SearchAction::ReplaceOne
+                | SearchAction::ReplaceAll
+        );
+        if needs_live_rows && self.flush_pending_search(ctx) {
+            return;
+        }
         match action {
             SearchAction::None | SearchAction::ReplacementEdited => {}
             SearchAction::Close => self.close_search(),
@@ -585,8 +597,8 @@ impl WhimApp {
                     tab.search.focus_query = true;
                 }
             }
-            SearchAction::QueryEdited
-            | SearchAction::ToggleCase
+            SearchAction::QueryEdited => self.schedule_search(ctx),
+            SearchAction::ToggleCase
             | SearchAction::ToggleWholeWord
             | SearchAction::ToggleRegex => self.restart_search(ctx),
             SearchAction::FindNext => self.search_nav(ctx, true),
@@ -594,6 +606,54 @@ impl WhimApp {
             SearchAction::ReplaceOne => self.replace_one(ctx),
             SearchAction::ReplaceAll => self.replace_all(ctx),
             SearchAction::JumpTo(offset) => self.jump_to_search_match(offset),
+        }
+    }
+
+    /// Debounces a query edit: cancel the running scan and restart after a short
+    /// pause, so a huge file is not rescanned once per keystroke.
+    fn schedule_search(&mut self, ctx: &egui::Context) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            let wait = tab.search.schedule_restart();
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Starts a debounced restart immediately; true when one was pending, in
+    /// which case the caller must not act on the previous query's rows.
+    fn flush_pending_search(&mut self, ctx: &egui::Context) -> bool {
+        let pending = self
+            .tabs
+            .get_mut(self.active)
+            .is_some_and(|tab| tab.search.flush_restart());
+        if pending {
+            self.restart_search(ctx);
+        }
+        pending
+    }
+
+    /// Fires a debounced query restart once its window elapses.
+    fn maybe_restart_search(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let mut due = false;
+        let mut wait = None;
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            due = tab.search.take_due_restart(now);
+            if !due {
+                wait = tab.search.restart_wait(now);
+            }
+        }
+        if due {
+            self.restart_search(ctx);
+        } else if let Some(wait) = wait {
+            ctx.request_repaint_after(wait.max(Duration::from_millis(1)));
+        }
+    }
+
+    /// F3/Shift+F3 or Enter. A pending debounce means the rows belong to the
+    /// previous query, so start the scan now instead of navigating stale rows.
+    fn f3_nav(&mut self, ctx: &egui::Context, forward: bool) {
+        if !self.flush_pending_search(ctx) {
+            self.search_nav(ctx, forward);
         }
     }
 
@@ -800,6 +860,7 @@ impl WhimApp {
     /// Drains search and Replace All workers for every tab. Search rows are
     /// cleared if the document version no longer matches the snapshot.
     fn drain_search_jobs(&mut self, ctx: &egui::Context) {
+        self.maybe_restart_search(ctx);
         let mut bench_search_first = None;
         let mut bench_search_rate = None;
         let mut bench_search_done = false;
@@ -2459,14 +2520,14 @@ impl eframe::App for WhimApp {
         // the editor's normal newline is never swallowed.
         let search_open = self.active_tab().is_some_and(|tab| tab.search.open);
         if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
-            self.search_nav(&ctx, false);
+            self.f3_nav(&ctx, false);
         } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
-            self.search_nav(&ctx, true);
+            self.f3_nav(&ctx, true);
         } else if search_open && ctx.memory(|memory| memory.focused().is_none()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
-                self.search_nav(&ctx, false);
+                self.f3_nav(&ctx, false);
             } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-                self.search_nav(&ctx, true);
+                self.f3_nav(&ctx, true);
             }
         }
 
