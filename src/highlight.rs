@@ -4,8 +4,8 @@
 //! Both are computed from the segments the text view already decoded, so they
 //! never read the file themselves: a 20 GiB log costs the same as a 2 KiB note.
 //! All ranges are absolute file offsets. A pair whose partner lies outside the
-//! visible segment is simply not highlighted (the scan is bounded, never a
-//! whole-file search).
+//! visible viewport is simply not highlighted (the scan is bounded by what the
+//! view has already decoded, never a whole-file search).
 
 use crate::text::{self, Decoded};
 use std::ops::Range;
@@ -32,7 +32,7 @@ pub struct Decorations {
     /// itself).
     pub occurrences: Vec<Range<u64>>,
     /// The bracket under or just behind the caret plus its partner, when both
-    /// are inside the same visible segment.
+    /// are inside the visible viewport.
     pub brackets: Vec<Range<u64>>,
 }
 
@@ -47,9 +47,7 @@ pub fn decorations(segments: &[SegmentView<'_>], selection: Range<u64>, caret: u
             occurrences_in(seg, &needle, &mut out.occurrences);
         }
     }
-    if let Some((open, close)) =
-        segment_at(segments, caret).and_then(|seg| matching_brackets(seg, caret))
-    {
+    if let Some((open, close)) = matching_brackets(segments, caret) {
         out.brackets = vec![open, close];
     }
     out
@@ -128,85 +126,181 @@ fn display_to_source(
     out
 }
 
-fn segment_at<'a>(segments: &'a [SegmentView<'a>], caret: u64) -> Option<&'a SegmentView<'a>> {
+#[derive(Clone, Copy)]
+struct BracketMark {
+    start: u64,
+    end: u64,
+    open: u8,
+    close: u8,
+    opens_forward: bool,
+    /// Segment and decoded display-byte position, used to keep scanning from
+    /// exactly this glyph without rebuilding a viewport-wide bracket list.
+    segment: usize,
+    pos: usize,
+}
+
+fn segment_index_at(segments: &[SegmentView<'_>], caret: u64) -> Option<usize> {
     // `end` is past the segment's newline, so a caret there is already on the
     // next line; only the final segment can own a caret at its end.
     segments
         .iter()
-        .find(|seg| caret >= seg.start && caret < seg.end)
-        .or_else(|| segments.last().filter(|seg| caret == seg.end))
+        .position(|seg| caret >= seg.start && caret < seg.end)
+        .or_else(|| {
+            segments
+                .len()
+                .checked_sub(1)
+                .filter(|&index| caret == segments[index].end)
+        })
 }
 
 /// Finds the bracket under the caret (or immediately before it) and its
-/// partner, scanning at most one decoded segment.
-fn matching_brackets(seg: &SegmentView<'_>, caret: u64) -> Option<(Range<u64>, Range<u64>)> {
+/// partner. The scan crosses line breaks and hard-split segment boundaries,
+/// but stays inside the viewport's already-decoded segments.
+fn matching_brackets(segments: &[SegmentView<'_>], caret: u64) -> Option<(Range<u64>, Range<u64>)> {
+    let index = segment_index_at(segments, caret)?;
+    let seg = &segments[index];
     let decoded = seg.decoded;
-    let text = decoded.text.as_str();
     let content = u64::from(*decoded.byte_of_char.last()?);
     let rel = caret.saturating_sub(seg.start).min(content);
     let caret_char = text::char_for_byte(decoded, u32::try_from(rel).ok()?);
     let chars = decoded.char_count();
 
-    let mut probes = [None, None];
-    if caret_char < chars {
-        probes[0] = Some(display_byte_of_char(text, caret_char));
-    }
-    if caret_char > 0 {
-        probes[1] = Some(display_byte_of_char(text, caret_char - 1));
-    }
+    let current = if caret_char < chars {
+        bracket_mark_at(segments, index, caret_char)
+    } else {
+        None
+    };
+    let behind = if caret_char > 0 {
+        bracket_mark_at(segments, index, caret_char - 1)
+    } else {
+        None
+    };
+    // A hard-split line continuation has no newline at the boundary, so the
+    // glyph immediately before the caret is the previous segment's last char.
+    let across_split = if caret == seg.start
+        && index > 0
+        && let prev = &segments[index - 1]
+        && let Some(&prev_end) = prev.decoded.byte_of_char.last()
+        && prev.end == seg.start
+        && prev.end.saturating_sub(prev.start) == u64::from(prev_end)
+        && prev.decoded.char_count() > 0
+    {
+        bracket_mark_at(segments, index - 1, prev.decoded.char_count() - 1)
+    } else {
+        None
+    };
 
-    let bytes = text.as_bytes();
-    for pos in probes.into_iter().flatten() {
-        let Some(&byte) = bytes.get(pos) else {
-            continue;
-        };
-        let Some((open, close, opens_forward)) = bracket_pair(byte) else {
-            continue;
-        };
-
-        // Nesting of other bracket kinds is tracked too, so `([)]` still pairs
-        // the outer glyphs instead of stopping at `)` inside `[]`.
-        let partner = if opens_forward {
-            let mut stack = vec![open];
-            let mut found = None;
-            for (i, &b) in bytes[pos + 1..].iter().enumerate() {
-                if let Some((o, _, is_open)) = bracket_pair(b) {
-                    if is_open {
-                        stack.push(o);
-                    } else if stack.last() == Some(&o) {
-                        stack.pop();
-                        if stack.is_empty() {
-                            found = Some(pos + 1 + i);
-                            break;
-                        }
-                    }
-                }
-            }
-            found
+    for candidate in [current, behind, across_split].into_iter().flatten() {
+        let partner = if candidate.opens_forward {
+            scan_forward(segments, candidate)
         } else {
-            let mut stack = vec![close];
-            let mut found = None;
-            for i in (0..pos).rev() {
-                if let Some((_, c, is_open)) = bracket_pair(bytes[i]) {
-                    if !is_open {
-                        stack.push(c);
-                    } else if stack.last() == Some(&c) {
-                        stack.pop();
-                        if stack.is_empty() {
-                            found = Some(i);
-                            break;
-                        }
-                    }
+            scan_backward(segments, candidate)
+        };
+        let Some(partner) = partner else {
+            continue;
+        };
+        let (open, close) = if candidate.start < partner.start {
+            (candidate, partner)
+        } else {
+            (partner, candidate)
+        };
+        return Some((open.start..open.end, close.start..close.end));
+    }
+    None
+}
+
+/// The bracket glyph at decoded display-char index `index`, mapped back to its
+/// absolute source range.
+fn bracket_mark_at(
+    segments: &[SegmentView<'_>],
+    segment: usize,
+    index: usize,
+) -> Option<BracketMark> {
+    let decoded = segments.get(segment)?.decoded;
+    let pos = display_byte_of_char(decoded.text.as_str(), index);
+    bracket_mark_at_byte(segments, segment, pos)
+}
+
+fn bracket_mark_at_byte(
+    segments: &[SegmentView<'_>],
+    segment: usize,
+    pos: usize,
+) -> Option<BracketMark> {
+    let decoded = segments.get(segment)?.decoded;
+    let text = decoded.text.as_str();
+    let byte = *text.as_bytes().get(pos)?;
+    let (open, close, opens_forward) = bracket_pair(byte)?;
+    // `pos` is a decoded display byte (tabs are expanded), not a source byte;
+    // count the display chars before it to index the char->source map.
+    let char_index = text[..pos].chars().count();
+    Some(BracketMark {
+        start: segments[segment].start + u64::from(decoded.byte_for_char(char_index)),
+        end: segments[segment].start + u64::from(decoded.byte_for_char(char_index + 1)),
+        open,
+        close,
+        opens_forward,
+        segment,
+        pos,
+    })
+}
+
+/// Scans later visible brackets for the partner of an opening `target`. Nesting
+/// of other bracket kinds is tracked too, so `([)]` still pairs the outer glyphs
+/// instead of stopping at `)` inside `[]`.
+fn scan_forward(segments: &[SegmentView<'_>], target: BracketMark) -> Option<BracketMark> {
+    let mut stack = vec![target.open];
+    for segment in target.segment..segments.len() {
+        let text = segments[segment].decoded.text.as_str();
+        let start = if segment == target.segment {
+            target.pos + 1
+        } else {
+            0
+        };
+        for pos in start..text.len() {
+            let Some(&byte) = text.as_bytes().get(pos) else {
+                continue;
+            };
+            let Some((open, _, opens_forward)) = bracket_pair(byte) else {
+                continue;
+            };
+            if opens_forward {
+                stack.push(open);
+            } else if stack.last() == Some(&open) {
+                stack.pop();
+                if stack.is_empty() {
+                    return bracket_mark_at_byte(segments, segment, pos);
                 }
             }
-            found
-        };
+        }
+    }
+    None
+}
 
-        if let Some(partner) = partner {
-            return Some((
-                source_range(seg, text, pos.min(partner)),
-                source_range(seg, text, pos.max(partner)),
-            ));
+/// Scans earlier visible brackets for the partner of a closing `target`.
+fn scan_backward(segments: &[SegmentView<'_>], target: BracketMark) -> Option<BracketMark> {
+    let mut stack = vec![target.close];
+    for segment in (0..=target.segment).rev() {
+        let text = segments[segment].decoded.text.as_str();
+        let end = if segment == target.segment {
+            target.pos
+        } else {
+            text.len()
+        };
+        for pos in (0..end).rev() {
+            let Some(&byte) = text.as_bytes().get(pos) else {
+                continue;
+            };
+            let Some((_, close, opens_forward)) = bracket_pair(byte) else {
+                continue;
+            };
+            if !opens_forward {
+                stack.push(close);
+            } else if stack.last() == Some(&close) {
+                stack.pop();
+                if stack.is_empty() {
+                    return bracket_mark_at_byte(segments, segment, pos);
+                }
+            }
         }
     }
     None
@@ -225,14 +319,6 @@ fn bracket_pair(byte: u8) -> Option<(u8, u8, bool)> {
     })
 }
 
-/// Absolute offset range of the single ASCII glyph at display byte `at`.
-fn source_range(seg: &SegmentView<'_>, text: &str, at: usize) -> Range<u64> {
-    let c = text[..at].chars().count();
-    let decoded = seg.decoded;
-    seg.start + u64::from(decoded.byte_for_char(c))
-        ..seg.start + u64::from(decoded.byte_for_char(c + 1))
-}
-
 fn display_byte_of_char(text: &str, idx: usize) -> usize {
     text.char_indices()
         .nth(idx)
@@ -243,7 +329,8 @@ fn display_byte_of_char(text: &str, idx: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::decode_segment;
+    use crate::encoding::Encoding;
+    use crate::text::{decode_segment, decode_segment_with};
 
     fn decorations_for(bytes: &[u8], selection: Range<u64>, caret: u64) -> Decorations {
         let decoded = decode_segment(bytes, false);
@@ -319,6 +406,98 @@ mod tests {
         // On a nested closing bracket, the scan runs backwards.
         assert_eq!(decorations_for(data, 5..5, 5).brackets, vec![3..4, 5..6]);
         assert_eq!(decorations_for(data, 8..8, 8).brackets, vec![6..7, 8..9]);
+    }
+
+    #[test]
+    fn bracket_pairs_span_visible_segments() {
+        let first = decode_segment(b"foo {\n", false);
+        let second = decode_segment(b"  (bar)\n", false);
+        let third = decode_segment(b"}\n", false);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 6,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 6,
+                end: 14,
+                decoded: &second,
+            },
+            SegmentView {
+                start: 14,
+                end: 16,
+                decoded: &third,
+            },
+        ];
+
+        // `{` is at 4 on the first line and `}` at 14 on the last line.
+        assert_eq!(decorations(&segs, 4..4, 4).brackets, vec![4..5, 14..15]);
+        assert_eq!(decorations(&segs, 14..14, 14).brackets, vec![4..5, 14..15]);
+        // The inner parens live on one line and still pair normally.
+        assert_eq!(decorations(&segs, 8..8, 8).brackets, vec![8..9, 12..13]);
+        assert_eq!(decorations(&segs, 12..12, 12).brackets, vec![8..9, 12..13]);
+    }
+
+    #[test]
+    fn bracket_ranges_account_for_expanded_tabs_across_segments() {
+        let first = decode_segment(b"\t{\n", false);
+        let second = decode_segment(b"\t}\n", false);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 3,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 3,
+                end: 6,
+                decoded: &second,
+            },
+        ];
+        // Each tab expands to four display spaces, but the bracket sources are
+        // still the single bytes at 1 and 4.
+        assert_eq!(decorations(&segs, 0..0, 1).brackets, vec![1..2, 4..5]);
+    }
+
+    #[test]
+    fn bracket_ranges_use_utf16_source_widths_across_segments() {
+        let first = decode_segment_with(b"{\0\n\0", false, Encoding::Utf16Le);
+        let second = decode_segment_with(b"}\0\n\0", false, Encoding::Utf16Le);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 4,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 4,
+                end: 8,
+                decoded: &second,
+            },
+        ];
+        assert_eq!(decorations(&segs, 0..0, 0).brackets, vec![0..2, 4..6]);
+    }
+
+    #[test]
+    fn bracket_pair_crosses_a_hard_split_segment_boundary() {
+        // A long line is split at 10k bytes; there is no newline between these
+        // two segments, so a caret at the start of the second must see `(`.
+        let first = decode_segment(b"foo(", false);
+        let second = decode_segment(b"bar)", false);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 4,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 4,
+                end: 8,
+                decoded: &second,
+            },
+        ];
+        assert_eq!(decorations(&segs, 4..4, 4).brackets, vec![3..4, 7..8]);
     }
 
     #[test]

@@ -324,6 +324,11 @@ pub(crate) struct VisibleRow {
     pub decoded: Arc<Decoded>,
     pub galley: Arc<Galley>,
     pub row_in_seg: usize,
+    /// Absolute source byte range covered by this visual row. The extra row
+    /// built below the viewport is kept for scrolling, but decorations use
+    /// these bounds to reject a pair with a hidden endpoint.
+    pub row_start: u64,
+    pub row_end: u64,
     pub mark: GutterMark,
 }
 
@@ -486,6 +491,25 @@ impl TextView {
             }
         }
         self.deco = highlight::decorations(&segments, sel.range(), sel.head);
+
+        // `build_visible` decodes one extra row below the viewport for smooth
+        // scrolling. A pair with an endpoint in that clipped row would paint a
+        // one-sided outline, so only keep pairs fully inside visible rows.
+        let visible_start = self.last_good.first().map_or(0, |row| row.row_start);
+        let visible_end = self
+            .last_good
+            .iter()
+            .take(self.visible_rows)
+            .next_back()
+            .map_or(u64::MAX, |row| row.row_end);
+        if self
+            .deco
+            .brackets
+            .iter()
+            .any(|range| range.start < visible_start || range.end > visible_end)
+        {
+            self.deco.brackets.clear();
+        }
     }
 
     /// Drops every cached layout so the next frame re-decodes and re-lays-out
@@ -1412,6 +1436,7 @@ impl TextView {
 
         while out.len() < max_rows {
             let mark = gutter_mark_for_row(&seg, row_in_seg, line1, cx.index);
+            let row_start_byte = row_byte(&seg, &para.decoded, para.rows[row_in_seg]);
             let row_end_byte = if row_in_seg + 1 < para.rows.len() {
                 row_byte(&seg, &para.decoded, para.rows[row_in_seg + 1])
             } else {
@@ -1423,6 +1448,8 @@ impl TextView {
                 decoded: Arc::clone(&para.decoded),
                 galley: Arc::clone(&para.galley),
                 row_in_seg,
+                row_start: row_start_byte,
+                row_end: row_end_byte,
                 mark,
             });
 
@@ -1666,6 +1693,13 @@ fn paint_rows(
     } else {
         theme::SELECTION_INACTIVE
     };
+    // Paint matching brackets only when both strokes land fully inside the
+    // visible text area. Filtering each range independently would leave a
+    // misleading one-sided outline when its partner is scrolled away.
+    let show_brackets = brackets.len() == 2
+        && brackets
+            .iter()
+            .all(|range| bracket_visible(rows, text_rect, hscroll_px, ppp, range));
 
     let mut idx = 0usize;
     while idx < rows.len() {
@@ -1742,25 +1776,29 @@ fn paint_rows(
                 }
             }
             // Matching bracket pair at the caret, above the fills.
-            for m in brackets {
-                if m.start >= r.seg.end || m.end <= r.seg.start {
-                    continue;
-                }
-                let rel_s = m.start.saturating_sub(r.seg.start);
-                let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
-                let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
-                let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
-                if let Some((x0, x1)) = row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0) {
-                    let brect = Rect::from_min_max(
-                        pos2(x0 - 1.0, ry),
-                        pos2(x1 + 1.0, ry + theme::ROW_HEIGHT),
-                    );
-                    text_painter.rect_stroke(
-                        brect,
-                        2.0,
-                        Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)),
-                        egui::StrokeKind::Inside,
-                    );
+            if show_brackets {
+                for m in brackets {
+                    if m.start >= r.seg.end || m.end <= r.seg.start {
+                        continue;
+                    }
+                    let rel_s = m.start.saturating_sub(r.seg.start);
+                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
+                    let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
+                    let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
+                    if let Some((x0, x1)) =
+                        row_x_span(r, text_rect, hscroll_px, c_start, c_end, 0.0)
+                    {
+                        let brect = Rect::from_min_max(
+                            pos2(x0 - 1.0, ry),
+                            pos2(x1 + 1.0, ry + theme::ROW_HEIGHT),
+                        );
+                        text_painter.rect_stroke(
+                            brect,
+                            2.0,
+                            Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                 }
             }
             if line_numbers {
@@ -1856,6 +1894,36 @@ fn row_x_span(
     (x1 > x0).then_some((x0, x1))
 }
 
+/// True when the bracket glyph at `range` is fully inside a painted row and
+/// the visible text width (including its 1 px outline).
+fn bracket_visible(
+    rows: &[VisibleRow],
+    text_rect: Rect,
+    hscroll_px: f32,
+    ppp: f32,
+    range: &std::ops::Range<u64>,
+) -> bool {
+    let Some((row_index, row)) = rows
+        .iter()
+        .enumerate()
+        .find(|(_, row)| range.start >= row.row_start && range.start < row.row_end)
+    else {
+        return false;
+    };
+    let y = snap::row_y(text_rect.top(), row_index, theme::ROW_HEIGHT, ppp);
+    if y < text_rect.top() || y + theme::ROW_HEIGHT > text_rect.bottom() {
+        return false;
+    }
+    let rel_s = range.start.saturating_sub(row.seg.start);
+    let rel_e = range.end.min(row.seg.end).saturating_sub(row.seg.start);
+    let c_start = text::char_for_byte(&row.decoded, rel_s as u32);
+    let c_end = text::char_for_byte(&row.decoded, rel_e as u32);
+    let Some((x0, x1)) = row_x_span(row, text_rect, hscroll_px, c_start, c_end, 0.0) else {
+        return false;
+    };
+    x0 >= text_rect.left() && x1 <= text_rect.right()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,6 +1931,29 @@ mod tests {
     use crate::source::MemSource;
     use crate::testutil::{XorShift, fixtures};
     use std::time::Duration;
+
+    fn stroke_tops(shapes: &[egui::epaint::ClippedShape], color: egui::Color32) -> Vec<f32> {
+        fn visit(shape: &egui::epaint::Shape, color: egui::Color32, out: &mut Vec<f32>) {
+            match shape {
+                egui::epaint::Shape::Rect(rect)
+                    if rect.stroke.color == color && rect.stroke.width > 0.0 =>
+                {
+                    out.push(rect.rect.top());
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, color, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, color, &mut out);
+        }
+        out
+    }
 
     fn complete_index(bytes: &[u8]) -> LineIndex {
         let mut idx = LineIndex::new(
@@ -2082,6 +2173,115 @@ mod tests {
 
         assert_eq!(view.deco.occurrences, vec![1..6, 13..18, 21..26]);
         assert_eq!(view.deco.brackets, vec![0..1, 6..7]);
+    }
+
+    #[test]
+    fn bracket_pair_across_visible_lines_is_highlighted() {
+        // The open brace is on the first line and its partner on the third;
+        // both are visible, so the pair must cross segment boundaries.
+        let data = b"{\nx\n}\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        let bracket_strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        full.textures_delta.clear();
+
+        assert_eq!(view.deco.brackets, vec![0..1, 4..5]);
+        assert_eq!(
+            bracket_strokes.len(),
+            2,
+            "one outline per bracket: {bracket_strokes:?}"
+        );
+        assert!(
+            (bracket_strokes[1] - bracket_strokes[0] - 2.0 * theme::ROW_HEIGHT).abs() < 1.0,
+            "outlines land on different visible rows: {bracket_strokes:?}"
+        );
+    }
+
+    #[test]
+    fn bracket_pair_with_a_hidden_partner_is_not_partially_highlighted() {
+        // One row fits; the second row is decoded for scrolling but clipped.
+        // The pair must be rejected entirely, not outline only the visible `{`.
+        let data = b"{\n}\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, theme::ROW_HEIGHT),
+            )),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        let strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        full.textures_delta.clear();
+
+        assert!(view.deco.brackets.is_empty());
+        assert!(strokes.is_empty(), "no half-pair outline: {strokes:?}");
+    }
+
+    #[test]
+    fn bracket_pair_with_horizontally_hidden_partner_is_not_partially_highlighted() {
+        let mut data = b"{".to_vec();
+        data.extend(std::iter::repeat_n(b' ', 200));
+        data.push(b'}');
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        view.wrap = false;
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300.0, 200.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        let strokes = stroke_tops(&full.shapes, theme::ACCENT.gamma_multiply(0.8));
+        full.textures_delta.clear();
+
+        // The `{` is visible, but `}` is far to the right. Neither should get
+        // an outline unless both endpoints are on screen.
+        assert!(strokes.is_empty(), "no half-pair outline: {strokes:?}");
     }
 
     #[cfg(feature = "syntax")]
