@@ -473,8 +473,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
             }
         }
 
-        let toggled = |ui: &mut egui::Ui, on: bool, label: &str| -> bool {
-            let resp = ui.add(
+        let toggled = |ui: &mut egui::Ui, on: bool, label: &str| -> egui::Response {
+            ui.add(
                 egui::Button::new(RichText::new(label).size(12.0).color(if on {
                     theme::accent()
                 } else {
@@ -482,18 +482,26 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
                 }))
                 .frame(false)
                 .selected(on),
-            );
-            resp.clicked()
+            )
         };
-        if toggled(ui, state.options.case_sensitive, "Aa") {
+        if toggled(ui, state.options.case_sensitive, "Aa")
+            .on_hover_text("Match case")
+            .clicked()
+        {
             state.options.case_sensitive = !state.options.case_sensitive;
             action = SearchAction::ToggleCase;
         }
-        if toggled(ui, state.options.whole_word, "W") {
+        if toggled(ui, state.options.whole_word, "W")
+            .on_hover_text("Whole word")
+            .clicked()
+        {
             state.options.whole_word = !state.options.whole_word;
             action = SearchAction::ToggleWholeWord;
         }
-        if toggled(ui, state.options.regex, ".*") {
+        if toggled(ui, state.options.regex, ".*")
+            .on_hover_text("Regular expression")
+            .clicked()
+        {
             state.options.regex = !state.options.regex;
             action = SearchAction::ToggleRegex;
         }
@@ -546,12 +554,19 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
             if resp.changed() {
                 action = SearchAction::ReplacementEdited;
             }
-            let can_replace = ctx.can_replace && !state.running && !state.query.is_empty();
+            let replace_reason = replace_disabled_reason(
+                ctx.disabled_reason,
+                ctx.can_replace,
+                state.running,
+                state.query.is_empty(),
+                false,
+            );
+            let can_replace = replace_reason.is_none();
             let replace = ui.add_enabled(
                 can_replace,
                 egui::Button::new("Replace").shortcut_text("Ctrl+Shift+1"),
             );
-            let replace = if let Some(reason) = ctx.disabled_reason {
+            let replace = if let Some(reason) = replace_reason {
                 replace.on_disabled_hover_text(reason)
             } else {
                 replace
@@ -559,10 +574,16 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
             if replace.clicked() {
                 action = SearchAction::ReplaceOne;
             }
-            let can_all =
-                ctx.can_replace_all && !state.running && !state.query.is_empty() && state.total > 0;
+            let all_reason = replace_disabled_reason(
+                ctx.disabled_reason,
+                ctx.can_replace_all,
+                state.running,
+                state.query.is_empty(),
+                state.total == 0,
+            );
+            let can_all = all_reason.is_none();
             let all = ui.add_enabled(can_all, egui::Button::new("Replace All"));
-            let all = if let Some(reason) = ctx.disabled_reason {
+            let all = if let Some(reason) = all_reason {
                 all.on_disabled_hover_text(reason)
             } else {
                 all
@@ -589,7 +610,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
                     )
                     .frame(false),
                 )
-                .on_hover_text("Show the replace row (Ctrl+H)")
+                .on_hover_text("Show the replace row")
                 .clicked()
             {
                 action = SearchAction::OpenReplace;
@@ -652,9 +673,62 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
     action
 }
 
+fn replace_disabled_reason(
+    document_reason: Option<&str>,
+    can_replace: bool,
+    running: bool,
+    query_empty: bool,
+    no_matches: bool,
+) -> Option<&str> {
+    if let Some(reason) = document_reason {
+        return Some(reason);
+    }
+    if running {
+        return Some("Wait for the search to finish");
+    }
+    if query_empty {
+        return Some("Type a query first");
+    }
+    if !can_replace {
+        return Some("Replacing is unavailable");
+    }
+    if no_matches {
+        return Some("No matches");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replace_disabled_reason_prefers_the_most_specific_state() {
+        assert_eq!(
+            replace_disabled_reason(Some("Tailing is read-only"), true, true, true, true),
+            Some("Tailing is read-only")
+        );
+        assert_eq!(
+            replace_disabled_reason(None, true, true, false, false),
+            Some("Wait for the search to finish")
+        );
+        assert_eq!(
+            replace_disabled_reason(None, true, false, true, false),
+            Some("Type a query first")
+        );
+        assert_eq!(
+            replace_disabled_reason(None, false, false, false, false),
+            Some("Replacing is unavailable")
+        );
+        assert_eq!(
+            replace_disabled_reason(None, true, false, false, true),
+            Some("No matches")
+        );
+        assert_eq!(
+            replace_disabled_reason(None, true, false, false, false),
+            None
+        );
+    }
 
     fn m(start: u64, end: u64) -> SearchMatch {
         SearchMatch { start, end }
@@ -917,5 +991,157 @@ mod tests {
         let label = result_label(&ctx, m(6, 10));
         assert!(label.contains("beta"), "{label}");
         assert!(label.len() < 140, "{label}");
+    }
+
+    struct HoverSrc(Vec<u8>);
+
+    impl TextSource for HoverSrc {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        fn version(&self) -> u64 {
+            1
+        }
+
+        fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), crate::source::SourceError> {
+            let start = start as usize;
+            if start + buf.len() > self.0.len() {
+                return Err(crate::source::SourceError::Changed);
+            }
+            buf.copy_from_slice(&self.0[start..start + buf.len()]);
+            Ok(())
+        }
+    }
+
+    fn painted_text(output: &egui::FullOutput) -> Vec<String> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn hover_frame(
+        ctx: &egui::Context,
+        time: f64,
+        pointer: Option<egui::Pos2>,
+        panel: &SearchPanelCtx<'_>,
+        state: &mut SearchState,
+    ) -> Vec<String> {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 300.0),
+            )),
+            time: Some(time),
+            ..Default::default()
+        };
+        if let Some(pointer) = pointer {
+            raw.events.push(egui::Event::PointerMoved(pointer));
+        }
+        let output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show(ui, panel, state);
+            });
+        });
+        let texts = painted_text(&output);
+        output.drop_without_applying_deltas();
+        texts
+    }
+
+    #[test]
+    fn hover_renders_icon_and_disabled_replace_tooltips() {
+        let src = HoverSrc(b"alpha\nbeta gamma\n".to_vec());
+        let index = LineIndex::new(src.len(), &src.0, crate::lineindex::NewlineScan::Bytes);
+        let mut panel = SearchPanelCtx {
+            source: &src,
+            index: &index,
+            encoding: Encoding::Utf8,
+            doc_len: src.len(),
+            can_replace: true,
+            can_replace_all: true,
+            disabled_reason: None,
+        };
+        let mut state = SearchState {
+            open: true,
+            replace_open: true,
+            query: "a".into(),
+            total: 1,
+            ..SearchState::default()
+        };
+        let ctx = egui::Context::default();
+        ctx.global_style_mut(|style| {
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.tooltip_grace_time = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
+        });
+
+        // Lay out once without a pointer so hit-testing can use the widget rects.
+        let first = hover_frame(&ctx, 0.0, None, &panel, &mut state);
+        let rects = ctx.interactive_rects_last_pass();
+        assert!(
+            rects.len() >= 9,
+            "expected the search controls, got {rects:?}"
+        );
+        let first_y = rects[0].center().y;
+        let mut first_row: Vec<_> = rects
+            .iter()
+            .copied()
+            .filter(|rect| (rect.center().y - first_y).abs() < 1.0)
+            .collect();
+        first_row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let icon = first_row[1];
+
+        let second_y = rects
+            .iter()
+            .map(|rect| rect.center().y)
+            .find(|y| *y > first_y + 20.0)
+            .expect("replace row");
+        let mut second_row: Vec<_> = rects
+            .iter()
+            .copied()
+            .filter(|rect| (rect.center().y - second_y).abs() < 1.0)
+            .collect();
+        second_row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let replace = second_row[1];
+
+        assert!(
+            !first.iter().any(|text| text == "Match case"),
+            "tooltip should stay hidden without hover"
+        );
+
+        // egui opens the tooltip on the pass after the pointer arrives.
+        let _ = hover_frame(&ctx, 1.0, Some(icon.center()), &panel, &mut state);
+        let icon_hover = hover_frame(&ctx, 2.0, None, &panel, &mut state);
+        assert!(
+            icon_hover.iter().any(|text| text == "Match case"),
+            "icon-only Aa control should paint its tooltip: {:?}",
+            icon_hover
+        );
+
+        panel.disabled_reason = Some("Tailing is read-only; turn off Tail to replace");
+        let _ = hover_frame(&ctx, 3.0, Some(replace.center()), &panel, &mut state);
+        let _ = hover_frame(&ctx, 4.0, None, &panel, &mut state);
+        let replace_hover = hover_frame(&ctx, 5.0, None, &panel, &mut state);
+        assert!(
+            replace_hover
+                .iter()
+                .any(|text| text == "Tailing is read-only; turn off Tail to replace"),
+            "disabled Replace should paint its explanation: {:?}",
+            replace_hover
+        );
     }
 }

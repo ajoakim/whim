@@ -3574,7 +3574,13 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button("Set as Default App...").clicked() {
+                        if ui
+                            .button("Set as Default App...")
+                            .on_hover_text(
+                                "Register Whim as a candidate default app for supported file types",
+                            )
+                            .clicked()
+                        {
                             match crate::assoc::register_default_app() {
                                 Ok(message) => self.status.show(message, None),
                                 Err(error) => self.status.show_error(error),
@@ -3828,7 +3834,11 @@ impl eframe::App for WhimApp {
                         } else {
                             "   Tail (Follow File)"
                         };
-                        if ui.add_enabled(has_doc, egui::Button::new(tail_lbl)).clicked() {
+                        if ui
+                            .add_enabled(has_doc, egui::Button::new(tail_lbl))
+                            .on_hover_text("Follow appended data; editing is disabled while tailing")
+                            .clicked()
+                        {
                             let result = self
                                 .active_doc_mut()
                                 .map(|doc| doc.set_tail(!doc.tail))
@@ -3871,7 +3881,7 @@ impl eframe::App for WhimApp {
                     });
                     ui.menu_button("Settings", |ui| {
                         if ui
-                            .add(egui::Button::new("Markdown margins...").shortcut_text(settings_text))
+                            .add(egui::Button::new("Settings...").shortcut_text(settings_text))
                             .clicked()
                         {
                             self.show_settings = true;
@@ -3958,6 +3968,7 @@ impl eframe::App for WhimApp {
                                 )
                                 .frame(false),
                             )
+                            .on_hover_text("Restore the unsaved edits from the recovery journal")
                             .clicked()
                         {
                             recover = true;
@@ -3968,6 +3979,9 @@ impl eframe::App for WhimApp {
                                     RichText::new("Discard").size(12.0).color(theme::muted()),
                                 )
                                 .frame(false),
+                            )
+                            .on_hover_text(
+                                "Delete the recovery journal; unsaved edits will be lost",
                             )
                             .clicked()
                         {
@@ -4018,6 +4032,7 @@ impl eframe::App for WhimApp {
                                 )
                                 .frame(false),
                             )
+                            .on_hover_text("Open this file in the byte-level hex view")
                             .clicked()
                         {
                             switch_hex = true;
@@ -4030,6 +4045,7 @@ impl eframe::App for WhimApp {
                                     )
                                     .frame(false),
                                 )
+                                .on_hover_text("Dismiss this notice")
                                 .clicked()
                             {
                                 dismiss = true;
@@ -4076,6 +4092,9 @@ impl eframe::App for WhimApp {
                                 )
                                 .frame(false),
                             )
+                            .on_hover_text(
+                                "Reload from disk (asks before discarding unsaved edits)",
+                            )
                             .clicked()
                         {
                             banner_action = Some(0);
@@ -4089,6 +4108,7 @@ impl eframe::App for WhimApp {
                                 )
                                 .frame(false),
                             )
+                            .on_hover_text("Merge the disk changes while keeping your edits")
                             .clicked()
                         {
                             banner_action = Some(1);
@@ -4100,6 +4120,7 @@ impl eframe::App for WhimApp {
                                 )
                                 .frame(false),
                             )
+                            .on_hover_text("Ignore this change until the file changes again")
                             .clicked()
                         {
                             banner_action = Some(2);
@@ -4397,7 +4418,11 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.separator();
-                    if ui.button("Set as default").clicked() {
+                    if ui
+                        .button("Set as default")
+                        .on_hover_text("Prefer this encoding when detection has no signal")
+                        .clicked()
+                    {
                         def = Some(cur_enc);
                     }
                 });
