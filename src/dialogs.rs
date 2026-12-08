@@ -2,7 +2,7 @@
 
 pub use crate::copy::CopyTier;
 use crate::theme;
-use eframe::egui::{self, Align, Align2, Key, Layout, RichText, vec2};
+use eframe::egui::{self, Align, Align2, Layout, RichText, vec2};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
@@ -280,7 +280,8 @@ fn map_save_conflict_choice(idx: Option<usize>) -> SaveConflictChoice {
 }
 
 /// Renders the modal copy-size confirmation / over-cap dialog. Returns `Some(CopyResult)`
-/// when the user makes a choice or presses Esc.
+/// when the user clicks a button; Esc is claimed by the app before this renders, so the
+/// modal never competes for the key with the view under its scrim.
 pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<CopyResult> {
     if !dialog.open {
         return None;
@@ -297,11 +298,6 @@ pub fn confirm_copy_ui(ctx: &egui::Context, dialog: &mut CopyDialog) -> Option<C
         });
 
     let mut result = None;
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        dialog.open = false;
-        return Some(CopyResult::DontCopy);
-    }
-
     let body = dialog.body_text();
     let primary = dialog.primary_button_label();
     let over_cap = dialog.tier == CopyTier::OverCap;

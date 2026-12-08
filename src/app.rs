@@ -3630,6 +3630,21 @@ fn raise_window(ctx: &egui::Context, _frame: &eframe::Frame) {
 }
 
 impl WhimApp {
+    /// The copy-size modal sits above every view, so it takes Esc before them;
+    /// closing it also drops the clip operation it was asking about. Returns
+    /// whether this keystroke closed it.
+    fn claim_modal_escape(&mut self, ctx: &egui::Context) -> bool {
+        if !self.copy_dialog.shown() {
+            return false;
+        }
+        if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            return false;
+        }
+        self.copy_dialog.open = false;
+        self.pending_clip_op = None;
+        true
+    }
+
     /// The Esc priority chain (D-12): Go-to box > Settings > About > cancel
     /// Replace All > cancel search > close search panel > cancel save > cancel
     /// copy > cancel indexing. A first Esc while searching cancels but keeps the
@@ -4023,9 +4038,9 @@ impl eframe::App for WhimApp {
         }
 
         // Esc priority (D-12). A branch that acts takes the keystroke with it, so
-        // one press never dismisses two things. The copy-size modal owns Esc while
-        // it is up and reads the key itself.
-        if !self.copy_dialog.shown()
+        // one press never dismisses two things. The modal is top-most, so it gets
+        // first refusal on the key; the views under it never see a press it took.
+        if !self.claim_modal_escape(&ctx)
             && ctx.input(|i| i.key_pressed(Key::Escape))
             && self.dismiss_with_escape(&ctx)
         {
@@ -5611,6 +5626,43 @@ mod tests {
             assert!(Instant::now() < deadline, "{what} timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn the_copy_modal_takes_escape_and_drops_the_pending_clip() {
+        let mut app = test_app();
+        app.copy_dialog = CopyDialog::new(CopyTier::Confirm, "16.0 MB".into());
+        app.pending_clip_op = Some(PendingClipboardOp::Copy(CopyKind::Text));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let mut claimed = false;
+        let mut left_for_views = None;
+        let mut frame = ctx.run_ui(raw, |ui| {
+            claimed = app.claim_modal_escape(ui.ctx());
+            left_for_views = Some(ui.input(|i| i.key_pressed(egui::Key::Escape)));
+        });
+        frame.textures_delta.clear();
+
+        assert!(claimed, "the modal is up, so the press is its dismissal");
+        assert!(!app.copy_dialog.shown(), "Esc closes the modal");
+        assert!(
+            app.pending_clip_op.is_none(),
+            "and drops what it asked about"
+        );
+        assert_eq!(
+            left_for_views,
+            Some(false),
+            "a view under the scrim must not also act on this press"
+        );
     }
 
     #[test]
