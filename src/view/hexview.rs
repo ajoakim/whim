@@ -238,6 +238,12 @@ impl HexView {
         }
     }
 
+    /// Asks for keyboard focus again on the next frame. Used by the shell when a
+    /// modal hands the keyboard back to the editor.
+    pub fn request_focus(&mut self) {
+        self.focus_requested = false;
+    }
+
     pub fn reset(&mut self) {
         self.anchor = 0;
         self.sub_px = 0.0;

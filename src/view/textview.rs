@@ -436,6 +436,12 @@ impl TextView {
         self.reset_syntax();
     }
 
+    /// Asks for keyboard focus again on the next frame. Used by the shell when a
+    /// modal hands the keyboard back to the editor.
+    pub fn request_focus(&mut self) {
+        self.focus_requested = false;
+    }
+
     /// Sets the language used for viewport highlighting. Called by the app from
     /// the document path; changing it drops cached layouts and parser state.
     pub fn set_language_hint(&mut self, language: Option<&str>) {

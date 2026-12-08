@@ -307,6 +307,86 @@ struct SaveConflictPending {
     rx: Receiver<SaveConflictChoice>,
 }
 
+/// The Settings window's left-hand sections. View state only; not persisted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SettingsSection {
+    #[default]
+    General,
+    NewDocument,
+    Files,
+    Markdown,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::NewDocument,
+        Self::Files,
+        Self::Markdown,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::NewDocument => "New Document",
+            Self::Files => "Files",
+            Self::Markdown => "Markdown",
+        }
+    }
+}
+
+/// Values the Settings window stages before the app applies them. Editing a
+/// copy keeps every control from mutating the config it is drawing from.
+struct SettingsDraft {
+    theme: theme::ThemeMode,
+    ui_scale: u32,
+    encoding: Option<Encoding>,
+    new_eol: EolKind,
+    restore_session: bool,
+    recent_limit: u32,
+    markdown_h: u32,
+    markdown_v: u32,
+}
+
+impl SettingsDraft {
+    fn from_config(config: &Config) -> Self {
+        Self {
+            theme: config.theme,
+            ui_scale: config.ui_scale,
+            encoding: config.default_encoding(),
+            new_eol: config.new_eol,
+            restore_session: config.restore_session,
+            recent_limit: config.recent_limit,
+            markdown_h: config.markdown_margin_h,
+            markdown_v: config.markdown_margin_v,
+        }
+    }
+
+    /// Back to the shipped defaults. Recent files are history, not a
+    /// preference, so they are left alone.
+    fn restore_defaults(&mut self) {
+        *self = Self {
+            theme: theme::ThemeMode::default(),
+            ui_scale: crate::config::DEFAULT_UI_SCALE,
+            encoding: None,
+            new_eol: EolKind::Lf,
+            restore_session: true,
+            recent_limit: crate::config::MAX_RECENT_PATHS as u32,
+            markdown_h: DEFAULT_MARKDOWN_MARGIN_H,
+            markdown_v: DEFAULT_MARKDOWN_MARGIN_V,
+        };
+    }
+}
+
+/// One-shot requests collected while the Settings window lays out.
+#[derive(Default)]
+struct SettingsActions {
+    close: bool,
+    clear_recent: bool,
+    open_recent: Option<PathBuf>,
+    reveal_settings: bool,
+}
+
 pub struct WhimApp {
     tabs: Vec<Tab>,
     active: usize,
@@ -366,6 +446,11 @@ pub struct WhimApp {
     /// Persisted preferences, loaded at startup and updated by Settings.
     config: Config,
     show_settings: bool,
+    /// Active section of the Settings window.
+    settings_section: SettingsSection,
+    /// The stored interface scale still has to be handed to egui, which can
+    /// only use it once a frame has reported the native pixels-per-point.
+    ui_scale_dirty: bool,
     show_about: bool,
     /// Encoding dropdown open (status-bar encoding label clicked, ENC-02).
     encoding_menu_open: bool,
@@ -484,6 +569,8 @@ impl WhimApp {
             bench_frame_start: None,
             config: Config::default(),
             show_settings: false,
+            settings_section: SettingsSection::default(),
+            ui_scale_dirty: true,
             show_about: false,
             encoding_menu_open: false,
             eol_menu_open: false,
@@ -502,6 +589,9 @@ impl WhimApp {
     /// failed open still creates a tab with the normal error, so the user can see
     /// what happened.
     fn restore_session(&mut self, ctx: &egui::Context) {
+        if !self.config.restore_session {
+            return;
+        }
         let entries = self.config.session_tabs.clone();
         for entry in entries {
             let path = PathBuf::from(&entry.path);
@@ -713,6 +803,188 @@ impl WhimApp {
 
     fn active_doc_mut(&mut self) -> Option<&mut Doc> {
         self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
+    }
+
+    /// Writes preferences to disk when this process owns the user config, so
+    /// bench runs and tests never touch the real settings file.
+    fn persist_config(&mut self) {
+        if !self.persist_session {
+            return;
+        }
+        if let Err(error) = self.config.save() {
+            self.status
+                .show_error(format!("Could not save settings: {error}"));
+        }
+    }
+
+    /// The modal Settings window: a section list on the left, that section's
+    /// controls on the right and one footer. Everything is staged in a
+    /// [`SettingsDraft`] and applied here once the window has laid out.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        // Modal scrim: settings floats over the editor, and clicks cannot
+        // reach the tab strip or menu behind it.
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("settings_scrim"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, 0.0, theme::overlay_scrim());
+            });
+
+        let mut open = true;
+        let mut section = self.settings_section;
+        let mut draft = SettingsDraft::from_config(&self.config);
+        let mut actions = SettingsActions::default();
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .default_width(600.0)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_min_width(560.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(124.0);
+                        for item in SettingsSection::ALL {
+                            if ui.selectable_label(section == item, item.label()).clicked() {
+                                section = item;
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_min_width(400.0);
+                        ui.set_min_height(304.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings_body")
+                            .max_height(304.0)
+                            .show(ui, |ui| {
+                                ui.set_min_width(392.0);
+                                settings_body(
+                                    ui,
+                                    section,
+                                    &mut draft,
+                                    &self.config.recent_paths,
+                                    &mut actions,
+                                );
+                            });
+                    });
+                });
+                ui.add_space(6.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Restore defaults")
+                        .on_hover_text(
+                            "Reset appearance, editor, session and Markdown settings; recent files stay",
+                        )
+                        .clicked()
+                    {
+                        draft.restore_defaults();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            actions.close = true;
+                        }
+                    });
+                });
+            });
+
+        if draft.theme != theme::mode() {
+            self.set_theme(ctx, draft.theme);
+        }
+        let mut changed = false;
+        if draft.ui_scale != self.config.ui_scale {
+            self.config.ui_scale = draft.ui_scale;
+            self.ui_scale_dirty = true;
+            changed = true;
+        }
+        if draft.markdown_h != self.config.markdown_margin_h {
+            self.config.markdown_margin_h = draft.markdown_h;
+            changed = true;
+        }
+        if draft.markdown_v != self.config.markdown_margin_v {
+            self.config.markdown_margin_v = draft.markdown_v;
+            changed = true;
+        }
+        if draft.encoding != self.config.default_encoding() {
+            self.config.default_encoding = draft.encoding.map(|enc| enc.label().to_owned());
+            changed = true;
+        }
+        if draft.restore_session != self.config.restore_session {
+            self.config.restore_session = draft.restore_session;
+            changed = true;
+        }
+        if draft.new_eol != self.config.new_eol {
+            self.config.new_eol = draft.new_eol;
+            changed = true;
+        }
+        if draft.recent_limit != self.config.recent_limit {
+            self.config.recent_limit = draft.recent_limit;
+            self.config
+                .recent_paths
+                .truncate(self.config.recent_limit as usize);
+            changed = true;
+        }
+        if actions.clear_recent && !self.config.recent_paths.is_empty() {
+            self.config.recent_paths.clear();
+            changed = true;
+        }
+        if changed {
+            self.persist_config();
+        }
+        if actions.reveal_settings {
+            // Writing first means the file exists to select; on Linux the file
+            // manager opens its folder, which is the useful result anyway.
+            self.persist_config();
+            match crate::config::config_dir() {
+                Some(dir) => {
+                    if let Err(error) = reveal::reveal(&crate::config::config_path_in(&dir)) {
+                        self.status.show_error(error);
+                    }
+                }
+                None => self.status.show_error("Could not find the settings folder"),
+            }
+        }
+        if let Some(path) = actions.open_recent {
+            self.add_opening_tab(ctx, path);
+            open = false;
+        }
+        if actions.close {
+            open = false;
+        }
+        self.settings_section = section;
+        self.set_settings_open(ctx, open);
+    }
+
+    /// Opens or closes the modal Settings window, taking the keyboard with it.
+    ///
+    /// Settings owns the keyboard while it is up: opening it surrenders the
+    /// focused widget (normally the editor) so no keystroke can reach the
+    /// document behind the scrim, and closing it hands focus back to the
+    /// active view. The editors also honour `keys_blocked`, but that only stops
+    /// them reading input — egui's focus would otherwise stay on a widget the
+    /// dialog covers, leaving Tab, IME and caret painting pointing behind it.
+    fn set_settings_open(&mut self, ctx: &egui::Context, open: bool) {
+        if self.show_settings == open {
+            return;
+        }
+        self.show_settings = open;
+        if open {
+            if let Some(focused) = ctx.memory(|memory| memory.focused()) {
+                ctx.memory_mut(|memory| memory.surrender_focus(focused));
+            }
+            return;
+        }
+        if let Some(doc) = self.active_doc_mut() {
+            match doc.mode {
+                ViewMode::Text => doc.text_view.request_focus(),
+                ViewMode::Hex => doc.hex_view.request_focus(),
+            }
+        }
     }
 
     /// Switches the built-in appearance from a user control. The process mode is
@@ -1637,11 +1909,14 @@ impl WhimApp {
         let idx = (self.active + 1).min(self.tabs.len());
         let id = self.next_tab_id;
         self.next_tab_id = self.next_tab_id.wrapping_add(1);
+        // A new Untitled document starts with the configured line endings.
+        let mut doc = Doc::new_empty(self.open_gen);
+        doc.eol = self.config.new_eol;
         self.tabs.insert(
             idx,
             Tab {
                 id,
-                doc: Some(Doc::new_empty(self.open_gen)),
+                doc: Some(doc),
                 pending_open: None,
                 markdown_table_states: markdown::TableUiStates::default(),
                 search: SearchState::default(),
@@ -3065,6 +3340,192 @@ fn next_char_end(src: &dyn TextSource, off: u64) -> u64 {
     (off + 1).min(len)
 }
 
+/// Paints one Settings section. Split from the window so a headless test can
+/// render every section: egui windows are not painted by the test harness.
+fn settings_body(
+    ui: &mut egui::Ui,
+    section: SettingsSection,
+    draft: &mut SettingsDraft,
+    recents: &[String],
+    actions: &mut SettingsActions,
+) {
+    match section {
+        SettingsSection::General => {
+            ui.heading("Theme");
+            hint(ui, "Appearance for the editor, panels and menus.");
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut draft.theme, theme::ThemeMode::Dark, "Dark");
+                ui.radio_value(&mut draft.theme, theme::ThemeMode::Light, "Light");
+            });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Interface scale");
+            hint(ui, "Scales text, spacing and both editor views together.");
+            ui.add_space(4.0);
+            ui.add(
+                egui::Slider::new(
+                    &mut draft.ui_scale,
+                    crate::config::MIN_UI_SCALE..=crate::config::MAX_UI_SCALE,
+                )
+                .step_by(5.0)
+                .suffix("%"),
+            );
+        }
+        SettingsSection::NewDocument => {
+            ui.heading("New document");
+            hint(
+                ui,
+                "Defaults for File > New and Ctrl+T. Opening a file still detects its own encoding.",
+            );
+            ui.add_space(4.0);
+            ui.label("Encoding");
+            hint(
+                ui,
+                "Used when detection has no clear signal; a BOM or valid UTF-8 still wins.",
+            );
+            ui.add_space(4.0);
+            let selected = draft.encoding.map_or("Auto-detect", Encoding::label);
+            egui::ComboBox::from_id_salt("settings_encoding")
+                .selected_text(selected)
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut draft.encoding, None, "Auto-detect");
+                    for enc in Encoding::ALL {
+                        ui.selectable_value(&mut draft.encoding, Some(enc), enc.label());
+                    }
+                });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Line endings");
+            hint(ui, "Written for an Untitled document when it is saved.");
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.radio_value(&mut draft.new_eol, EolKind::Lf, "Unix (LF)");
+                ui.radio_value(&mut draft.new_eol, EolKind::Crlf, "Windows (CRLF)");
+                ui.radio_value(&mut draft.new_eol, EolKind::Cr, "Classic Mac (CR)");
+            });
+        }
+        SettingsSection::Files => {
+            ui.heading("Session");
+            ui.checkbox(
+                &mut draft.restore_session,
+                "Reopen the last session's tabs on startup",
+            );
+            hint(
+                ui,
+                "Only file-backed tabs are remembered; Untitled tabs never are.",
+            );
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Recent files");
+            hint(
+                ui,
+                "Click an entry to open it; only paths are stored, never content.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Keep");
+                ui.add(
+                    egui::DragValue::new(&mut draft.recent_limit)
+                        .range(0..=crate::config::MAX_RECENT_PATHS as u32)
+                        .speed(1)
+                        .suffix(" files"),
+                )
+                .on_hover_text("0 turns the recent-files list off");
+            });
+            if recents.is_empty() {
+                hint(ui, "No recent files yet.");
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_recent")
+                    .max_height(112.0)
+                    .show(ui, |ui| {
+                        for recent in recents {
+                            let path = std::path::Path::new(recent);
+                            let name = open::display_name(path);
+                            let exists = path.is_file();
+                            if ui
+                                .add_enabled(exists, egui::Button::new(name).frame(false))
+                                .on_hover_text(path.display().to_string())
+                                .on_disabled_hover_text("The file is no longer on disk")
+                                .clicked()
+                            {
+                                actions.open_recent = Some(path.to_path_buf());
+                            }
+                        }
+                    });
+                if ui.button("Clear recent files").clicked() {
+                    actions.clear_recent = true;
+                }
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Settings file");
+            match crate::config::config_dir().map(|dir| crate::config::config_path_in(&dir)) {
+                Some(path) => {
+                    let shown = path.display().to_string();
+                    ui.label(
+                        RichText::new(truncate_middle(&shown, 48))
+                            .monospace()
+                            .size(11.0)
+                            .color(theme::muted()),
+                    )
+                    .on_hover_text(shown);
+                    if ui
+                        .button("Show in file manager")
+                        .on_hover_text(
+                            "Reveal config.json; preferences, recents and the session live there",
+                        )
+                        .clicked()
+                    {
+                        actions.reveal_settings = true;
+                    }
+                }
+                None => hint(ui, "No settings directory could be found on this system."),
+            }
+        }
+        SettingsSection::Markdown => {
+            ui.heading("Markdown preview");
+            hint(ui, "Margins around rendered Markdown, in logical pixels.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label("Horizontal margin");
+                ui.add(
+                    egui::DragValue::new(&mut draft.markdown_h)
+                        .range(0..=MAX_MARKDOWN_MARGIN)
+                        .speed(1)
+                        .suffix(" px"),
+                );
+            });
+            ui.add(
+                egui::Slider::new(&mut draft.markdown_h, 0..=MAX_MARKDOWN_MARGIN).show_value(false),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Vertical margin");
+                ui.add(
+                    egui::DragValue::new(&mut draft.markdown_v)
+                        .range(0..=MAX_MARKDOWN_MARGIN)
+                        .speed(1)
+                        .suffix(" px"),
+                );
+            });
+            ui.add(
+                egui::Slider::new(&mut draft.markdown_v, 0..=MAX_MARKDOWN_MARGIN).show_value(false),
+            );
+        }
+    }
+}
+
+/// One-line muted explanation under a Settings heading.
+fn hint(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(theme::muted()));
+}
+
 fn truncate_middle(name: &str, max_chars: usize) -> String {
     let count = name.chars().count();
     if count <= max_chars || max_chars < 5 {
@@ -3123,6 +3584,14 @@ impl eframe::App for WhimApp {
             self.bench_frame_start = Some(Instant::now());
         }
         self.clock.on_frame(&ctx);
+        // The interface scale is owned by Settings. egui can only apply it after
+        // a frame has reported the native pixels-per-point, so the stored value
+        // is handed over once, and again whenever the setting changes.
+        if self.ui_scale_dirty {
+            self.ui_scale_dirty = false;
+            ctx.set_zoom_factor(self.config.ui_scale as f32 / 100.0);
+            ctx.request_repaint();
+        }
         if self.bench_pending_finish {
             self.bench_finish();
         }
@@ -3291,7 +3760,7 @@ impl eframe::App for WhimApp {
         let settings_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
 
         if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&settings_sc)) {
-            self.show_settings = true;
+            self.set_settings_open(&ctx, true);
         }
         // Settings is modal: commands behind it are disabled until it closes.
         if !self.show_settings {
@@ -3445,7 +3914,7 @@ impl eframe::App for WhimApp {
             if self.goto_visible {
                 self.goto_visible = false;
             } else if self.show_settings {
-                self.show_settings = false;
+                self.set_settings_open(&ctx, false);
             } else if self.show_about {
                 self.show_about = false;
             } else if self.active_tab().is_some_and(|tab| {
@@ -4960,127 +5429,10 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Settings dialog. Margins update the preview immediately and are
-        // persisted as they change.
+        // Settings (Ctrl+, or the Settings menu). Modal: it owns Esc and the
+        // other commands stay disabled while it is open.
         if self.show_settings {
-            // Modal scrim: settings floats over the editor, and clicks cannot
-            // reach the tab strip or menu behind it.
-            let screen = ctx.content_rect();
-            egui::Area::new(egui::Id::unique("settings_scrim"))
-                .order(egui::Order::Middle)
-                .fixed_pos(screen.min)
-                .show(&ctx, |ui| {
-                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                    ui.painter().rect_filled(rect, 0.0, theme::overlay_scrim());
-                });
-            let mut open = true;
-            let mut horizontal = self.config.markdown_margin_h;
-            let mut vertical = self.config.markdown_margin_v;
-            let mut changed = false;
-            let mut close = false;
-            let mut theme_choice = theme::mode();
-            let mut theme_changed = false;
-            egui::Window::new("Settings")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(360.0)
-                .order(egui::Order::Foreground)
-                .show(&ctx, |ui| {
-                    ui.heading("Appearance");
-                    ui.label(
-                        RichText::new("Theme for the editor, panels and menus.")
-                            .size(12.0)
-                            .color(theme::muted()),
-                    );
-                    ui.horizontal(|ui| {
-                        theme_changed |= ui
-                            .radio_value(&mut theme_choice, theme::ThemeMode::Dark, "Dark")
-                            .changed();
-                        theme_changed |= ui
-                            .radio_value(&mut theme_choice, theme::ThemeMode::Light, "Light")
-                            .changed();
-                    });
-                    ui.add_space(4.0);
-                    ui.separator();
-                    ui.add_space(4.0);
-                    ui.heading("Markdown preview");
-                    ui.label(
-                        RichText::new("Margins around rendered Markdown, in logical pixels.")
-                            .size(12.0)
-                            .color(theme::muted()),
-                    );
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Horizontal margin");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut horizontal)
-                                    .range(0..=MAX_MARKDOWN_MARGIN)
-                                    .speed(1)
-                                    .suffix(" px"),
-                            )
-                            .changed();
-                    });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut horizontal, 0..=MAX_MARKDOWN_MARGIN)
-                                .show_value(false),
-                        )
-                        .changed();
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Vertical margin");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut vertical)
-                                    .range(0..=MAX_MARKDOWN_MARGIN)
-                                    .speed(1)
-                                    .suffix(" px"),
-                            )
-                            .changed();
-                    });
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut vertical, 0..=MAX_MARKDOWN_MARGIN)
-                                .show_value(false),
-                        )
-                        .changed();
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new("Changes save automatically.")
-                            .size(11.0)
-                            .color(theme::muted()),
-                    );
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        if ui.button("Restore defaults").clicked() {
-                            horizontal = DEFAULT_MARKDOWN_MARGIN_H;
-                            vertical = DEFAULT_MARKDOWN_MARGIN_V;
-                            changed = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if close {
-                open = false;
-            }
-            if theme_changed {
-                self.set_theme(&ctx, theme_choice);
-            }
-            if changed {
-                self.config.markdown_margin_h = horizontal;
-                self.config.markdown_margin_v = vertical;
-                // Persist immediately so quitting with the dialog still open
-                // cannot lose a margin change.
-                if let Err(e) = self.config.save() {
-                    self.status
-                        .show_error(format!("Could not save settings: {e}"));
-                }
-            }
-            self.show_settings = open;
+            self.settings_window(&ctx);
         }
 
         // About dialog.
@@ -5393,6 +5745,240 @@ mod tests {
         app.capture_session();
         assert_eq!(app.config.session_tabs[0].caret, 5);
         assert_eq!(app.config.session_tabs[0].scroll, 4);
+    }
+
+    /// Paints one Settings section into a plain panel: the headless harness
+    /// does not paint egui windows, so the sections are tested directly.
+    fn settings_body_texts(
+        ctx: &egui::Context,
+        section: SettingsSection,
+        draft: &mut SettingsDraft,
+        recents: &[String],
+    ) -> Vec<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 520.0),
+            )),
+            ..Default::default()
+        };
+        let mut actions = SettingsActions::default();
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                settings_body(ui, section, draft, recents, &mut actions);
+            });
+        });
+        let painted = strip_painted(&output)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(!actions.close, "the section body never closes the window");
+        painted
+    }
+
+    #[test]
+    fn settings_sections_show_their_own_controls() {
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft::from_config(&Config::default());
+
+        let general = settings_body_texts(&ctx, SettingsSection::General, &mut draft, &[]);
+        assert!(
+            general.iter().any(|text| text == "Interface scale"),
+            "{general:?}"
+        );
+        assert!(!general.iter().any(|text| text == "Horizontal margin"));
+
+        let new_document = settings_body_texts(&ctx, SettingsSection::NewDocument, &mut draft, &[]);
+        assert!(
+            new_document.iter().any(|text| text == "Auto-detect")
+                && new_document.iter().any(|text| text == "Windows (CRLF)"),
+            "{new_document:?}"
+        );
+
+        let files = settings_body_texts(&ctx, SettingsSection::Files, &mut draft, &[]);
+        assert!(
+            files
+                .iter()
+                .any(|text| text == "Reopen the last session's tabs on startup"),
+            "{files:?}"
+        );
+        assert!(
+            files.iter().any(|text| text == "No recent files yet."),
+            "{files:?}"
+        );
+
+        let markdown = settings_body_texts(&ctx, SettingsSection::Markdown, &mut draft, &[]);
+        assert!(
+            markdown.iter().any(|text| text == "Horizontal margin"),
+            "{markdown:?}"
+        );
+    }
+
+    #[test]
+    fn settings_draft_restores_defaults_but_keeps_recent_files() {
+        let config = Config {
+            theme: theme::ThemeMode::Light,
+            ui_scale: 125,
+            default_encoding: Some(Encoding::ShiftJis.label().to_owned()),
+            new_eol: EolKind::Crlf,
+            restore_session: false,
+            recent_limit: 3,
+            markdown_margin_h: 80,
+            markdown_margin_v: 70,
+            recent_paths: vec!["a.txt".to_owned()],
+            ..Config::default()
+        };
+        let mut draft = SettingsDraft::from_config(&config);
+        draft.restore_defaults();
+
+        assert_eq!(draft.theme, theme::ThemeMode::Dark);
+        assert_eq!(draft.ui_scale, crate::config::DEFAULT_UI_SCALE);
+        assert_eq!(draft.encoding, None);
+        assert_eq!(draft.new_eol, EolKind::Lf);
+        assert!(draft.restore_session);
+        assert_eq!(draft.recent_limit, crate::config::MAX_RECENT_PATHS as u32);
+        assert_eq!(draft.markdown_h, DEFAULT_MARKDOWN_MARGIN_H);
+        assert_eq!(draft.markdown_v, DEFAULT_MARKDOWN_MARGIN_V);
+        assert_eq!(config.recent_paths, vec!["a.txt".to_owned()]);
+    }
+
+    #[test]
+    fn new_documents_take_the_configured_line_endings() {
+        let mut app = test_app();
+        app.add_tab();
+        assert_eq!(
+            app.tabs[0].doc.as_ref().expect("new doc").eol,
+            EolKind::Lf,
+            "the default stays Unix"
+        );
+
+        app.config.new_eol = EolKind::Crlf;
+        app.add_tab();
+        assert_eq!(
+            app.tabs[1].doc.as_ref().expect("new doc").eol,
+            EolKind::Crlf,
+            "a new Untitled document uses the setting"
+        );
+    }
+
+    #[test]
+    fn settings_owns_the_keyboard_and_hands_it_back() {
+        let mut app = test_app();
+        app.add_tab();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let doc_len = |app: &WhimApp| app.tabs[0].doc.as_ref().expect("doc").len();
+
+        // The first frame asks the editor for focus, the second one has it.
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.0, Vec::new());
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.1, Vec::new());
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.2,
+            vec![egui::Event::Text("a".into())],
+        );
+        assert_eq!(doc_len(&app), 1, "typing reaches the focused editor");
+
+        // Ctrl+, opens Settings; the editor must not keep the keyboard.
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.3,
+            vec![egui::Event::Key {
+                key: Key::Comma,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert!(app.show_settings, "Ctrl+, opens Settings");
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_none(),
+            "no widget keeps focus behind the dialog"
+        );
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.4,
+            vec![egui::Event::Text("b".into())],
+        );
+        assert_eq!(doc_len(&app), 1, "typing behind the dialog edits nothing");
+
+        // Esc closes it and the editor takes the keyboard again.
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.5,
+            vec![egui::Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.show_settings, "Esc closes Settings");
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.6, Vec::new());
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.7,
+            vec![egui::Event::Text("c".into())],
+        );
+        assert_eq!(
+            doc_len(&app),
+            2,
+            "the editor types again once Settings closes"
+        );
+    }
+
+    #[test]
+    fn settings_interface_scale_zooms_the_ui() {
+        let mut app = test_app();
+        app.config.ui_scale = 125;
+        app.ui_scale_dirty = true;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.0, Vec::new());
+        assert!(!app.ui_scale_dirty, "the stored scale is applied once");
+
+        // egui only takes a new zoom factor into the following pass.
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.1, Vec::new());
+        assert!(
+            (ctx.zoom_factor() - 1.25).abs() < 0.01,
+            "interface scale applied: {}",
+            ctx.zoom_factor()
+        );
+    }
+
+    #[test]
+    fn session_restore_honours_the_settings_toggle() {
+        let dir = TempDir::new();
+        let path = dir.file("session.txt", b"one\ntwo\n");
+        let mut app = test_app();
+        app.config.session_tabs = vec![SessionTab {
+            path: path.to_str().unwrap().to_owned(),
+            scroll: 0,
+            caret: 0,
+        }];
+        let ctx = egui::Context::default();
+
+        app.config.restore_session = false;
+        app.restore_session(&ctx);
+        assert!(app.tabs.is_empty(), "the toggle keeps the session closed");
+
+        app.config.restore_session = true;
+        app.restore_session(&ctx);
+        assert_eq!(app.tabs.len(), 1, "the toggle opens the remembered tab");
     }
 
     struct BlockingIndexSource {
