@@ -1408,6 +1408,7 @@ fn render_code_block(
 /// Appends `text[start..end]` in `color`, split at the Find runs so matches get
 /// a tint behind them. Used by fenced code blocks, where one layout job is
 /// built from syntax spans instead of rich-text labels.
+#[cfg(feature = "syntax")]
 fn append_tinted(
     job: &mut LayoutJob,
     text: &str,
