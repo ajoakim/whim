@@ -4299,11 +4299,7 @@ impl eframe::App for WhimApp {
                                 )
                             })
                             .unwrap_or((true, true, false, false, false, false, false));
-                        let wrap_lbl = if wrap_on {
-                            "\u{2713} Word wrap"
-                        } else {
-                            "   Word wrap"
-                        };
+                        let wrap_lbl = checked_label(wrap_on, "Word wrap");
                         if ui
                             .add_enabled(
                                 has_doc && !hex_on && !md_on && !table_on,
@@ -4316,11 +4312,7 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
-                        let ln_lbl = if ln_on {
-                            "\u{2713} Line numbers"
-                        } else {
-                            "   Line numbers"
-                        };
+                        let ln_lbl = checked_label(ln_on, "Line numbers");
                         if ui
                             .add_enabled(
                                 has_doc && !hex_on && !md_on && !table_on,
@@ -4333,11 +4325,7 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
-                        let md_lbl = if md_on {
-                            "\u{2713} Rendered Markdown"
-                        } else {
-                            "   Rendered Markdown"
-                        };
+                        let md_lbl = checked_label(md_on, "Rendered Markdown");
                         let md_resp = ui.add_enabled(
                             has_doc && !hex_on && is_md && !self.copy_dialog.shown(),
                             egui::Button::new(md_lbl).shortcut_text(markdown_text),
@@ -4351,11 +4339,7 @@ impl eframe::App for WhimApp {
                             self.toggle_markdown_active();
                             ui.close();
                         }
-                        let table_lbl = if table_on {
-                            "\u{2713} Rendered Table"
-                        } else {
-                            "   Rendered Table"
-                        };
+                        let table_lbl = checked_label(table_on, "Rendered Table");
                         let is_parquet = self.active_doc().is_some_and(|doc| doc.is_parquet());
                         let table_resp = ui.add_enabled(
                             has_doc
@@ -4382,11 +4366,7 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
-                        let hex_lbl = if hex_on {
-                            "\u{2713} Hex view"
-                        } else {
-                            "   Hex view"
-                        };
+                        let hex_lbl = checked_label(hex_on, "Hex view");
                         if ui
                             .add_enabled(
                                 has_doc,
@@ -4400,11 +4380,7 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         let tail_on = self.active_doc().is_some_and(|doc| doc.tail);
-                        let tail_lbl = if tail_on {
-                            "\u{2713} Tail (Follow File)"
-                        } else {
-                            "   Tail (Follow File)"
-                        };
+                        let tail_lbl = checked_label(tail_on, "Tail (Follow File)");
                         if ui
                             .add_enabled(has_doc, egui::Button::new(tail_lbl))
                             .on_hover_text("Follow appended data; editing is disabled while tailing")
@@ -4612,7 +4588,10 @@ impl eframe::App for WhimApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("\u{2715}").size(12.0).color(theme::muted()),
+                                        RichText::new("\u{2715}")
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(theme::muted()),
                                     )
                                     .frame(false),
                                 )
@@ -5561,6 +5540,28 @@ impl eframe::App for WhimApp {
             self.show_about = open;
         }
     }
+}
+
+/// A menu entry whose checked marker comes from the monospace font.
+///
+/// The bundled proportional font has no check mark, so `"\u{2713} Word wrap"` drew the
+/// empty box that stands in for a glyph no font has. JetBrains Mono, which the
+/// `bundled-mono` feature supplies, does have it; the label text stays proportional.
+fn checked_label(checked: bool, label: &str) -> egui::WidgetText {
+    use egui::Color32;
+    use egui::text::{LayoutJob, TextFormat};
+    let mut job = LayoutJob::default();
+    job.append(
+        if checked { "\u{2713} " } else { "  " },
+        0.0,
+        TextFormat::simple(egui::FontId::monospace(14.0), Color32::PLACEHOLDER),
+    );
+    job.append(
+        label,
+        0.0,
+        TextFormat::simple(egui::FontId::proportional(14.0), Color32::PLACEHOLDER),
+    );
+    job.into()
 }
 
 impl Drop for WhimApp {

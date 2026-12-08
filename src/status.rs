@@ -334,7 +334,10 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
             if let Some(search_lbl) = cx.search_text {
                 if cx.search_cancel
                     && ui
-                        .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
+                        .add(
+                            egui::Button::new(small("\u{2715}", theme::muted()).monospace())
+                                .frame(false),
+                        )
                         .on_hover_text("Cancel search (Esc)")
                         .clicked()
                 {
@@ -345,7 +348,10 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
             }
             if let Some(saving_lbl) = cx.saving_text {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
+                    .add(
+                        egui::Button::new(small("\u{2715}", theme::muted()).monospace())
+                            .frame(false),
+                    )
                     .on_hover_text("Cancel save (Esc)")
                     .clicked()
                 {
@@ -354,7 +360,10 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 ui.label(small(saving_lbl, theme::muted()));
             } else if let Some(pct) = cx.indexing_pct {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
+                    .add(
+                        egui::Button::new(small("\u{2715}", theme::muted()).monospace())
+                            .frame(false),
+                    )
                     .on_hover_text("Cancel indexing (Esc)")
                     .clicked()
                 {
@@ -368,7 +377,10 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                 ui.label(small(indexing_text(pct), theme::muted()));
             } else if let Some(copy_lbl) = cx.copying_text {
                 if ui
-                    .add(egui::Button::new(small("\u{2715}", theme::muted())).frame(false))
+                    .add(
+                        egui::Button::new(small("\u{2715}", theme::muted()).monospace())
+                            .frame(false),
+                    )
                     .on_hover_text("Cancel copy (Esc)")
                     .clicked()
                 {

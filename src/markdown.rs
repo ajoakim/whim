@@ -626,7 +626,7 @@ impl Builder {
             }
             Event::TaskListMarker(checked) => {
                 self.ensure_inline_target();
-                self.push_text(if checked { "\u{2611} " } else { "\u{2610} " });
+                self.push_text(if checked { "[x] " } else { "[ ] " });
             }
             Event::FootnoteReference(name) => {
                 self.ensure_inline_target();
@@ -1270,7 +1270,7 @@ fn render_block_quoted(
     if block.quote > 0 {
         ui.horizontal(|ui| {
             ui.add_space(block.quote as f32 * 14.0);
-            ui.label(RichText::new("\u{2502}").color(theme::muted()));
+            ui.label(RichText::new("\u{2502}").monospace().color(theme::muted()));
             ui.vertical(|ui| {
                 render_block_body(
                     ui,

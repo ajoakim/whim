@@ -462,3 +462,67 @@ mod tests {
         assert!(contrast_ratio(p.destructive, p.dominant) >= 4.5);
     }
 }
+
+#[cfg(test)]
+mod glyph_tests {
+    use super::*;
+
+    /// Every non-ASCII character the UI paints, with the family it is painted in.
+    ///
+    /// The bundled fonts are `Ubuntu-Light` (proportional), Hack (monospace),
+    /// JetBrains Mono (monospace, `bundled-mono`) and epaint's five special emoji.
+    /// `NotoEmoji` and the full emoji font only come with the `monochrome_emoji_fonts`
+    /// feature, which this crate does not enable. A character in none of them is drawn
+    /// as an empty box, which is what the search panel's arrows, every check mark and
+    /// the blockquote bar did while they asked the proportional family for glyphs only
+    /// the monospace fonts have.
+    const UI_GLYPHS: &[(FontFamily, char)] = &[
+        (FontFamily::Monospace, '\u{25b2}'),    // search: previous match
+        (FontFamily::Monospace, '\u{25bc}'),    // search: next match
+        (FontFamily::Monospace, '\u{2715}'),    // close and cancel buttons
+        (FontFamily::Monospace, '\u{2713}'),    // View menu check marks
+        (FontFamily::Monospace, '\u{2502}'),    // rendered blockquote bar
+        (FontFamily::Proportional, '\u{2014}'), // em dash in labels
+        (FontFamily::Proportional, '\u{2026}'), // ellipsis
+        (FontFamily::Proportional, '\u{00b7}'), // middle dot
+        (FontFamily::Proportional, '\u{2022}'), // bullet
+        (FontFamily::Proportional, '\u{00d7}'), // line-number overflow marker
+    ];
+
+    fn frame(ctx: &egui::Context, mut check: impl FnMut(&mut egui::Ui)) {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 200.0),
+                )),
+                ..Default::default()
+            },
+            |ui| check(ui),
+        );
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn ui_glyphs_have_a_bundled_font() {
+        let ctx = egui::Context::default();
+        // The stack the app installs, bundled monospace and all: the monospace glyphs
+        // below live in JetBrains Mono, which is what `bundled-mono` adds.
+        apply(&ctx);
+        frame(&ctx, |_| {}); // builds the font stacks
+
+        let mut missing = Vec::new();
+        frame(&ctx, |ui| {
+            for (family, ch) in UI_GLYPHS {
+                let font_id = FontId::new(12.0, family.clone());
+                if !ui.ctx().fonts_mut(|fonts| fonts.has_glyph(&font_id, *ch)) {
+                    missing.push(*ch);
+                }
+            }
+        });
+        assert!(
+            missing.is_empty(),
+            "no bundled font has these UI glyphs: {missing:?}"
+        );
+    }
+}

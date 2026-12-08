@@ -506,14 +506,14 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
             action = SearchAction::ToggleRegex;
         }
         if ui
-            .add(egui::Button::new(RichText::new("\u{25b2}").size(12.0)).frame(false))
+            .add(egui::Button::new(RichText::new("\u{25b2}").monospace().size(12.0)).frame(false))
             .on_hover_text("Previous match (Shift+F3)")
             .clicked()
         {
             action = SearchAction::FindPrev;
         }
         if ui
-            .add(egui::Button::new(RichText::new("\u{25bc}").size(12.0)).frame(false))
+            .add(egui::Button::new(RichText::new("\u{25bc}").monospace().size(12.0)).frame(false))
             .on_hover_text("Next match (F3)")
             .clicked()
         {
@@ -522,8 +522,13 @@ pub fn show(ui: &mut egui::Ui, ctx: &SearchPanelCtx<'_>, state: &mut SearchState
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui
                 .add(
-                    egui::Button::new(RichText::new("\u{2715}").size(12.0).color(theme::muted()))
-                        .frame(false),
+                    egui::Button::new(
+                        RichText::new("\u{2715}")
+                            .monospace()
+                            .size(12.0)
+                            .color(theme::muted()),
+                    )
+                    .frame(false),
                 )
                 .on_hover_text("Close find (Esc)")
                 .clicked()
