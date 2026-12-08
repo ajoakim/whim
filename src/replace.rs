@@ -14,6 +14,7 @@
 use crate::encoding::Encoding;
 use crate::search::{self, CompiledQuery, ScanConfig, SearchMatch};
 use crate::source::{SourceError, TextSource};
+use crate::undo::UndoEntry;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -25,13 +26,28 @@ use std::time::{Duration, Instant};
 const PROGRESS_CHUNKS: u32 = 16;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Hard cap on the spans one Replace All plan retains.
+/// Memory budget for one Replace All: the plan plus the undo group that
+/// applying it creates.
 ///
-/// A zero-width pattern (`^`, `\b`, `$`, `a*`) matches once per position or
-/// line, so without a bound Replace All over a huge file could try to retain
-/// millions of spans and exhaust memory. The scan stops at the window boundary
-/// after the first match beyond this cap, so the work is bounded too.
-pub const MAX_PLAN_SPANS: usize = 200_000;
+/// A match count alone is the wrong bound. It rejects a legitimate bulk replace
+/// (cleaning a large CSV) where every match is tiny, while a handful of large
+/// replacements can exhaust memory long before the count is reached. Charging
+/// what the transaction actually retains — span structures, replacement bytes
+/// (kept once in the plan and once in the undo entry), and the removed bytes
+/// undo must restore — keeps the peak near this number instead of several
+/// times it. At the charge below this allows roughly 860,000 empty or one-byte
+/// replacements, or about 125 one-megabyte ones.
+pub const MAX_REPLACE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Bytes charged per span before its byte payloads.
+///
+/// `ReplaceSpan` is charged 3x because during `Vec` growth the old and new
+/// arrays coexist, so a span can occupy three structs' worth at the peak.
+/// `UndoEntry` is collected into a `Vec` with an exact capacity, so it is
+/// charged once. The 64 bytes cover the temporary span-order vector and
+/// per-allocation headers.
+const SPAN_OVERHEAD_BYTES: usize =
+    std::mem::size_of::<ReplaceSpan>() * 3 + std::mem::size_of::<UndoEntry>() + 64;
 
 /// One replacement at exact file byte offsets.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -197,13 +213,11 @@ pub fn build_replace_plan(
         config,
         cancel,
         progress,
-        MAX_PLAN_SPANS,
+        MAX_REPLACE_BYTES,
     )
 }
 
-/// [`build_replace_plan`] with an explicit span cap. The scanner stops storing
-/// at the cap and reports `truncated`; that flag is the single signal for a plan
-/// that is too large to apply. Tests use small caps.
+/// [`build_replace_plan`] with an explicit byte budget. Tests use small budgets.
 #[allow(clippy::too_many_arguments)]
 fn build_replace_plan_limited(
     source: &dyn TextSource,
@@ -214,7 +228,7 @@ fn build_replace_plan_limited(
     config: ScanConfig,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64, u64),
-    max_spans: usize,
+    max_bytes: usize,
 ) -> Result<ReplacePlan, ReplaceError> {
     let config = ScanConfig {
         has_bom: config.has_bom || has_bom,
@@ -222,6 +236,8 @@ fn build_replace_plan_limited(
     };
     let mut spans: Vec<ReplaceSpan> = Vec::new();
     let mut encode_error: Option<String> = None;
+    let mut plan_bytes = 0usize;
+    let mut over_budget = false;
 
     let outcome = {
         let mut on_match = |matched: SearchMatch, text: &str| {
@@ -230,19 +246,31 @@ fn build_replace_plan_limited(
             }
             let expanded = query.expand_replacement(text, replacement);
             match encode_replacement(encoding, &expanded) {
-                Ok(bytes) => spans.push(ReplaceSpan {
-                    range: matched.start..matched.end,
-                    bytes,
-                }),
+                Ok(bytes) => {
+                    // The plan keeps the replacement, and applying it keeps a
+                    // second copy plus the removed bytes in the undo entry.
+                    let removed = usize::try_from(matched.end.saturating_sub(matched.start))
+                        .unwrap_or(usize::MAX);
+                    let cost = SPAN_OVERHEAD_BYTES
+                        .saturating_add(removed)
+                        .saturating_add(bytes.len().saturating_mul(2));
+                    if plan_bytes.saturating_add(cost) > max_bytes {
+                        // A plan over budget can never be applied, so stop
+                        // reading the file instead of building the rest of it.
+                        over_budget = true;
+                        cancel.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    plan_bytes += cost;
+                    spans.push(ReplaceSpan {
+                        range: matched.start..matched.end,
+                        bytes,
+                    });
+                }
                 Err(message) => encode_error = Some(message),
             }
         };
-        let mut on_progress = |scanned: u64, total: u64, matches: u64, truncated: bool| {
-            if truncated {
-                // A truncated plan can never be applied, so stop reading the
-                // file instead of counting matches nobody can use.
-                cancel.store(true, Ordering::Relaxed);
-            }
+        let mut on_progress = |scanned: u64, total: u64, matches: u64, _truncated: bool| {
             progress(scanned, total, matches);
         };
         search::scan_with_progress(
@@ -250,16 +278,19 @@ fn build_replace_plan_limited(
             encoding,
             query,
             config,
-            max_spans,
+            // The byte budget, not a match count, bounds the plan; the scan
+            // stops at the next window boundary once the budget is exceeded.
+            usize::MAX,
             cancel,
             &mut on_match,
             &mut on_progress,
         )?
     };
 
-    if outcome.truncated {
+    if over_budget {
         return Err(ReplaceError::Scan(format!(
-            "too many matches to replace safely: more than {max_spans} matches \u{2014} narrow the search or use Replace"
+            "too many matches to replace safely: the plan would exceed the {} MiB replace-all memory budget \u{2014} narrow the search or use Replace",
+            max_bytes / (1024 * 1024)
         )));
     }
     if cancel.load(Ordering::Relaxed) || outcome.cancelled {
@@ -447,7 +478,7 @@ mod tests {
         query: &CompiledQuery,
         replacement: &str,
         cancel: &AtomicBool,
-        max_spans: usize,
+        max_bytes: usize,
     ) -> Result<ReplacePlan, ReplaceError> {
         build_replace_plan_limited(
             source,
@@ -458,7 +489,7 @@ mod tests {
             ScanConfig::default(),
             cancel,
             &mut |_, _, _| {},
-            max_spans,
+            max_bytes,
         )
     }
 
@@ -673,54 +704,70 @@ mod tests {
     }
 
     #[test]
-    fn replace_plan_allows_exactly_the_span_limit() {
-        let source = MemSource::new(vec!["a"; 8].join("\n").into_bytes());
+    fn replace_plan_allows_exactly_the_byte_budget() {
+        // Two spans whose charge (overhead, one removed byte, and the one-byte
+        // replacement kept twice) is exactly the budget.
+        let cost = SPAN_OVERHEAD_BYTES + 1 + 2;
+        let source = MemSource::new(b"a a".to_vec());
         let cancel = AtomicBool::new(false);
-        let plan = build_limited(&source, &query("(?m)^", true), "> ", &cancel, 8).unwrap();
-        assert_eq!(plan.spans.len(), 8);
+        let plan = build_limited(&source, &query("a", false), "x", &cancel, 2 * cost)
+            .expect("a plan exactly at the budget is allowed");
+        assert_eq!(plan.spans.len(), 2);
         assert!(!cancel.load(Ordering::Relaxed));
     }
 
     #[test]
-    fn zero_width_replace_over_the_span_limit_is_rejected() {
-        // Nine line starts with a cap of eight: the old plan would have retained
-        // every span and kept scanning; now the ninth match aborts the plan.
-        let source = MemSource::new(vec!["a"; 9].join("\n").into_bytes());
+    fn replace_plan_over_the_byte_budget_is_rejected() {
+        // The same charge, but a third match would push the plan past it.
+        let source = MemSource::new(b"a a a".to_vec());
         let cancel = AtomicBool::new(false);
-        let result = build_limited(&source, &query("(?m)^", true), "> ", &cancel, 8);
+        let result = build_limited(
+            &source,
+            &query("a", false),
+            "x",
+            &cancel,
+            2 * (SPAN_OVERHEAD_BYTES + 1 + 2),
+        );
         match result {
             Err(ReplaceError::Scan(message)) => {
                 assert!(message.contains("too many matches"), "{message}");
-                assert!(message.contains('8'), "{message}");
+                assert!(message.contains("budget"), "{message}");
             }
-            other => panic!("expected a too-many-matches error, got {other:?}"),
+            other => panic!("expected an over-budget error, got {other:?}"),
         }
         assert!(
             cancel.load(Ordering::Relaxed),
-            "the scan must be stopped at the cap, not run to the end"
+            "the scan must be stopped at the budget, not run to the end"
         );
     }
 
     #[test]
-    fn production_span_cap_stops_replace_all_of_every_line_start() {
-        // `(?m)^` on this fixture matches 200,001 times: one past the production
-        // cap. Without the bound this would retain a span per line.
-        let source = MemSource::new("a\n".repeat(MAX_PLAN_SPANS).into_bytes());
-        let result = build(
+    fn bulk_replace_above_the_old_count_cap_is_allowed() {
+        // 250,000 one-byte deletions exceed the old 200,000-span count cap and
+        // still fit the byte budget, so CSV-style cleanup is not rejected.
+        let source = MemSource::new(b"a ".repeat(250_000));
+        let plan = build(
             &source,
             Encoding::Utf8,
             false,
-            &query("(?m)^", true),
+            &query("a", false),
             "",
             ScanConfig::default(),
+        )
+        .expect("a large but memory-cheap plan is allowed");
+        assert_eq!(plan.spans.len(), 250_000);
+    }
+
+    #[test]
+    fn production_budget_is_bounded_and_covers_the_transaction() {
+        assert_eq!(MAX_REPLACE_BYTES, 256 * 1024 * 1024);
+        // The per-span charge must cover the plan's 3x growth peak, the undo
+        // entry, and the 64 bytes of temporaries it was derived from.
+        let structs = std::mem::size_of::<ReplaceSpan>() * 3 + std::mem::size_of::<UndoEntry>();
+        assert!(
+            structs + 64 <= SPAN_OVERHEAD_BYTES,
+            "span charge no longer covers plan + undo structures"
         );
-        match result {
-            Err(ReplaceError::Scan(message)) => {
-                assert!(message.contains("too many matches"), "{message}");
-                assert!(message.contains(&MAX_PLAN_SPANS.to_string()), "{message}");
-            }
-            other => panic!("expected a too-many-matches error, got {other:?}"),
-        }
     }
 
     #[test]
