@@ -4328,6 +4328,162 @@ mod tests {
         WhimApp::bare(StartupClock::new(Instant::now(), false), false)
     }
 
+    fn doc_bytes(doc: &Doc) -> Vec<u8> {
+        read_clamped(&doc.buffer, 0, doc.len() as usize).expect("read whole doc")
+    }
+
+    /// Opens `bytes` as a real file-backed tab and switches it to the hex view.
+    fn hex_file_tab(dir: &TempDir, name: &str, bytes: &[u8]) -> (WhimApp, std::path::PathBuf) {
+        let path = dir.file(name, bytes);
+        let mut app = test_app();
+        app.add_tab();
+        let opened = open_blocking(&path).expect("open fixture");
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        doc.mode = ViewMode::Hex;
+        app.tabs[0].doc = Some(doc);
+        (app, path)
+    }
+
+    /// Runs worker messages the way `update` does until `done` holds.
+    fn pump_workers(
+        app: &mut WhimApp,
+        ctx: &egui::Context,
+        what: &str,
+        done: impl Fn(&WhimApp) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            ctx.begin_pass(egui::RawInput::default());
+            app.drain_workers(ctx);
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            if done(app) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{what} timed out");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Saves the active tab and waits for the production save worker to finish.
+    fn save_active(app: &mut WhimApp, ctx: &egui::Context) {
+        app.trigger_save(ctx);
+        pump_workers(app, ctx, "save", |app| {
+            app.active_doc().is_some_and(|doc| doc.save_job.is_none())
+        });
+        assert!(
+            !app.active_doc().expect("tab doc").is_dirty(),
+            "a finished save leaves the document clean"
+        );
+    }
+
+    fn reopened_bytes(path: &std::path::Path, len: usize) -> Vec<u8> {
+        let opened = open_blocking(path).expect("reopen saved file");
+        assert_eq!(opened.len, len as u64, "reopened length");
+        let mut bytes = vec![0u8; len];
+        opened
+            .source
+            .read_range(0, &mut bytes)
+            .expect("read reopened file");
+        bytes
+    }
+
+    #[test]
+    fn hex_paste_inserts_then_survives_save_reopen_and_undo_redo() {
+        let dir = TempDir::new();
+        let original = b"0123456789abcdef".to_vec();
+        let (mut app, path) = hex_file_tab(&dir, "hex-paste.bin", &original);
+        let ctx = egui::Context::default();
+
+        // A bare caret means insert-at-offset, not overwrite: the file grows.
+        app.active_doc_mut().expect("tab doc").sel = Selection::caret(4);
+        app.trigger_paste("4D 5A".to_owned());
+
+        let inserted = b"0123MZ456789abcdef".to_vec();
+        {
+            let doc = app.active_doc().expect("tab doc");
+            assert_eq!(doc.len(), inserted.len() as u64, "paste inserts bytes");
+            assert_eq!(doc_bytes(doc), inserted);
+        }
+
+        // Undo restores the old length; redo re-applies the insertion.
+        app.active_doc_mut().expect("tab doc").undo();
+        assert_eq!(doc_bytes(app.active_doc().expect("tab doc")), original);
+        app.active_doc_mut().expect("tab doc").redo();
+        assert_eq!(doc_bytes(app.active_doc().expect("tab doc")), inserted);
+
+        // The inserted bytes go through the real save path and come back intact.
+        save_active(&mut app, &ctx);
+        assert_eq!(std::fs::read(&path).expect("read saved file"), inserted);
+        assert_eq!(reopened_bytes(&path, inserted.len()), inserted);
+    }
+
+    #[test]
+    fn hex_paste_invalid_utf8_survives_save_and_reopen() {
+        let dir = TempDir::new();
+        let original = b"0123456789abcdef".to_vec();
+        let (mut app, path) = hex_file_tab(&dir, "hex-invalid-utf8.bin", &original);
+        let ctx = egui::Context::default();
+
+        {
+            let doc = app.active_doc_mut().expect("tab doc");
+            assert_eq!(doc.encoding, crate::encoding::Encoding::Utf8);
+            doc.sel = Selection::caret(4);
+        }
+        // 0xFF is never valid UTF-8 (unlike 0xDE 0xAD, which is a legal
+        // two-byte sequence), so this genuinely leaves the UTF-8 codec behind.
+        app.trigger_paste("FF FE".to_owned());
+        let expected = b"0123\xFF\xFE456789abcdef".to_vec();
+        assert!(
+            std::str::from_utf8(&expected).is_err(),
+            "fixture must stay invalid UTF-8"
+        );
+        {
+            let doc = app.active_doc().expect("tab doc");
+            assert_eq!(doc.len(), expected.len() as u64);
+            assert_eq!(doc_bytes(doc), expected);
+        }
+
+        // Save writes the bytes verbatim instead of re-encoding them, and a
+        // reopen sees exactly the same bytes.
+        save_active(&mut app, &ctx);
+        assert_eq!(std::fs::read(&path).expect("read saved file"), expected);
+        assert_eq!(reopened_bytes(&path, expected.len()), expected);
+    }
+
+    #[test]
+    fn hex_cut_deletes_then_survives_save_reopen_and_undo_redo() {
+        let dir = TempDir::new();
+        let original = b"0123456789abcdef".to_vec();
+        let (mut app, path) = hex_file_tab(&dir, "hex-cut.bin", &original);
+        let ctx = egui::Context::default();
+
+        // Cut copies the selected bytes as hex text, then deletes them once the
+        // copy worker reports Done; the shorter buffer proves both happened.
+        app.active_doc_mut().expect("tab doc").sel = Selection { anchor: 4, head: 8 };
+        app.trigger_cut(&ctx);
+        pump_workers(&mut app, &ctx, "cut", |app| {
+            app.active_doc().is_some_and(|doc| doc.copy_job.is_none())
+        });
+
+        let cut = b"012389abcdef".to_vec();
+        {
+            let doc = app.active_doc().expect("tab doc");
+            assert_eq!(doc.len(), cut.len() as u64, "cut deletes bytes");
+            assert_eq!(doc_bytes(doc), cut);
+        }
+
+        app.active_doc_mut().expect("tab doc").undo();
+        assert_eq!(doc_bytes(app.active_doc().expect("tab doc")), original);
+        app.active_doc_mut().expect("tab doc").redo();
+        assert_eq!(doc_bytes(app.active_doc().expect("tab doc")), cut);
+
+        save_active(&mut app, &ctx);
+        assert_eq!(std::fs::read(&path).expect("read saved file"), cut);
+        assert_eq!(reopened_bytes(&path, cut.len()), cut);
+    }
+
     #[test]
     fn session_restore_applies_scroll_and_caret() {
         let dir = TempDir::new();
