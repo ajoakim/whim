@@ -28,7 +28,7 @@ use crate::status::{self, Status, StatusCtx, copy_size_text};
 use crate::table;
 use crate::theme;
 use crate::undo::EditOrigin;
-use crate::view::hexview::HexEditIntent;
+use crate::view::hexview::{self, HexEditIntent};
 use crate::view::searchpanel::{self, SearchAction, SearchPanelCtx, SearchState};
 use crate::view::textview::{TextEditIntent, TextViewCtx};
 use eframe::egui::{
@@ -45,8 +45,13 @@ const NOTICE_TTL: Duration = Duration::from_secs(6);
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
     Copy(CopyKind),
-    Cut(std::ops::Range<u64>),
+    Cut {
+        range: std::ops::Range<u64>,
+        kind: CopyKind,
+    },
     Paste(String),
+    /// Bytes parsed from a hex clipboard, applied with the same edit path as text.
+    PasteBytes(Vec<u8>),
 }
 
 /// A file open in flight on a background worker (05-02): the result must carry the
@@ -1463,6 +1468,23 @@ impl WhimApp {
         ));
     }
 
+    /// Clipboard/selection enablement shared by the Edit menu and the editor's
+    /// context menu, so the two cannot drift: copy, cut, paste, select all.
+    fn clipboard_actions(&self) -> (bool, bool, bool, bool) {
+        self.active_doc()
+            .map(|doc| {
+                let editable = !doc.showing_rendered() && !doc.frozen;
+                let has_selection = !doc.sel.is_empty();
+                (
+                    editable && has_selection,
+                    editable && has_selection && !doc.tail,
+                    editable && !doc.tail,
+                    editable,
+                )
+            })
+            .unwrap_or((false, false, false, false))
+    }
+
     fn trigger_copy(&mut self, ctx: &egui::Context) {
         let Some(doc) = self.active_doc() else {
             return;
@@ -1493,32 +1515,75 @@ impl WhimApp {
         let Some(doc) = self.active_doc() else {
             return;
         };
-        if doc.mode != ViewMode::Text || doc.showing_rendered() || doc.sel.is_empty() || doc.frozen
-        {
+        if doc.showing_rendered() || doc.sel.is_empty() || doc.frozen || doc.tail {
             return;
         }
+        let kind = match doc.mode {
+            ViewMode::Text => CopyKind::Text,
+            ViewMode::Hex => CopyKind::Hex,
+        };
         let range = doc.sel.range();
         let bytes = range.end - range.start;
-        match copy::tier(CopyKind::Text, bytes) {
-            CopyTier::Immediate => self.start_copy(ctx, CopyKind::Text, Some(range)),
+        let out = copy::output_size(kind, bytes);
+        match copy::tier(kind, bytes) {
+            CopyTier::Immediate => self.start_copy(ctx, kind, Some(range)),
             CopyTier::Confirm => {
-                self.pending_clip_op = Some(PendingClipboardOp::Cut(range));
-                self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(bytes));
+                self.pending_clip_op = Some(PendingClipboardOp::Cut { range, kind });
+                self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(out));
             }
             CopyTier::OverCap => {
                 self.pending_clip_op = None;
-                self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(bytes));
+                self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(out));
             }
         }
     }
 
+    /// Reads the OS clipboard for a menu-initiated paste, then reuses the same
+    /// path as Ctrl+V. A menu click produces no egui paste event, so the event
+    /// path cannot be used here.
+    fn paste_from_clipboard(&mut self) {
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+            Ok(text) => self.trigger_paste(text),
+            Err(_) => self.status.show("Clipboard has no text", Some(NOTICE_TTL)),
+        }
+    }
+
     fn trigger_paste(&mut self, text: String) {
+        let Some((mode, tail, frozen, rendered)) = self
+            .active_doc()
+            .map(|doc| (doc.mode, doc.tail, doc.frozen, doc.showing_rendered()))
+        else {
+            return;
+        };
+        if rendered || frozen || tail || text.is_empty() {
+            return;
+        }
+        if mode == ViewMode::Hex {
+            // Hex mode pastes bytes, so the clipboard must be an even run of hex
+            // pairs (the same text Ctrl+C writes). Anything else is refused rather
+            // than guessed at.
+            let Some(bytes) = hexview::parse_hex_bytes(&text) else {
+                self.status
+                    .show("Clipboard has no hex bytes to paste", Some(NOTICE_TTL));
+                return;
+            };
+            let out = bytes.len() as u64;
+            match copy::tier(CopyKind::Text, out) {
+                CopyTier::Immediate => self.apply_hex_paste(bytes),
+                CopyTier::Confirm => {
+                    self.pending_clip_op = Some(PendingClipboardOp::PasteBytes(bytes));
+                    self.copy_dialog = CopyDialog::new(CopyTier::Confirm, copy_size_text(out));
+                }
+                CopyTier::OverCap => {
+                    self.pending_clip_op = None;
+                    self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(out));
+                }
+            }
+            return;
+        }
         let Some(doc) = self.active_doc_mut() else {
             return;
         };
-        if doc.mode != ViewMode::Text || doc.showing_rendered() || doc.frozen || text.is_empty() {
-            return;
-        }
         let bytes = text.len() as u64;
         match copy::tier(CopyKind::Text, bytes) {
             CopyTier::Immediate => {
@@ -1540,6 +1605,34 @@ impl WhimApp {
             CopyTier::OverCap => {
                 self.pending_clip_op = None;
                 self.copy_dialog = CopyDialog::new(CopyTier::OverCap, copy_size_text(bytes));
+            }
+        }
+    }
+
+    /// Hex paste inserts: a non-empty selection is replaced, and with a bare
+    /// caret the bytes are inserted and everything after them shifts. Typed
+    /// nibble/ASCII entry stays overwrite-only. Both go through the normal edit
+    /// path, so a paste is one undo entry like a text paste.
+    fn apply_hex_paste(&mut self, bytes: Vec<u8>) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        let range = doc.sel.range();
+        let inserts = range.is_empty();
+        let at = range.start;
+        let count = bytes.len();
+        if let Err(e) = doc.apply_edit(range, &bytes, EditOrigin::Hex, false) {
+            doc.frozen = true;
+            self.status.show_error(e.to_string());
+        } else {
+            doc.hex_view.cancel_pending_nibble();
+            if inserts {
+                // An insert moves every following offset, so say so instead of
+                // leaving it to be discovered.
+                self.status.show(
+                    format!("Inserted {count} bytes at 0x{at:08X}; offsets below shifted"),
+                    Some(NOTICE_TTL),
+                );
             }
         }
     }
@@ -1881,6 +1974,11 @@ impl WhimApp {
                             Ok(text) => {
                                 ctx.copy_text(text);
                                 if let Some(r) = cut_range {
+                                    let origin = if doc.mode == ViewMode::Hex {
+                                        EditOrigin::Hex
+                                    } else {
+                                        EditOrigin::Text
+                                    };
                                     if doc.showing_rendered() {
                                         if is_active {
                                             self.status.show(
@@ -1888,13 +1986,13 @@ impl WhimApp {
                                                 Some(NOTICE_TTL),
                                             );
                                         }
-                                    } else if let Err(e) =
-                                        doc.apply_edit(r, &[], EditOrigin::Text, false)
-                                    {
+                                    } else if let Err(e) = doc.apply_edit(r, &[], origin, false) {
                                         doc.frozen = true;
                                         if is_active {
                                             self.status.show_error(e.to_string());
                                         }
+                                    } else {
+                                        doc.hex_view.cancel_pending_nibble();
                                     }
                                 }
                             }
@@ -2511,6 +2609,17 @@ impl eframe::App for WhimApp {
                     {
                         self.trigger_cut(&ctx);
                     }
+                    // The text view consumes Ctrl+V itself as a paste event; the
+                    // hex view has no such event, so it reads the clipboard here.
+                    if !table_view
+                        && !markdown_view
+                        && self
+                            .active_doc()
+                            .is_some_and(|doc| doc.mode == ViewMode::Hex)
+                        && ui.input_mut(|i| i.consume_shortcut(&paste_sc))
+                    {
+                        self.paste_from_clipboard();
+                    }
                 }
             }
         }
@@ -2705,26 +2814,20 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         ui.separator();
-                        let (can_undo, can_redo, can_copy, can_cut, can_select_all) = self
+                        let (can_copy, can_cut, can_paste, can_select_all) =
+                            self.clipboard_actions();
+                        let (can_undo, can_redo) = self
                             .active_doc()
                             .map(|d| {
-                                let read_only = d.showing_rendered();
                                 // Markdown tables are source-backed and undoable even
                                 // though the surrounding text remains read-only.
                                 let can_undo_text = !d.showing_table();
                                 (
                                     d.undo.can_undo() && !d.frozen && can_undo_text && !d.tail,
                                     d.undo.can_redo() && !d.frozen && can_undo_text && !d.tail,
-                                    !d.sel.is_empty() && !d.frozen && !read_only,
-                                    d.mode == ViewMode::Text
-                                        && !d.sel.is_empty()
-                                        && !d.frozen
-                                        && !read_only
-                                        && !d.tail,
-                                    !d.frozen && !read_only,
                                 )
                             })
-                            .unwrap_or((false, false, false, false, false));
+                            .unwrap_or((false, false));
                         if ui
                             .add_enabled(
                                 can_undo,
@@ -2780,11 +2883,16 @@ impl eframe::App for WhimApp {
                             self.trigger_copy(&ctx);
                             ui.close();
                         }
-                        ui.add_enabled(
-                            false,
-                            egui::Button::new("Paste").shortcut_text(paste_text_sc),
-                        )
-                        .on_disabled_hover_text("Use Ctrl+V / Cmd+V in the editor");
+                        if ui
+                            .add_enabled(
+                                can_paste,
+                                egui::Button::new("Paste").shortcut_text(paste_text_sc),
+                            )
+                            .clicked()
+                        {
+                            self.paste_from_clipboard();
+                            ui.close();
+                        }
                         ui.separator();
                         if ui
                             .add_enabled(
@@ -3644,6 +3752,7 @@ impl eframe::App for WhimApp {
         let mut view_error: Option<String> = None;
         let mut font_notice: Option<&'static str> = None;
         let mut text_painted = false;
+        let mut editor_response: Option<egui::Response> = None;
         let mut text_edits: Vec<TextEditIntent> = Vec::new();
         let mut hex_edits: Vec<HexEditIntent> = Vec::new();
         let mut table_action: Option<markdown::TableAction> = None;
@@ -3746,6 +3855,7 @@ impl eframe::App for WhimApp {
                                     font_notice = Some(n);
                                 }
                                 text_edits = out.edits;
+                                editor_response = Some(out.response);
                             }
                         }
                         ViewMode::Hex => {
@@ -3754,12 +3864,12 @@ impl eframe::App for WhimApp {
                             let buf = &doc.buffer;
                             let mask_fn =
                                 |start: u64, count: usize| buf.modified_mask(start, count);
-                            let _ = doc.hex_view.show_with_modified(
+                            editor_response = Some(doc.hex_view.show_with_modified(
                                 ui,
                                 buf,
                                 &mut doc.sel,
                                 Some(&mask_fn),
-                            );
+                            ));
                             if let Some(err) = doc.hex_view.last_error.take() {
                                 view_error = Some(err.to_string());
                             }
@@ -3784,6 +3894,57 @@ impl eframe::App for WhimApp {
                     });
                 }
             });
+
+        // Standard editor context menu. It reuses the same clipboard, selection
+        // and undo paths as the shortcuts and the Edit menu.
+        if let Some(response) = editor_response {
+            let cut_text = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::X));
+            let copy_text = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::C));
+            let paste_text =
+                ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::V));
+            let select_all_text =
+                ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::A));
+            response.context_menu(|ui| {
+                let (can_copy, can_cut, can_paste, can_select_all) = self.clipboard_actions();
+                if ui
+                    .add_enabled(can_cut, egui::Button::new("Cut").shortcut_text(cut_text))
+                    .clicked()
+                {
+                    self.trigger_cut(&ctx);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(can_copy, egui::Button::new("Copy").shortcut_text(copy_text))
+                    .clicked()
+                {
+                    self.trigger_copy(&ctx);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        can_paste,
+                        egui::Button::new("Paste").shortcut_text(paste_text),
+                    )
+                    .clicked()
+                {
+                    self.paste_from_clipboard();
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        can_select_all,
+                        egui::Button::new("Select All").shortcut_text(select_all_text),
+                    )
+                    .clicked()
+                {
+                    if let Some(doc) = self.active_doc_mut() {
+                        doc.sel = Selection::select_all(doc.len());
+                    }
+                    ui.close();
+                }
+            });
+        }
 
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.markdown_table_states = table_states;
@@ -3988,9 +4149,9 @@ impl eframe::App for WhimApp {
             {
                 match op {
                     PendingClipboardOp::Copy(kind) => self.start_copy(&ctx, kind, None),
-                    PendingClipboardOp::Cut(range) => {
+                    PendingClipboardOp::Cut { range, kind } => {
                         if !self.active_doc().is_some_and(|doc| doc.showing_rendered()) {
-                            self.start_copy(&ctx, CopyKind::Text, Some(range));
+                            self.start_copy(&ctx, kind, Some(range));
                         }
                     }
                     PendingClipboardOp::Paste(text) => {
@@ -4015,6 +4176,7 @@ impl eframe::App for WhimApp {
                             }
                         }
                     }
+                    PendingClipboardOp::PasteBytes(bytes) => self.apply_hex_paste(bytes),
                 }
             }
         }

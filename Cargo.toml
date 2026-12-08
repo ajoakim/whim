@@ -23,6 +23,7 @@ syntax = ["dep:syntect"]                                 # Plan 1 size seam; Pla
 accesskit = ["eframe/accesskit"]   # NOT default; measurement-only (plan 05 records the size delta)
 
 [dependencies]
+arboard = "3.7"
 bytes = { version = "1", optional = true }
 chardetng = "1"
 eframe = { version = "0.37.0", default-features = false, features = ["default_fonts", "x11", "wayland", "clipboard"] }

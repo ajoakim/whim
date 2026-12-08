@@ -39,7 +39,7 @@ fastnotes/                       # Project root (Cargo workspace; package `whim`
 
 **`src/view/`:**
 - Purpose: custom virtualized painting for content and shared scrollbar helpers.
-- Contains: `textview.rs` (real-line layout, wrap, gutter, selection, caret, IME, edit intents), `hexview.rs` (16-byte rows, nibble entry), `scrollbar.rs` (vertical/horizontal), `snap.rs` (HiDPI pixel snapping), `mod.rs`.
+- Contains: `textview.rs` (real-line layout, wrap, gutter, selection, caret, IME, edit intents), `hexview.rs` (adaptive row width, nibble entry, hex clipboard parse), `scrollbar.rs` (vertical/horizontal), `snap.rs` (HiDPI pixel snapping), `mod.rs`.
 - Key files: `src/view/textview.rs`, `src/view/hexview.rs`.
 
 **`tests/`:**

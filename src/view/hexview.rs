@@ -1,4 +1,4 @@
-//! Read-only hex view: virtualized 16-byte rows with offset, hex and ASCII columns,
+//! Hex view: virtualized rows with offset, hex and ASCII columns, an adaptive row width,
 //! cell-arithmetic hit testing, selection painting and byte-preserving switch (HEX-01, HEX-03, D-09).
 
 use crate::copy::{CopyKind, hex_text};
@@ -11,7 +11,10 @@ use crate::view::scrollbar::{self, Axis, HBAR_H, VBAR_W};
 use crate::view::snap;
 use eframe::egui::{self, Align2, FontId, Key, Rect, Sense, Stroke, pos2, vec2};
 
-pub const BYTES_PER_ROW: u64 = 16;
+/// Narrowest row; rows grow in this step so offsets stay 16-byte aligned.
+pub const MIN_BYTES_PER_ROW: u64 = 16;
+/// Widest row the view grows to on very wide windows.
+pub const MAX_BYTES_PER_ROW: usize = 256;
 const LEFT_PAD: f32 = 16.0;
 const OFFSET_HEX_GAP: f32 = 16.0;
 const GROUP_GAP: f32 = 24.0;
@@ -22,47 +25,80 @@ const RIGHT_PAD: f32 = 16.0;
 #[derive(Clone, Copy, Debug)]
 pub struct HexColumns {
     pub cell_w: f32,
+    pub bytes_per_row: usize,
     pub offset_x: f32,
-    pub hex_g0_x: f32,
-    pub hex_g1_x: f32,
+    pub hex_x: f32,
     pub sep_x: f32,
     pub ascii_x: f32,
     pub total_w: f32,
+    group_gap: f32,
+    ascii_gap: f32,
 }
 
 impl HexColumns {
-    pub fn compute(origin_x: f32, cell_w: f32) -> Self {
+    pub fn compute(origin_x: f32, cell_w: f32, bytes_per_row: usize) -> Self {
         let cell_w = cell_w.max(1.0);
-        let offset_x = origin_x + LEFT_PAD;
-        let offset_w = 16.0 * cell_w;
-        let hex_g0_x = offset_x + offset_w + OFFSET_HEX_GAP;
-        // Each group of 8 bytes: 8 * 2 hex digits + 7 single-cell spaces = 23 cells.
-        let group_w = 23.0 * cell_w;
-        let hex_g1_x = hex_g0_x + group_w + GROUP_GAP;
-        let sep_x = hex_g1_x + group_w + HEX_ASCII_GAP;
-        let ascii_x = sep_x + 1.0 + ASCII_LEFT_PAD;
-        let total_w = (ascii_x - origin_x) + 16.0 * cell_w + RIGHT_PAD;
-        Self {
+        let bytes_per_row = bytes_per_row.max(8);
+        let mut cols = Self {
             cell_w,
-            offset_x,
-            hex_g0_x,
-            hex_g1_x,
-            sep_x,
-            ascii_x,
-            total_w,
-        }
+            bytes_per_row,
+            offset_x: origin_x + LEFT_PAD,
+            hex_x: origin_x + LEFT_PAD + 16.0 * cell_w + OFFSET_HEX_GAP,
+            sep_x: 0.0,
+            ascii_x: 0.0,
+            total_w: 0.0,
+            group_gap: GROUP_GAP,
+            ascii_gap: HEX_ASCII_GAP,
+        };
+        cols.relayout();
+        cols
     }
 
-    /// X start of byte `col` (`0..16`) in the hex column.
+    /// Widens the inter-group and hex/ASCII gaps so the row spans `target_w`.
+    /// The dump keeps its columns; only the spacing between them grows.
+    pub fn stretch_to(&mut self, target_w: f32) {
+        let extra = target_w - self.total_w;
+        let gaps = self.groups() as f32;
+        if extra <= 0.0 || gaps <= 0.0 {
+            return;
+        }
+        let add = extra / gaps;
+        self.group_gap += add;
+        self.ascii_gap += add;
+        self.relayout();
+    }
+
+    fn groups(&self) -> usize {
+        self.bytes_per_row.div_ceil(8).max(1)
+    }
+
+    /// Each group of 8 bytes: 8 * 2 hex digits + 7 single-cell spaces = 23 cells.
+    fn group_w(&self) -> f32 {
+        23.0 * self.cell_w
+    }
+
+    fn relayout(&mut self) {
+        let groups = self.groups();
+        let hex_w =
+            groups as f32 * self.group_w() + groups.saturating_sub(1) as f32 * self.group_gap;
+        self.sep_x = self.hex_x + hex_w + self.ascii_gap;
+        self.ascii_x = self.sep_x + 1.0 + ASCII_LEFT_PAD;
+        let origin_x = self.offset_x - LEFT_PAD;
+        self.total_w =
+            (self.ascii_x - origin_x) + self.bytes_per_row as f32 * self.cell_w + RIGHT_PAD;
+    }
+
+    /// X start of hex group `group` (8 bytes each).
+    pub fn group_x(&self, group: usize) -> f32 {
+        self.hex_x + group as f32 * (self.group_w() + self.group_gap)
+    }
+
+    /// X start of byte `col` in the hex column.
     pub fn hex_byte_x(&self, col: usize) -> f32 {
-        if col < 8 {
-            self.hex_g0_x + (col as f32) * 3.0 * self.cell_w
-        } else {
-            self.hex_g1_x + ((col - 8) as f32) * 3.0 * self.cell_w
-        }
+        self.group_x(col / 8) + (col % 8) as f32 * 3.0 * self.cell_w
     }
 
-    /// X start of byte `col` (`0..16`) in the ASCII column.
+    /// X start of byte `col` in the ASCII column.
     pub fn ascii_byte_x(&self, col: usize) -> f32 {
         self.ascii_x + (col as f32) * self.cell_w
     }
@@ -76,12 +112,13 @@ impl HexColumns {
         let col = if x >= self.ascii_x {
             let c = ((x - self.ascii_x) / self.cell_w).floor() as isize;
             c.clamp(0, max_col as isize) as usize
-        } else if x >= self.hex_g1_x - GROUP_GAP * 0.5 {
-            let c = ((x - self.hex_g1_x) / (3.0 * self.cell_w)).floor() as isize;
-            (8 + c.clamp(0, 7)) as usize
-        } else if x >= self.hex_g0_x {
-            let c = ((x - self.hex_g0_x) / (3.0 * self.cell_w)).floor() as isize;
-            c.clamp(0, 7) as usize
+        } else if x >= self.hex_x {
+            let stride = self.group_w() + self.group_gap;
+            let rel = x - self.hex_x;
+            let group = ((rel / stride).floor() as usize).min(self.groups() - 1);
+            let within = rel - group as f32 * stride;
+            let c = (within / (3.0 * self.cell_w)).floor() as isize;
+            group * 8 + c.clamp(0, 7) as usize
         } else {
             0
         };
@@ -89,29 +126,51 @@ impl HexColumns {
     }
 }
 
-/// Formats a 16-byte (or shorter) hex row into `(offset_16_hex, group0, group1, ascii_chars)`.
-pub fn format_hex_row(row_start: u64, bytes: &[u8]) -> (String, String, String, Vec<(char, bool)>) {
-    let offset = format!("{row_start:016X}");
-    let g0_len = bytes.len().min(8);
-    let mut g0 = String::with_capacity(23);
-    hex_text(&bytes[..g0_len], false, &mut g0);
-    let mut g1 = String::with_capacity(23);
-    if bytes.len() > 8 {
-        hex_text(&bytes[8..bytes.len().min(16)], false, &mut g1);
-    }
-    let mut ascii = Vec::with_capacity(bytes.len().min(16));
-    for &b in bytes.iter().take(16) {
-        if (0x20..=0x7E).contains(&b) {
-            ascii.push((b as char, false));
+/// Largest 16-byte-multiple row that still fits `content_w`.
+pub fn choose_bytes_per_row(content_w: f32, cell_w: f32) -> usize {
+    let step = MIN_BYTES_PER_ROW as usize;
+    let mut best = step;
+    let mut bpr = step;
+    while bpr <= MAX_BYTES_PER_ROW {
+        if HexColumns::compute(0.0, cell_w, bpr).total_w <= content_w {
+            best = bpr;
         } else {
-            ascii.push((NON_PRINTABLE, true));
+            break;
         }
+        bpr += step;
     }
-    (offset, g0, g1, ascii)
+    best
 }
 
-pub fn align_row(off: u64) -> u64 {
-    off & !15
+/// Parses clipboard hex text ("DE AD BE EF", "deadbeef", "0xDE,0xAD") into bytes.
+/// Returns `None` when the text is not an even run of hex pairs.
+pub fn parse_hex_bytes(text: &str) -> Option<Vec<u8>> {
+    let mut digits = String::with_capacity(text.len());
+    for token in text.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
+        let token = token
+            .strip_prefix("0x")
+            .or_else(|| token.strip_prefix("0X"))
+            .unwrap_or(token);
+        if token.is_empty() {
+            continue;
+        }
+        if !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        digits.push_str(token);
+    }
+    if digits.is_empty() || !digits.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..digits.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&digits[i..i + 2], 16).ok())
+        .collect()
+}
+
+pub fn align_row(off: u64, bytes_per_row: u64) -> u64 {
+    let bpr = bytes_per_row.max(1);
+    off - off % bpr
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +198,7 @@ pub struct HexView {
     sub_px: f32,
     hscroll_px: f32,
     max_row_w: f32,
+    bytes_per_row: usize,
     scroll_epoch: u64,
     focus_requested: bool,
     last_good_anchor: u64,
@@ -164,6 +224,7 @@ impl HexView {
             sub_px: 0.0,
             hscroll_px: 0.0,
             max_row_w: 0.0,
+            bytes_per_row: MIN_BYTES_PER_ROW as usize,
             scroll_epoch: 0,
             focus_requested: false,
             last_good_anchor: 0,
@@ -182,6 +243,7 @@ impl HexView {
         self.sub_px = 0.0;
         self.hscroll_px = 0.0;
         self.max_row_w = 0.0;
+        self.bytes_per_row = MIN_BYTES_PER_ROW as usize;
         self.focus_requested = false;
         self.last_good_anchor = 0;
         self.last_good_bytes.clear();
@@ -238,8 +300,7 @@ impl HexView {
 
     /// Position-preserving switch from text view -> hex view (D-09).
     pub fn set_top_from_text(&mut self, text_top: u64) {
-        self.anchor = align_row(text_top);
-        debug_assert_eq!(self.anchor % 16, 0);
+        self.anchor = align_row(text_top, self.bytes_per_row as u64);
         self.sub_px = 0.0;
     }
 
@@ -257,10 +318,9 @@ impl HexView {
         scroll::segment_start(src, self.anchor.min(len - 1))
     }
 
-    /// Jumps to `off` aligned down to a 16-byte row boundary; returns the snapped offset.
+    /// Jumps to `off` aligned down to the current row boundary; returns the snapped offset.
     pub fn jump_to(&mut self, off: u64) -> u64 {
-        self.anchor = align_row(off);
-        debug_assert_eq!(self.anchor % 16, 0);
+        self.anchor = align_row(off, self.bytes_per_row as u64);
         self.sub_px = 0.0;
         self.anchor
     }
@@ -282,8 +342,8 @@ impl HexView {
         if len == 0 {
             self.anchor = 0;
         } else {
-            let max_row = align_row(len - 1);
-            self.anchor = align_row(self.anchor).min(max_row);
+            let max_row = align_row(len - 1, self.bytes_per_row as u64);
+            self.anchor = align_row(self.anchor, self.bytes_per_row as u64).min(max_row);
         }
     }
 
@@ -327,13 +387,21 @@ impl HexView {
         let ppp = ui.pixels_per_point();
         let font = FontId::monospace(theme::MONO_SIZE);
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
-        let cols_base = HexColumns::compute(rect.left(), cell_w);
-        if cols_base.total_w > self.max_row_w {
-            self.max_row_w = cols_base.total_w;
+        // Adaptive row width: grow in 16-byte steps while the dump fits, then
+        // spread the leftover width into the gaps so the row spans the window.
+        let avail_w = (rect.width() - VBAR_W).max(16.0);
+        let bpr = choose_bytes_per_row(avail_w, cell_w);
+        if bpr != self.bytes_per_row {
+            self.bytes_per_row = bpr;
+            self.anchor = align_row(self.anchor, bpr as u64);
+            self.hscroll_px = 0.0;
+            self.bump_scroll();
         }
-
-        let prelim_w = (rect.width() - VBAR_W).max(16.0);
-        let show_hbar = self.max_row_w > prelim_w;
+        let natural = HexColumns::compute(rect.left(), cell_w, bpr);
+        let show_hbar = natural.total_w > avail_w;
+        if show_hbar {
+            self.max_row_w = natural.total_w;
+        }
         let vbar_bottom = if show_hbar {
             rect.bottom() - HBAR_H
         } else {
@@ -351,7 +419,10 @@ impl HexView {
         if self.frozen {
             let mut dim_painter = ui.painter_at(content_rect);
             dim_painter.set_opacity(0.4);
-            let cols = HexColumns::compute(content_rect.left() - self.hscroll_px, cell_w);
+            let mut cols = HexColumns::compute(content_rect.left() - self.hscroll_px, cell_w, bpr);
+            if !show_hbar {
+                cols.stretch_to(content_w);
+            }
             paint_hex_rows(
                 &dim_painter,
                 content_rect,
@@ -462,9 +533,8 @@ impl HexView {
                 }
                 if cmd && i.key_pressed(Key::End) {
                     self.pending_nibble = None;
-                    let last_row = align_row(len - 1);
-                    let back =
-                        (visible_rows.saturating_sub(1) as u64).saturating_mul(BYTES_PER_ROW);
+                    let last_row = align_row(len - 1, bpr as u64);
+                    let back = (visible_rows.saturating_sub(1) as u64).saturating_mul(bpr as u64);
                     self.anchor = last_row.saturating_sub(back);
                     self.sub_px = 0.0;
                     self.bump_scroll();
@@ -513,7 +583,7 @@ impl HexView {
         }
 
         // Read visible bytes (16 * (visible_rows + 1)).
-        let want_bytes = (visible_rows + 1).saturating_mul(BYTES_PER_ROW as usize);
+        let want_bytes = (visible_rows + 1).saturating_mul(bpr);
         match read_clamped(source, self.anchor, want_bytes) {
             Ok(bytes) => {
                 self.last_good_anchor = self.anchor;
@@ -524,9 +594,15 @@ impl HexView {
             }
         }
 
-        let cols = HexColumns::compute(content_rect.left() - self.hscroll_px, cell_w);
+        if !show_hbar {
+            self.hscroll_px = 0.0;
+        }
+        let mut cols = HexColumns::compute(content_rect.left() - self.hscroll_px, cell_w, bpr);
+        if !show_hbar {
+            cols.stretch_to(content_w);
+        }
 
-        // Pointer selection (single click, drag, Shift+click, double-click = 1 byte, triple-click = 16-byte row).
+        // Pointer selection (single click, drag, Shift+click, double-click = 1 byte, triple-click = one row).
         if let Some(pos) = response.interact_pointer_pos()
             && content_rect.contains(pos)
         {
@@ -534,9 +610,9 @@ impl HexView {
                 ((pos.y - content_rect.top()).max(0.0) / theme::ROW_HEIGHT).floor() as u64;
             let row_start = self
                 .last_good_anchor
-                .saturating_add(row_idx.saturating_mul(BYTES_PER_ROW));
+                .saturating_add(row_idx.saturating_mul(bpr as u64));
             if row_start < len {
-                let row_len = (len - row_start).min(BYTES_PER_ROW) as usize;
+                let row_len = (len - row_start).min(bpr as u64) as usize;
                 let byte_off = cols.hit_test_byte(pos.x, row_start, row_len);
                 let shift = ui.input(|i| i.modifiers.shift);
                 if response.triple_clicked() {
@@ -588,7 +664,7 @@ impl HexView {
         );
 
         // Vertical scrollbar (exact proportional, f64).
-        let visible_bytes = (visible_rows as u64).saturating_mul(BYTES_PER_ROW);
+        let visible_bytes = (visible_rows as u64).saturating_mul(bpr as u64);
         let start_frac = (self.anchor as f64 / len as f64).clamp(0.0, 1.0);
         let vis_frac = (visible_bytes as f64 / len as f64).clamp(0.0, 1.0);
         if let Some(new_frac) = scrollbar::scrollbar(
@@ -599,8 +675,9 @@ impl HexView {
             start_frac,
             vis_frac,
         ) {
-            let max_row = align_row(len - 1);
-            let target = align_row((new_frac * max_row as f64).round() as u64).min(max_row);
+            let max_row = align_row(len - 1, bpr as u64);
+            let target =
+                align_row((new_frac * max_row as f64).round() as u64, bpr as u64).min(max_row);
             if target != self.anchor {
                 self.anchor = target;
                 self.sub_px = 0.0;
@@ -636,20 +713,30 @@ impl HexView {
         if len == 0 || delta == 0 {
             return;
         }
-        let max_row = align_row(len - 1);
+        let bpr = self.bytes_per_row as u64;
+        let max_row = align_row(len - 1, bpr);
         let next = if delta > 0 {
             self.anchor
-                .saturating_add((delta as u64).saturating_mul(BYTES_PER_ROW))
+                .saturating_add((delta as u64).saturating_mul(bpr))
                 .min(max_row)
         } else {
             self.anchor
-                .saturating_sub(delta.unsigned_abs().saturating_mul(BYTES_PER_ROW))
+                .saturating_sub(delta.unsigned_abs().saturating_mul(bpr))
         };
-        let aligned = align_row(next);
+        let aligned = align_row(next, bpr);
         if aligned != self.anchor {
             self.anchor = aligned;
             self.bump_scroll();
         }
+    }
+}
+
+/// Hex ASCII gutter cell: printable bytes as themselves, the rest as the dot.
+fn ascii_cell(b: u8) -> (char, bool) {
+    if (0x20..=0x7E).contains(&b) {
+        (b as char, false)
+    } else {
+        (NON_PRINTABLE, true)
     }
 }
 
@@ -685,15 +772,18 @@ fn paint_hex_rows(
     };
     let half_gap = cols.cell_w * 0.5;
     let hex_digits = b"0123456789ABCDEF";
+    // Reused for every group so painting a row allocates nothing per group.
+    let mut group_buf = String::with_capacity(23);
 
-    for (row_i, chunk) in bytes.chunks(BYTES_PER_ROW as usize).enumerate() {
+    for (row_i, chunk) in bytes.chunks(cols.bytes_per_row).enumerate() {
         let y = snap::row_y(content_rect.top(), row_i, theme::ROW_HEIGHT, ppp);
         if y >= content_rect.bottom() {
             break;
         }
-        let row_start = base_anchor.saturating_add((row_i as u64).saturating_mul(BYTES_PER_ROW));
+        let row_start =
+            base_anchor.saturating_add((row_i as u64).saturating_mul(cols.bytes_per_row as u64));
         let row_end = row_start.saturating_add(chunk.len() as u64);
-        let row_base_idx = row_i * BYTES_PER_ROW as usize;
+        let row_base_idx = row_i * cols.bytes_per_row;
 
         // Paint selection highlights in both hex and ASCII columns before text.
         if !sel_range.is_empty() && sel_range.start < row_end && sel_range.end > row_start {
@@ -725,7 +815,7 @@ fn paint_hex_rows(
             );
         }
 
-        let (off_s, g0, g1, ascii) = format_hex_row(row_start, chunk);
+        let off_s = format!("{row_start:016X}");
         let cy = y + theme::ROW_HEIGHT * 0.5;
         painter.text(
             pos2(snap::snap(cols.offset_x, ppp), cy),
@@ -741,20 +831,13 @@ fn paint_hex_rows(
         let has_pending = pending_nibble.is_some_and(|(po, _)| po >= row_start && po < row_end);
 
         if !any_row_mod && !has_pending {
-            if !g0.is_empty() {
+            for (group, bytes8) in chunk.chunks(8).enumerate() {
+                group_buf.clear();
+                hex_text(bytes8, false, &mut group_buf);
                 painter.text(
-                    pos2(snap::snap(cols.hex_g0_x, ppp), cy),
+                    pos2(snap::snap(cols.group_x(group), ppp), cy),
                     Align2::LEFT_CENTER,
-                    g0,
-                    font.clone(),
-                    theme::TEXT,
-                );
-            }
-            if !g1.is_empty() {
-                painter.text(
-                    pos2(snap::snap(cols.hex_g1_x, ppp), cy),
-                    Align2::LEFT_CENTER,
-                    g1,
+                    group_buf.as_str(),
                     font.clone(),
                     theme::TEXT,
                 );
@@ -791,8 +874,9 @@ fn paint_hex_rows(
             }
         }
 
-        for (i, (ch, is_dim)) in ascii.into_iter().enumerate() {
+        for (i, &b) in chunk.iter().enumerate() {
             let is_mod = modified.get(row_base_idx + i).copied().unwrap_or(false);
+            let (ch, is_dim) = ascii_cell(b);
             let color = if is_mod {
                 theme::ACCENT
             } else if is_dim {
@@ -819,17 +903,16 @@ mod tests {
     #[test]
     fn hex_row_formatting() {
         let bytes: Vec<u8> = (0x18..0x28).collect();
-        let (off, g0, g1, ascii) = format_hex_row(0x100, &bytes);
-        assert_eq!(off, "0000000000000100");
+        let mut g0 = String::new();
+        hex_text(&bytes[..8], false, &mut g0);
+        let mut g1 = String::new();
+        hex_text(&bytes[8..], false, &mut g1);
         assert_eq!(g0, "18 19 1A 1B 1C 1D 1E 1F");
         assert_eq!(g1, "20 21 22 23 24 25 26 27");
-        assert_eq!(ascii.len(), 16);
-        assert!(ascii[0].1); // 0x18 is non-printable
-        assert_eq!(ascii[0].0, NON_PRINTABLE);
-        assert!(!ascii[8].1); // 0x20 is space (printable)
-        assert_eq!(ascii[8].0, ' ');
-        assert!(!ascii[15].1);
-        assert_eq!(ascii[15].0, '\'');
+        // The ASCII gutter shows printable bytes and dots the rest.
+        assert_eq!(ascii_cell(0x18), (NON_PRINTABLE, true));
+        assert_eq!(ascii_cell(b' '), (' ', false));
+        assert_eq!(ascii_cell(b'\''), ('\'', false));
     }
 
     #[test]
@@ -854,7 +937,7 @@ mod tests {
 
     #[test]
     fn hit_test_cell_arithmetic() {
-        let cols = HexColumns::compute(0.0, 8.0);
+        let cols = HexColumns::compute(0.0, 8.0, 16);
         // Group 0 byte 3
         let x3 = cols.hex_byte_x(3) + 4.0;
         assert_eq!(cols.hit_test_byte(x3, 0x20, 16), 0x23);
@@ -866,6 +949,46 @@ mod tests {
         assert_eq!(cols.hit_test_byte(xa, 0x20, 16), 0x2F);
         // Clamped on short final row (row_len = 5)
         assert_eq!(cols.hit_test_byte(xa, 0x20, 5), 0x24);
+    }
+
+    #[test]
+    fn adaptive_rows_fill_the_width() {
+        let cell_w = 8.0;
+        // Too narrow for more than the minimum row.
+        assert_eq!(choose_bytes_per_row(200.0, cell_w), 16);
+        let wide = choose_bytes_per_row(1400.0, cell_w);
+        assert!(wide >= 16);
+        assert!(HexColumns::compute(0.0, cell_w, wide).total_w <= 1400.0);
+        // Stretching consumes the leftover width exactly.
+        let mut cols = HexColumns::compute(0.0, cell_w, wide);
+        cols.stretch_to(1400.0);
+        assert!((cols.total_w - 1400.0).abs() < 0.5);
+        assert!(cols.ascii_x > cols.group_x(wide / 8 - 1));
+        // A wider row spreads into more groups, and hit testing follows them.
+        let cols32 = HexColumns::compute(0.0, cell_w, 32);
+        let x20 = cols32.hex_byte_x(20) + 2.0;
+        assert_eq!(cols32.hit_test_byte(x20, 0, 32), 20);
+        assert_eq!(
+            cols32.hit_test_byte(cols32.ascii_byte_x(31) + 1.0, 0, 32),
+            31
+        );
+        assert_eq!(align_row(0x37, 32), 0x20);
+    }
+
+    #[test]
+    fn hex_clipboard_parsing() {
+        assert_eq!(
+            parse_hex_bytes("DE AD BE EF"),
+            Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+        assert_eq!(
+            parse_hex_bytes("deadbeef"),
+            Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+        assert_eq!(parse_hex_bytes("0xDE, 0xAD"), Some(vec![0xDE, 0xAD]));
+        assert_eq!(parse_hex_bytes("DE AD 0"), None);
+        assert_eq!(parse_hex_bytes("hello"), None);
+        assert_eq!(parse_hex_bytes("   "), None);
     }
 
     #[test]

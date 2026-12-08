@@ -49,7 +49,7 @@
 **View layer:**
 - Purpose: custom virtualized painting and hit testing.
 - Location: `src/view/textview.rs` (1,852 lines), `src/view/hexview.rs` (961 lines), `src/view/scrollbar.rs`, `src/view/snap.rs`, `src/view/mod.rs`
-- Contains: `TextView` (real-line layout, wrap, gutter, selection, caret, IME preedit, edit intents), `HexView` (16-byte rows, offset/hex/ASCII columns, nibble entry), reusable scrollbar, pixel snapping.
+- Contains: `TextView` (real-line layout, wrap, gutter, selection, caret, IME preedit, edit intents), `HexView` (adaptive 16–256-byte rows that stretch to the window, offset/hex/ASCII columns, nibble entry), reusable scrollbar, pixel snapping.
 - Depends on: `TextSource`, `LineIndex`, `Selection`, `scroll`, `text`, `theme`.
 - Used by: `WhimApp::ui`; unit tests.
 
@@ -86,7 +86,7 @@
 2. The view computes the first visible segment from `scroll::segment_at`, then decodes only segments overlapping the viewport +1 using `text::decode_segment_with`.
 3. Line numbers come from `LineIndex::line_of`/`total_lines`, which are exact inside the indexed prefix and estimated beyond it; the gutter shows the exactness state (`src/lineindex.rs`, `src/view/textview.rs`).
 4. Layout is capped at 10,000 bytes per segment; wrap and horizontal scroll operate on segments, so a multi-GB single line never triggers one giant galley (`src/scroll.rs`).
-5. `HexView::show` aligns to 16-byte rows, reads only visible rows, and paints offset/hex/ASCII columns (`src/view/hexview.rs`).
+5. `HexView::show` picks the largest 16-byte-multiple row that fits the window, reads only visible rows, and paints offset/hex/ASCII columns (`src/view/hexview.rs`).
 
 **Background line index:**
 

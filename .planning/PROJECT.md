@@ -49,7 +49,7 @@ Any file, of any size, opens instantly and can be viewed and edited without the 
 
 ### Out of Scope
 
-- Full hex editor (insert/delete bytes, hex pattern search, data inspector) — v1 hex is view + byte overwrite only; may revisit later
+- Full hex editor (hex pattern search, data inspector, disk editing) — hex supports byte overwrite and clipboard cut/copy/paste (paste inserts at the caret or replaces the selection; cut deletes), all through the normal edit/undo path; pattern search and a data inspector may come later
 - Auto-detect binary and open in hex — user explicitly prefers text-first, manual switch
 - Live split-view Markdown preview — toggle view chosen instead
 - Notepad++-style toolbars/sidebars, VS Code-style file tree / command palette — UI must stay minimal
