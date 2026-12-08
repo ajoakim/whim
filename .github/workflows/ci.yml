@@ -105,6 +105,11 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # `syntax` is opt-in, so anything only that path reaches compiles to dead code in
+      # the default build. This is the same command developers run before pushing.
+      - name: Default features build and lint
+        if: runner.os == 'Linux'
+        run: cargo xtask check-default
       - name: Test
         run: cargo test --workspace --locked
 

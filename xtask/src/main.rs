@@ -8,7 +8,8 @@ const USAGE: &str = "usage: cargo xtask <subcommand>
           [--max-startup-ms F] [--max-rss-mb F] [--max-idle-cpu F]
           [--max-first-page-ms F] [--max-goto-ms F] [--min-search-mps F] [--max-scroll-p95-ms F]
           [--label S] [--extra-arg ARG]...
-  bundle-macos [--bin PATH] [--out DIR] [--version V]   assemble unsigned Whim.app (macOS)";
+  bundle-macos [--bin PATH] [--out DIR] [--version V]   assemble unsigned Whim.app (macOS)
+  check-default   build + clippy the default features (no `syntax`), warnings denied";
 
 fn main() -> ExitCode {
     let mut parser = lexopt::Parser::from_env();
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         "check-size" => xtask::size::run(parser),
         "measure" => xtask::measure::run(parser),
         "bundle-macos" => xtask::bundle::run(parser),
+        "check-default" => xtask::check::run(parser),
         _ => {
             eprintln!("{USAGE}");
             ExitCode::from(2)
