@@ -1013,7 +1013,10 @@ pub fn show_with_table_editing(
     search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     let selection = selection_id(tab_id);
-    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    // Only an Escape nothing else claimed clears the selection: the app takes the
+    // key when it dismisses a panel, so one press cannot close Find and drop the
+    // selection at the same time.
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         ui.data_mut(|data| data.insert_temp(selection, PreviewSelectionState::default()));
     }
     let state = ui
@@ -4823,6 +4826,83 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(state, PreviewSelectionState::default(), "Escape clears it");
         assert!(tinted.is_empty(), "nothing stays tinted: {tinted:?}");
+    }
+
+    #[test]
+    fn a_claimed_escape_leaves_the_preview_selection_alone() {
+        let doc = parse("alpha beta alpha\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut target = None;
+        for frame_index in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some(pos) = target {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame_index == 2,
+                    modifiers: egui::Modifiers::default(),
+                });
+                if frame_index == 3 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            if frame_index == 4 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                // The app dismisses a panel first and takes the key with it.
+                let _ = ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            if frame_index == 1 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                target = texts
+                    .iter()
+                    .find(|(text, ..)| text == "alpha beta alpha")
+                    .map(|(_, x, _, y)| egui::pos2(x + 45.0, y + 7.0));
+            }
+        }
+
+        let state = ctx
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection_id(1)))
+            .unwrap_or_default();
+        assert_eq!(
+            state.occurrence.as_deref(),
+            Some("beta"),
+            "an Escape the app already used must not clear the selection"
+        );
     }
 
     #[test]

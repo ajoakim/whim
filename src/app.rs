@@ -3629,6 +3629,54 @@ fn raise_window(ctx: &egui::Context, _frame: &eframe::Frame) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
 }
 
+impl WhimApp {
+    /// The Esc priority chain (D-12): Go-to box > Settings > About > cancel
+    /// Replace All > cancel search > close search panel > cancel save > cancel
+    /// copy > cancel indexing. A first Esc while searching cancels but keeps the
+    /// panel; a second closes it. Returns whether this keystroke dismissed
+    /// something, so the caller can take the key before the view under the panel
+    /// sees it and clears a selection of its own.
+    fn escape_dismisses(&mut self, ctx: &egui::Context) -> bool {
+        if self.goto_visible {
+            self.goto_visible = false;
+        } else if self.show_settings {
+            self.set_settings_open(ctx, false);
+        } else if self.show_about {
+            self.show_about = false;
+        } else if self.active_tab().is_some_and(|tab| {
+            tab.search.open
+                || tab.search.running
+                || tab.doc.as_ref().is_some_and(Doc::replace_running)
+        }) {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if tab.doc.as_ref().is_some_and(Doc::replace_running) {
+                    if let Some(doc) = tab.doc.as_mut() {
+                        doc.cancel_replace_all();
+                    }
+                } else if tab.search.running {
+                    tab.search.cancel_running();
+                } else {
+                    tab.search.close();
+                }
+            }
+        } else if let Some(doc) = self.active_doc_mut() {
+            if doc.save_job.is_some() {
+                doc.cancel_save();
+            } else if doc.copy_job.is_some() {
+                doc.cancel_copy();
+                doc.copying_label = None;
+            } else if doc.index_job.is_some() {
+                doc.cancel_index();
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
 impl eframe::App for WhimApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -3965,43 +4013,13 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Esc priority (D-12): Go-to box > Settings > About > cancel Replace All >
-        // cancel search > close search panel > cancel save > cancel copy > cancel
-        // indexing. A first Esc while searching cancels but keeps the panel; a
-        // second closes it.
-        if !self.copy_dialog.shown() && ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.goto_visible {
-                self.goto_visible = false;
-            } else if self.show_settings {
-                self.set_settings_open(&ctx, false);
-            } else if self.show_about {
-                self.show_about = false;
-            } else if self.active_tab().is_some_and(|tab| {
-                tab.search.open
-                    || tab.search.running
-                    || tab.doc.as_ref().is_some_and(Doc::replace_running)
-            }) {
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    if tab.doc.as_ref().is_some_and(Doc::replace_running) {
-                        if let Some(doc) = tab.doc.as_mut() {
-                            doc.cancel_replace_all();
-                        }
-                    } else if tab.search.running {
-                        tab.search.cancel_running();
-                    } else {
-                        tab.search.close();
-                    }
-                }
-            } else if let Some(doc) = self.active_doc_mut() {
-                if doc.save_job.is_some() {
-                    doc.cancel_save();
-                } else if doc.copy_job.is_some() {
-                    doc.cancel_copy();
-                    doc.copying_label = None;
-                } else if doc.index_job.is_some() {
-                    doc.cancel_index();
-                }
-            }
+        // Esc priority (D-12). Whichever branch acts takes the keystroke with
+        // it, so one press never dismisses two things.
+        if !self.copy_dialog.shown()
+            && ctx.input(|i| i.key_pressed(Key::Escape))
+            && self.escape_dismisses(&ctx)
+        {
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
 
         let new_text = ctx.format_shortcut(&new_sc);
