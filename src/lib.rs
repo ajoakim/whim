@@ -8,6 +8,7 @@ pub mod args;
 pub mod assoc;
 pub mod backend;
 pub mod bench;
+pub mod clipboard;
 pub mod config;
 pub mod copy;
 pub mod dialogs;

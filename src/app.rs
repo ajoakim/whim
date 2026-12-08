@@ -2,6 +2,7 @@
 
 use crate::backend::BACKEND;
 use crate::bench::{self, BenchMarks, BenchOptions, StartupClock, Workload};
+use crate::clipboard::{self, ReadMsg};
 use crate::config::{
     Config, DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V, MAX_MARKDOWN_MARGIN, SessionTab,
 };
@@ -117,6 +118,10 @@ pub struct WhimApp {
     copy_gen: u64,
     copy_dialog: CopyDialog,
     pending_clip_op: Option<PendingClipboardOp>,
+    /// The in-flight clipboard read, if a Paste is waiting on the worker.
+    clipboard_read: Option<clipboard::ReadJob>,
+    /// The tab that asked for [`Self::clipboard_read`], by [`Tab::id`].
+    clipboard_target: Option<u64>,
     /// Leftover recovery journals found at startup (D-11); the first one drives the
     /// recovery banner.
     recovery_sessions: Vec<RecoveredSession>,
@@ -244,6 +249,8 @@ impl WhimApp {
             copy_gen: 0,
             copy_dialog: CopyDialog::default(),
             pending_clip_op: None,
+            clipboard_read: None,
+            clipboard_target: None,
             recovery_sessions: Vec::new(),
             pending_replay: None,
             replay_tab: None,
@@ -1538,13 +1545,51 @@ impl WhimApp {
         }
     }
 
-    /// Reads the OS clipboard for a menu-initiated paste, then reuses the same
-    /// path as Ctrl+V. A menu click produces no egui paste event, so the event
-    /// path cannot be used here.
-    fn paste_from_clipboard(&mut self) {
-        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            Ok(text) => self.trigger_paste(text),
-            Err(_) => self.status.show("Clipboard has no text", Some(NOTICE_TTL)),
+    /// Starts a clipboard read. A menu click produces no egui paste event and the
+    /// platform clipboard can be held open by another app, so Windows and Linux
+    /// hand the read to a worker; macOS must keep `NSPasteboard` on the main
+    /// thread and reads inline there. Either way [`Self::drain_clipboard`] applies
+    /// the result on a later frame.
+    fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+        if self.clipboard_read.is_some() {
+            // One read at a time: a clipboard owner that never yields must not
+            // spawn a thread per keystroke.
+            return;
+        }
+        let Some(tab_id) = self.active_tab().map(|tab| tab.id) else {
+            return;
+        };
+        self.clipboard_target = Some(tab_id);
+        let ctx_c = ctx.clone();
+        self.clipboard_read = Some(clipboard::spawn_read(Box::new(move || {
+            ctx_c.request_repaint()
+        })));
+    }
+
+    /// Applies a finished clipboard read. A result for a tab that is no longer
+    /// active is dropped, so a slow clipboard owner can never paste into a file
+    /// the user has since switched to.
+    fn drain_clipboard(&mut self) {
+        let Some(job) = self.clipboard_read.as_ref() else {
+            return;
+        };
+        let msg = match job.rx.try_recv() {
+            Ok(msg) => msg,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.clipboard_read = None;
+                self.clipboard_target = None;
+                return;
+            }
+        };
+        self.clipboard_read = None;
+        let target = self.clipboard_target.take();
+        if target.is_none() || target != self.active_tab().map(|tab| tab.id) {
+            return;
+        }
+        match msg {
+            ReadMsg::Text(text) => self.trigger_paste(text),
+            ReadMsg::NoText => self.status.show("Clipboard has no text", Some(NOTICE_TTL)),
         }
     }
 
@@ -2345,6 +2390,7 @@ impl eframe::App for WhimApp {
         }
         self.status.poll();
         self.drain_workers(&ctx);
+        self.drain_clipboard();
 
         // Phase 8: a second launch forwards paths over the per-user endpoint.
         let mut forwarded_all = Vec::new();
@@ -2618,7 +2664,7 @@ impl eframe::App for WhimApp {
                             .is_some_and(|doc| doc.mode == ViewMode::Hex)
                         && ui.input_mut(|i| i.consume_shortcut(&paste_sc))
                     {
-                        self.paste_from_clipboard();
+                        self.paste_from_clipboard(&ctx);
                     }
                 }
             }
@@ -2890,7 +2936,7 @@ impl eframe::App for WhimApp {
                             )
                             .clicked()
                         {
-                            self.paste_from_clipboard();
+                            self.paste_from_clipboard(&ctx);
                             ui.close();
                         }
                         ui.separator();
@@ -3927,7 +3973,7 @@ impl eframe::App for WhimApp {
                     )
                     .clicked()
                 {
-                    self.paste_from_clipboard();
+                    self.paste_from_clipboard(&ctx);
                     ui.close();
                 }
                 ui.separator();
@@ -4364,6 +4410,90 @@ mod tests {
             assert!(Instant::now() < deadline, "{what} timed out");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn clipboard_read_reports_back_once_and_drains() {
+        let mut app = test_app();
+        app.add_tab();
+        let ctx = egui::Context::default();
+
+        // Windows/Linux hand the read to a worker; macOS reads inline. Both leave
+        // a job for the drain, which is what this test can rely on everywhere.
+        app.paste_from_clipboard(&ctx);
+        assert!(app.clipboard_read.is_some(), "a read job is in flight");
+        assert!(app.clipboard_target.is_some());
+        // A second request while one is in flight keeps the same job.
+        let first = app
+            .clipboard_read
+            .as_ref()
+            .map(|job| job as *const clipboard::ReadJob);
+        app.paste_from_clipboard(&ctx);
+        assert_eq!(
+            app.clipboard_read
+                .as_ref()
+                .map(|job| job as *const clipboard::ReadJob),
+            first
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while app.clipboard_read.is_some() && Instant::now() < deadline {
+            ctx.begin_pass(egui::RawInput::default());
+            app.drain_clipboard();
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(app.clipboard_read.is_none(), "clipboard read drains");
+    }
+
+    /// Builds a finished read for `tab`, as the worker would report it.
+    fn finished_read(app: &mut WhimApp, tab: u64, text: &str) {
+        let (tx, rx) = mpsc::channel();
+        app.clipboard_read = Some(clipboard::ReadJob { rx });
+        app.clipboard_target = Some(tab);
+        tx.send(clipboard::ReadMsg::Text(text.to_owned()))
+            .expect("queue read result");
+    }
+
+    #[test]
+    fn clipboard_result_applies_to_the_requesting_tab() {
+        let mut app = test_app();
+        app.add_tab();
+        let tab = app.tabs[0].id;
+        finished_read(&mut app, tab, "PASTED");
+
+        app.drain_clipboard();
+
+        assert!(app.clipboard_read.is_none());
+        assert!(app.clipboard_target.is_none());
+        assert_eq!(doc_bytes(app.active_doc().expect("tab doc")), b"PASTED");
+    }
+
+    #[test]
+    fn clipboard_result_is_dropped_after_a_tab_switch() {
+        let mut app = test_app();
+        app.add_tab();
+        let requesting = app.tabs[0].id;
+        app.add_tab();
+        assert_ne!(requesting, app.active_tab().expect("second tab").id);
+
+        // The user switches to the new tab before the read reports back.
+        finished_read(&mut app, requesting, "PASTED");
+        app.drain_clipboard();
+
+        assert!(app.clipboard_read.is_none());
+        assert!(app.clipboard_target.is_none());
+        assert_eq!(
+            doc_bytes(app.active_doc().expect("second tab doc")),
+            b"",
+            "the result must not paste into the tab the user switched to"
+        );
+        assert_eq!(
+            doc_bytes(app.tabs[0].doc.as_ref().expect("first tab doc")),
+            b"",
+            "the result must not paste into the tab it came from either"
+        );
     }
 
     /// Saves the active tab and waits for the production save worker to finish.
