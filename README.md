@@ -132,7 +132,7 @@ The `xtask` crate holds the measurement harness:
 ```sh
 cargo xtask sparse --size 20GiB target/big.sparse.bin   # create a sparse test file (takes no real disk space)
 cargo xtask check-size --max-mb 15                      # stripped binary size gate
-cargo xtask check-default                              # build + clippy, default features, warnings denied
+cargo xtask check-default                              # build + lint the default features; warnings fail
 cargo xtask measure --runs 10                           # startup, idle RAM and CPU
 cargo test --workspace                                  # unit and integration tests
 ```

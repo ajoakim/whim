@@ -4,33 +4,40 @@
 //! `syntax` is opt-in, so a helper only the highlighted code path reaches compiles to
 //! dead code here and nowhere else. `cargo build` alone just warns about it and carries
 //! on, and a developer whose loop runs `cargo clippy --features syntax` never compiles
-//! this configuration at all. Both commands below use the default features, and the
-//! clippy step denies warnings, so anything left unused by a feature gate fails here.
+//! this configuration at all. The clippy step is the gate; the build step proves the
+//! default configuration still links, which clippy never does.
 use std::process::{Command, ExitCode};
 
 const HELP: &str = "cargo xtask check-default
-  Builds and lints the workspace with the default features (no `syntax`) and fails on
-  any warning. Exits 1 on the first failing command. Run it before pushing.";
+  Builds the default features (no `syntax`), then lints them with warnings denied.
+  Exits 1 on the first failing command. Run it before pushing.";
 
-/// `--workspace` minus this crate. `cargo run -p xtask` holds `xtask.exe` open, so a
-/// build that wants to relink it dies with \"failed to remove file\" on Windows; CI's
-/// clippy step is what lints xtask itself.
-const SCOPE: [&str; 3] = ["--workspace", "--exclude", "xtask"];
-
-/// Run in order. Neither command may name a feature set: this *is* the default build.
-fn steps() -> [Vec<&'static str>; 2] {
-    let build = ["build"]
-        .into_iter()
-        .chain(SCOPE)
-        .chain(["--all-targets", "--locked"])
-        .collect();
-    let clippy = ["clippy"]
-        .into_iter()
-        .chain(SCOPE)
-        .chain(["--all-targets", "--locked", "--", "-D", "warnings"])
-        .collect();
-    [build, clippy]
-}
+/// Run in order. Neither command names a feature set: this *is* the default build.
+///
+/// `--exclude xtask` because `cargo run -p xtask` holds `xtask.exe` open and a build
+/// that relinks it fails on Windows with \"failed to remove file\". CI's clippy step,
+/// which does not link, is what lints xtask itself.
+const STEPS: [&[&str]; 2] = [
+    &[
+        "build",
+        "--workspace",
+        "--exclude",
+        "xtask",
+        "--all-targets",
+        "--locked",
+    ],
+    &[
+        "clippy",
+        "--workspace",
+        "--exclude",
+        "xtask",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ],
+];
 
 pub fn run(mut args: lexopt::Parser) -> ExitCode {
     use lexopt::prelude::*;
@@ -54,10 +61,10 @@ pub fn run(mut args: lexopt::Parser) -> ExitCode {
     }
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    for argv in steps() {
+    for argv in STEPS {
         println!("check-default: cargo {}", argv.join(" "));
         let status = Command::new(&cargo)
-            .args(&argv)
+            .args(argv)
             .current_dir(crate::workspace_root())
             .status();
         match status {
@@ -78,36 +85,25 @@ pub fn run(mut args: lexopt::Parser) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::steps;
+    use super::STEPS;
 
-    /// The point of the task is the configuration nobody names: if a step grew a
-    /// feature flag it would stop covering the default build at all.
+    /// The whole contract, in one place: the default configuration, a linker, and the
+    /// deny flag that turns a dead helper into a failure instead of a warning.
     #[test]
-    fn steps_never_pick_a_feature_set() {
-        for argv in steps() {
+    fn steps_build_and_lint_the_default_configuration() {
+        let [build, clippy] = STEPS;
+        assert_eq!(build[0], "build");
+        assert_eq!(clippy[0], "clippy");
+        for argv in STEPS {
             assert!(
                 !argv.contains(&"--features") && !argv.contains(&"--no-default-features"),
                 "check-default must run the default features: {argv:?}"
             );
-        }
-    }
-
-    /// Dropping the exclusion makes the task fail on Windows before it checks anything,
-    /// because the running `xtask.exe` cannot be replaced.
-    #[test]
-    fn steps_skip_the_running_xtask_crate() {
-        for argv in steps() {
             assert!(
                 argv.windows(2).any(|pair| pair == ["--exclude", "xtask"]),
-                "the workspace scope has to skip xtask: {argv:?}"
+                "the workspace scope has to skip the running crate: {argv:?}"
             );
         }
-    }
-
-    #[test]
-    fn clippy_denies_warnings() {
-        let clippy = steps()[1].clone();
-        assert_eq!(clippy[0], "clippy");
         assert!(
             clippy.windows(2).any(|pair| pair == ["--", "-D"]),
             "without `-D warnings` a dead helper only warns: {clippy:?}"
