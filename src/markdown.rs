@@ -917,6 +917,14 @@ fn selection_id(tab_id: u64) -> egui::Id {
     egui::Id::unique(("md_preview_selection", tab_id))
 }
 
+/// The clicked word the preview is tinting for `tab_id`. The app's tests drive whole
+/// frames and cannot name the private selection state, so they read it through here.
+#[cfg(test)]
+pub(crate) fn preview_occurrence(ctx: &egui::Context, tab_id: u64) -> Option<String> {
+    ctx.data(|data| data.get_temp::<PreviewSelectionState>(selection_id(tab_id)))
+        .and_then(|state| state.occurrence)
+}
+
 /// Pixels to scroll per frame while a drag is held near or past the preview's
 /// top or bottom edge. Positive scrolls toward later content.
 fn auto_scroll_step(pointer_y: f32, viewport: egui::Rect) -> f32 {

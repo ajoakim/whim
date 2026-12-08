@@ -6627,11 +6627,19 @@ mod tests {
         time: f64,
         events: Vec<egui::Event>,
     ) -> Vec<(String, egui::Rect)> {
+        app_frame_sized(app, ctx, frame, egui::vec2(360.0, 200.0), time, events)
+    }
+
+    fn app_frame_sized(
+        app: &mut WhimApp,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        size: egui::Vec2,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
         let input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(360.0, 200.0),
-            )),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
             time: Some(time),
             events,
             ..Default::default()
@@ -6640,6 +6648,101 @@ mod tests {
         let painted = strip_painted(&output);
         output.drop_without_applying_deltas();
         painted
+    }
+
+    fn esc_event() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    /// A tab showing a rendered one-line Markdown file, for tests that drive the whole
+    /// shell and so go through the real panels around the preview.
+    fn markdown_tab_app() -> WhimApp {
+        let mut app = test_app();
+        app.add_tab();
+        let doc = app.active_doc_mut().expect("tab doc");
+        doc.journal_broken = true;
+        doc.name = "notes.md".to_owned();
+        doc.apply_edit(0..0, b"alpha beta alpha\n", EditOrigin::Text, false)
+            .unwrap();
+        doc.toggle_markdown();
+        doc.ensure_markdown().unwrap();
+        app
+    }
+
+    #[test]
+    fn escape_closes_find_and_keeps_the_preview_selection() {
+        let mut app = markdown_tab_app();
+        app.tabs[0].search.open = true;
+        let tab_id = app.tabs[0].id;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(900.0, 700.0);
+
+        let painted = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.0, Vec::new());
+        let word = painted
+            .iter()
+            .find(|(text, _)| text == "alpha beta alpha")
+            .map(|(_, rect)| *rect)
+            .expect("the preview paints the paragraph");
+        let click = egui::pos2(word.left() + 45.0, word.center().y);
+        let _ = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.1, click_at(click));
+        assert_eq!(
+            markdown::preview_occurrence(&ctx, tab_id).as_deref(),
+            Some("beta"),
+            "the click selects the word under it"
+        );
+
+        let _ = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.2, vec![esc_event()]);
+        assert!(!app.tabs[0].search.open, "the first Esc closes Find");
+        assert_eq!(
+            markdown::preview_occurrence(&ctx, tab_id).as_deref(),
+            Some("beta"),
+            "and leaves the selection it was not dismissing"
+        );
+
+        let _ = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.3, vec![esc_event()]);
+        assert!(
+            markdown::preview_occurrence(&ctx, tab_id).is_none(),
+            "with nothing else open, Esc clears the selection"
+        );
+    }
+
+    #[test]
+    fn one_escape_closes_the_copy_modal_and_leaves_the_preview_alone() {
+        let mut app = markdown_tab_app();
+        let tab_id = app.tabs[0].id;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let size = egui::vec2(900.0, 700.0);
+
+        let painted = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.0, Vec::new());
+        let word = painted
+            .iter()
+            .find(|(text, _)| text == "alpha beta alpha")
+            .map(|(_, rect)| *rect)
+            .expect("the preview paints the paragraph");
+        let click = egui::pos2(word.left() + 45.0, word.center().y);
+        let _ = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.1, click_at(click));
+        app.copy_dialog = CopyDialog::new(CopyTier::Confirm, "16.0 MB".into());
+        app.pending_clip_op = Some(PendingClipboardOp::Copy(CopyKind::Text));
+
+        let _ = app_frame_sized(&mut app, &ctx, &mut frame, size, 0.2, vec![esc_event()]);
+        assert!(!app.copy_dialog.shown(), "one Esc closes the modal");
+        assert!(
+            app.pending_clip_op.is_none(),
+            "and drops the clip it was asking about"
+        );
+        assert_eq!(
+            markdown::preview_occurrence(&ctx, tab_id).as_deref(),
+            Some("beta"),
+            "the selection under the scrim is untouched"
+        );
     }
 
     fn wheel_event(delta_y: f32) -> egui::Event {
