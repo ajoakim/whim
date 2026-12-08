@@ -1000,7 +1000,8 @@ fn drag_pointer(ui: &Ui, selection: egui::Id) -> Option<egui::Pos2> {
 /// word in the body selects it for this tab and tints every occurrence of it;
 /// pressing and dragging across spans selects the covered text instead, painted
 /// with the source view's selection colour, and scrolling the preview when the
-/// drag is held past an edge. Escape clears the selection.
+/// drag is held past an edge. An Escape that neither the app nor a table editor
+/// takes clears the selection.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_table_editing(
     ui: &mut Ui,
@@ -1013,12 +1014,6 @@ pub fn show_with_table_editing(
     search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     let selection = selection_id(tab_id);
-    // Only an Escape nothing else claimed clears the selection: the app takes the
-    // key when it dismisses a panel, so one press cannot close Find and drop the
-    // selection at the same time.
-    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        ui.data_mut(|data| data.insert_temp(selection, PreviewSelectionState::default()));
-    }
     let state = ui
         .data(|data| data.get_temp::<PreviewSelectionState>(selection))
         .unwrap_or_default();
@@ -1114,8 +1109,26 @@ pub fn show_with_table_editing(
     let painted = ui
         .data(|data| data.get_temp::<Vec<SpanHit>>(hits))
         .unwrap_or_default();
+    clear_selection_on_escape(ui, selection);
     apply_preview_selection(ui, &painted, selection, pointer);
     action
+}
+
+/// Escape clears the preview selection, but only a press no closer consumer took:
+/// the app claims the key when it dismisses a panel, and the table editors above
+/// claim it when they cancel an edit, so one keystroke dismisses one thing. This
+/// runs after the content is painted for the same reason, and claims nothing when
+/// there is no selection to clear.
+fn clear_selection_on_escape(ui: &Ui, selection: egui::Id) {
+    let state = ui
+        .data(|data| data.get_temp::<PreviewSelectionState>(selection))
+        .unwrap_or_default();
+    if state == PreviewSelectionState::default() {
+        return;
+    }
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        ui.data_mut(|data| data.insert_temp(selection, PreviewSelectionState::default()));
+    }
 }
 
 /// Turns the pointer into a preview selection: a press selects the word under
@@ -2660,7 +2673,10 @@ fn render_table_cell(
             response.request_focus();
             state.focus_requested = true;
         }
-        let escape = ui.input(|input| input.key_pressed(egui::Key::Escape));
+        // The editor is the closest consumer, so it takes the Escape it acts on
+        // and the preview selection survives this press.
+        let escape =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
         if escape {
             state.editing = None;
@@ -4902,6 +4918,53 @@ mod tests {
             state.occurrence.as_deref(),
             Some("beta"),
             "an Escape the app already used must not clear the selection"
+        );
+    }
+
+    #[test]
+    fn an_escape_with_nothing_to_clear_is_left_for_later_consumers() {
+        let doc = parse("alpha beta alpha\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut seen = None;
+        for frame_index in 0..4 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if frame_index == 2 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+                if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    seen = Some(frame_index);
+                }
+            });
+            frame.textures_delta.clear();
+        }
+
+        assert_eq!(
+            seen,
+            Some(2),
+            "with no selection the preview claims nothing, so a table editor or a modal still gets the key"
         );
     }
 

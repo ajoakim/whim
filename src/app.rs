@@ -3636,14 +3636,20 @@ impl WhimApp {
     /// panel; a second closes it. Returns whether this keystroke dismissed
     /// something, so the caller can take the key before the view under the panel
     /// sees it and clears a selection of its own.
-    fn escape_dismisses(&mut self, ctx: &egui::Context) -> bool {
+    fn dismiss_with_escape(&mut self, ctx: &egui::Context) -> bool {
         if self.goto_visible {
             self.goto_visible = false;
-        } else if self.show_settings {
+            return true;
+        }
+        if self.show_settings {
             self.set_settings_open(ctx, false);
-        } else if self.show_about {
+            return true;
+        }
+        if self.show_about {
             self.show_about = false;
-        } else if self.active_tab().is_some_and(|tab| {
+            return true;
+        }
+        if self.active_tab().is_some_and(|tab| {
             tab.search.open
                 || tab.search.running
                 || tab.doc.as_ref().is_some_and(Doc::replace_running)
@@ -3659,21 +3665,24 @@ impl WhimApp {
                     tab.search.close();
                 }
             }
-        } else if let Some(doc) = self.active_doc_mut() {
-            if doc.save_job.is_some() {
-                doc.cancel_save();
-            } else if doc.copy_job.is_some() {
-                doc.cancel_copy();
-                doc.copying_label = None;
-            } else if doc.index_job.is_some() {
-                doc.cancel_index();
-            } else {
-                return false;
-            }
-        } else {
-            return false;
+            return true;
         }
-        true
+        let Some(doc) = self.active_doc_mut() else {
+            return false;
+        };
+        if doc.save_job.is_some() {
+            doc.cancel_save();
+            true
+        } else if doc.copy_job.is_some() {
+            doc.cancel_copy();
+            doc.copying_label = None;
+            true
+        } else if doc.index_job.is_some() {
+            doc.cancel_index();
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -4013,11 +4022,12 @@ impl eframe::App for WhimApp {
             }
         }
 
-        // Esc priority (D-12). Whichever branch acts takes the keystroke with
-        // it, so one press never dismisses two things.
+        // Esc priority (D-12). A branch that acts takes the keystroke with it, so
+        // one press never dismisses two things. The copy-size modal owns Esc while
+        // it is up and reads the key itself.
         if !self.copy_dialog.shown()
             && ctx.input(|i| i.key_pressed(Key::Escape))
-            && self.escape_dismisses(&ctx)
+            && self.dismiss_with_escape(&ctx)
         {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
