@@ -917,6 +917,81 @@ fn selection_id(tab_id: u64) -> egui::Id {
     egui::Id::unique(("md_preview_selection", tab_id))
 }
 
+/// Pixels to scroll per frame while a drag is held near or past the preview's
+/// top or bottom edge. Positive scrolls toward later content.
+fn auto_scroll_step(pointer_y: f32, viewport: egui::Rect) -> f32 {
+    const EDGE: f32 = 20.0;
+    const MAX: f32 = 30.0;
+    // Both terms are zero inside the middle of the viewport; outside it the
+    // overshoot keeps adding speed, so far past the edge scrolls at full tilt.
+    let above = (viewport.top() + EDGE - pointer_y).max(0.0);
+    let below = (pointer_y - (viewport.bottom() - EDGE)).max(0.0);
+    (((below - above) / EDGE) * 8.0).clamp(-MAX, MAX)
+}
+
+/// One painted body span: enough to turn a pointer position back into a caret
+/// once the whole preview has been laid out.
+#[derive(Clone)]
+struct SpanHit {
+    block: usize,
+    span: usize,
+    rect: egui::Rect,
+    galley: std::sync::Arc<egui::Galley>,
+}
+
+impl SpanHit {
+    /// The caret nearest `pos`, even when `pos` sits outside this span. A drag
+    /// held past the viewport edge relies on that: the clamped pointer falls in
+    /// the gap between paragraphs as often as on a line.
+    fn caret(&self, pos: egui::Pos2) -> PreviewCaret {
+        let local = pos.clamp(self.rect.min, self.rect.max) - self.rect.min;
+        let char_index = self.galley.cursor_from_pos(local).index.0;
+        PreviewCaret {
+            block: self.block,
+            span: self.span,
+            byte: byte_of_char(&self.galley.job.text, char_index),
+        }
+    }
+
+    fn distance_to(&self, pos: egui::Pos2) -> f32 {
+        let clamped = pos.clamp(self.rect.min, self.rect.max);
+        (clamped - pos).length_sq()
+    }
+}
+
+/// The point a held drag hit-tests against. Near or past an edge it scrolls the
+/// preview and clamps to the edge, so the selection keeps growing over the text
+/// that scrolls under the pointer instead of stopping at the last visible line.
+fn drag_pointer(ui: &Ui, selection: egui::Id) -> Option<egui::Pos2> {
+    let pointer = ui.input(|input| input.pointer.interact_pos())?;
+    let dragging = ui.input(|input| input.pointer.primary_down())
+        && ui
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection))
+            .is_some_and(|state| state.press.is_some());
+    if !dragging {
+        return Some(pointer);
+    }
+    let viewport = ui.clip_rect();
+    let step = auto_scroll_step(pointer.y, viewport);
+    if step != 0.0 {
+        // `scroll_with_delta` counts the opposite way; no animation, or each
+        // frame's step would be swallowed by the previous one's easing.
+        ui.scroll_with_delta_animation(
+            egui::vec2(0.0, -step),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
+    Some(egui::pos2(
+        pointer
+            .x
+            .clamp(viewport.left() + 1.0, viewport.right() - 1.0),
+        pointer
+            .y
+            .clamp(viewport.top() + 4.0, viewport.bottom() - 4.0),
+    ))
+}
+
 /// Callers that can write the Markdown buffer apply the action after painting; the next
 /// frame reparses the table from the edited buffer.
 ///
@@ -924,7 +999,8 @@ fn selection_id(tab_id: u64) -> egui::Id {
 /// view tints them, in body text, table cells and fenced code blocks. Clicking a
 /// word in the body selects it for this tab and tints every occurrence of it;
 /// pressing and dragging across spans selects the covered text instead, painted
-/// with the source view's selection colour. Escape clears the selection.
+/// with the source view's selection colour, and scrolling the preview when the
+/// drag is held past an edge. Escape clears the selection.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_table_editing(
     ui: &mut Ui,
@@ -948,6 +1024,9 @@ pub fn show_with_table_editing(
         selected: state.occurrence.as_deref(),
         range: state.range,
     };
+    let hits = egui::Id::unique(("md_preview_hits", tab_id));
+    ui.data_mut(|data| data.insert_temp(hits, Vec::<SpanHit>::new()));
+    let mut pointer = None;
     let vertical = margins.vertical as f32;
     ui.add_space(vertical);
     let header_margin = effective_horizontal_margin(ui.available_width(), margins.horizontal);
@@ -964,11 +1043,12 @@ pub fn show_with_table_editing(
         );
     });
     ui.add_space(2.0);
-    egui::ScrollArea::vertical()
+    let action = egui::ScrollArea::vertical()
         .id_salt(("markdown_scroll", tab_id))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
+            pointer = drag_pointer(ui, selection);
             let available = ui.available_width();
             let horizontal = effective_horizontal_margin(available, margins.horizontal);
             let table_action = ui
@@ -1002,7 +1082,7 @@ pub fn show_with_table_editing(
                                 revision,
                                 allow_table_editing,
                                 marks,
-                                selection,
+                                hits,
                             );
                         } else {
                             render_block(
@@ -1014,7 +1094,7 @@ pub fn show_with_table_editing(
                                 revision,
                                 false,
                                 marks,
-                                selection,
+                                hits,
                             );
                         }
                         ui.add_space(6.0);
@@ -1027,7 +1107,75 @@ pub fn show_with_table_editing(
             ui.add_space(vertical);
             table_action
         })
-        .inner
+        .inner;
+    let painted = ui
+        .data(|data| data.get_temp::<Vec<SpanHit>>(hits))
+        .unwrap_or_default();
+    apply_preview_selection(ui, &painted, selection, pointer);
+    action
+}
+
+/// Turns the pointer into a preview selection: a press selects the word under
+/// it, and a held drag extends the range to the span nearest the pointer.
+fn apply_preview_selection(
+    ui: &Ui,
+    hits: &[SpanHit],
+    selection: egui::Id,
+    pointer: Option<egui::Pos2>,
+) {
+    let Some(pos) = pointer else {
+        return;
+    };
+    let (pressed, down) = ui.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.pointer.primary_down(),
+        )
+    });
+    if pressed {
+        let Some(hit) = hits.iter().find(|hit| hit.rect.contains(pos)) else {
+            return;
+        };
+        let caret = hit.caret(pos);
+        let occurrence = word_at(&hit.galley.job.text, caret.byte);
+        ui.data_mut(|data| {
+            data.insert_temp(
+                selection,
+                PreviewSelectionState {
+                    press: Some(caret),
+                    range: None,
+                    occurrence,
+                },
+            );
+        });
+    } else if down {
+        let press = ui
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection))
+            .and_then(|state| state.press);
+        let Some(press) = press else {
+            return;
+        };
+        let Some(hit) = hits
+            .iter()
+            .min_by(|left, right| left.distance_to(pos).total_cmp(&right.distance_to(pos)))
+        else {
+            return;
+        };
+        let caret = hit.caret(pos);
+        if caret == press {
+            return;
+        }
+        ui.data_mut(|data| {
+            data.insert_temp(
+                selection,
+                PreviewSelectionState {
+                    press: Some(press),
+                    range: Some((press, caret)),
+                    occurrence: None,
+                },
+            );
+        });
+    }
 }
 
 /// The requested side margin, reduced only when the window is too narrow to
@@ -1047,7 +1195,7 @@ fn render_block(
     revision: u64,
     allow_table_editing: bool,
     marks: PreviewMarks<'_>,
-    selection: egui::Id,
+    hits: egui::Id,
 ) -> Option<TableAction> {
     if block.indent > 0 {
         ui.horizontal(|ui| {
@@ -1062,7 +1210,7 @@ fn render_block(
                     revision,
                     allow_table_editing,
                     marks,
-                    selection,
+                    hits,
                 )
             })
         })
@@ -1078,7 +1226,7 @@ fn render_block(
             revision,
             allow_table_editing,
             marks,
-            selection,
+            hits,
         )
     }
 }
@@ -1093,7 +1241,7 @@ fn render_block_quoted(
     revision: u64,
     allow_table_editing: bool,
     marks: PreviewMarks<'_>,
-    selection: egui::Id,
+    hits: egui::Id,
 ) -> Option<TableAction> {
     if block.quote > 0 {
         ui.horizontal(|ui| {
@@ -1109,7 +1257,7 @@ fn render_block_quoted(
                     revision,
                     allow_table_editing,
                     marks,
-                    selection,
+                    hits,
                 )
             })
         })
@@ -1125,7 +1273,7 @@ fn render_block_quoted(
             revision,
             allow_table_editing,
             marks,
-            selection,
+            hits,
         )
     }
 }
@@ -1140,7 +1288,7 @@ fn render_block_body(
     revision: u64,
     allow_table_editing: bool,
     marks: PreviewMarks<'_>,
-    selection: egui::Id,
+    hits: egui::Id,
 ) -> Option<TableAction> {
     match &block.kind {
         BlockKind::Heading { level, spans } => {
@@ -1151,12 +1299,12 @@ fn render_block_body(
                 4 => 17.0,
                 _ => 15.0,
             };
-            render_spans(ui, spans, size, true, index, marks, selection);
+            render_spans(ui, spans, size, true, index, marks, hits);
             ui.add_space(4.0);
             None
         }
         BlockKind::Paragraph(spans) => {
-            render_spans(ui, spans, 14.0, false, index, marks, selection);
+            render_spans(ui, spans, 14.0, false, index, marks, hits);
             None
         }
         BlockKind::ListItem {
@@ -1168,7 +1316,7 @@ fn render_block_body(
                 ui.add_space(*depth as f32 * 18.0);
                 ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
-                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, index, marks, selection));
+                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, index, marks, hits));
             });
             None
         }
@@ -2618,6 +2766,7 @@ fn render_table_span(ui: &mut Ui, span: &Span, header: bool, marks: PreviewMarks
     span_label(ui, span, job, true);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_spans(
     ui: &mut Ui,
     spans: &[Span],
@@ -2625,10 +2774,10 @@ fn render_spans(
     strong: bool,
     block: usize,
     marks: PreviewMarks<'_>,
-    selection: egui::Id,
+    hits: egui::Id,
 ) {
     ui.horizontal_wrapped(|ui| {
-        render_spans_inline(ui, spans, size, strong, block, marks, selection);
+        render_spans_inline(ui, spans, size, strong, block, marks, hits);
     });
 }
 
@@ -2862,16 +3011,9 @@ fn render_spans_inline(
     strong: bool,
     block: usize,
     marks: PreviewMarks<'_>,
-    selection: egui::Id,
+    hits: egui::Id,
 ) {
     ui.spacing_mut().item_spacing.x = 0.0;
-    let (pressed, down, pointer) = ui.input(|input| {
-        (
-            input.pointer.primary_pressed(),
-            input.pointer.primary_down(),
-            input.pointer.interact_pos(),
-        )
-    });
     for (span_index, span) in spans.iter().enumerate() {
         if span.text.is_empty() {
             continue;
@@ -2884,50 +3026,18 @@ fn render_spans_inline(
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let response = span_label(ui, span, galley.clone(), false);
         // Links keep their click, so a press on one never starts a selection.
-        let Some(pos) = pointer.filter(|pos| response.rect.contains(*pos)) else {
-            continue;
-        };
         if span.link.is_some() {
             continue;
         }
-        let local = pos - response.rect.min;
-        let char_index = galley.cursor_from_pos(local).index.0;
-        let caret = PreviewCaret {
-            block,
-            span: span_index,
-            byte: byte_of_char(&galley.job.text, char_index),
-        };
-        if pressed {
-            // A plain click selects the word under the pointer and tints its
-            // other occurrences; a drag replaces that with the dragged range.
-            let occurrence = word_at(&galley.job.text, caret.byte);
-            ui.data_mut(|data| {
-                data.insert_temp(
-                    selection,
-                    PreviewSelectionState {
-                        press: Some(caret),
-                        range: None,
-                        occurrence,
-                    },
-                );
-            });
-        } else if down {
-            let press = ui
-                .data(|data| data.get_temp::<PreviewSelectionState>(selection))
-                .and_then(|state| state.press);
-            if let Some(press) = press.filter(|press| *press != caret) {
-                ui.data_mut(|data| {
-                    data.insert_temp(
-                        selection,
-                        PreviewSelectionState {
-                            press: Some(press),
-                            range: Some((press, caret)),
-                            occurrence: None,
-                        },
-                    );
+        ui.data_mut(|data| {
+            data.get_temp_mut_or_default::<Vec<SpanHit>>(hits)
+                .push(SpanHit {
+                    block,
+                    span: span_index,
+                    rect: response.rect,
+                    galley,
                 });
-            }
-        }
+        });
     }
 }
 
@@ -4536,6 +4646,105 @@ mod tests {
             .unwrap_or_default();
         assert!(state.range.is_some(), "the drag leaves a range: {state:?}");
         assert_eq!(state.occurrence, None, "a drag drops the clicked word");
+    }
+
+    #[test]
+    fn auto_scroll_speeds_up_toward_and_past_the_edge() {
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        assert_eq!(
+            auto_scroll_step(300.0, viewport),
+            0.0,
+            "the middle is still"
+        );
+        assert_eq!(
+            auto_scroll_step(580.0, viewport),
+            0.0,
+            "the band starts at the edge"
+        );
+        assert!(
+            auto_scroll_step(595.0, viewport) > 0.0,
+            "near the bottom scrolls down"
+        );
+        assert!(
+            auto_scroll_step(700.0, viewport) > auto_scroll_step(605.0, viewport),
+            "the further past the edge, the faster"
+        );
+        assert!(
+            auto_scroll_step(5.0, viewport) < 0.0,
+            "near the top scrolls up"
+        );
+        assert_eq!(auto_scroll_step(5000.0, viewport), 30.0, "capped below");
+        assert_eq!(auto_scroll_step(-5000.0, viewport), -30.0, "capped above");
+    }
+
+    #[test]
+    fn dragging_past_the_bottom_scrolls_and_keeps_extending() {
+        let mut body = String::new();
+        for index in 0..40 {
+            body.push_str(&format!("para {index}\n\n"));
+        }
+        let doc = parse(&body, false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut press = None;
+        let mut range = None;
+        for frame_index in 0..14 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if frame_index == 1 {
+                let pos = press.expect("press position");
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            if frame_index >= 2 {
+                // Held well below the preview while the button stays down.
+                raw.events
+                    .push(egui::Event::PointerMoved(egui::pos2(400.0, 700.0)));
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            if frame_index == 0 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                press = texts
+                    .iter()
+                    .find(|(text, ..)| text == "para 0")
+                    .map(|(_, x, _, y)| egui::pos2(x + 2.0, y + 7.0));
+            }
+            range = ctx
+                .data(|data| data.get_temp::<PreviewSelectionState>(selection_id(1)))
+                .unwrap_or_default()
+                .range;
+        }
+
+        let (start, end) = range.expect("the drag leaves a range");
+        assert_eq!(start.block, 0, "the range starts where the press did");
+        assert!(
+            end.block > 3,
+            "scrolling keeps feeding the drag new text: {end:?}"
+        );
     }
 
     #[test]
