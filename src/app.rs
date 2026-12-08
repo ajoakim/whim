@@ -21,6 +21,7 @@ use crate::journal::{RecoveredSession, journal_from_live_process, recovery_dir, 
 use crate::lineindex::Exactness;
 use crate::markdown;
 use crate::open::{self, OpenResult};
+use crate::reveal;
 use crate::save::SaveMsg;
 use crate::search::{self, CompiledQuery, ScanConfig};
 use crate::selection::Selection;
@@ -74,6 +75,207 @@ struct Tab {
     search: SearchState,
 }
 
+/// A tab context-menu command. The strip only records the choice while it is
+/// iterating the tab list; the app applies it once the strip has been drawn.
+#[derive(Debug)]
+enum TabMenuAction {
+    Reveal(PathBuf),
+    Copy { text: String, notice: &'static str },
+    NewTab,
+    CloseOthers(usize),
+    CloseRight(usize),
+}
+
+/// What the tab strip asked for during one frame. Actions are applied after the
+/// strip has been drawn, so nothing mutates the tab list it is iterating.
+#[derive(Debug, Default)]
+struct TabStripActions {
+    activate: Option<usize>,
+    close: Option<usize>,
+    new_tab: bool,
+    move_to: Option<(usize, usize)>,
+    menu: Option<TabMenuAction>,
+    /// Absolute horizontal scroll offset requested by the `<`/`>` controls.
+    scroll_to: Option<f32>,
+}
+
+/// One tab as painted this pass. The rects are collected before any painting so
+/// a drag can draw its insertion caret once every gap is known.
+struct DrawnTab {
+    rect: egui::Rect,
+    close_rect: egui::Rect,
+    title: Arc<egui::Galley>,
+    color: egui::Color32,
+    active: bool,
+    hovered: bool,
+    dragging: bool,
+    show_close: bool,
+    over_close: bool,
+}
+
+/// Horizontal padding inside a tab, before the title and after the close glyph.
+const TAB_PAD_X: f32 = 10.0;
+/// Width always reserved for the close glyph so tabs never shift on hover.
+const TAB_CLOSE_W: f32 = 18.0;
+const TAB_MIN_W: f32 = 64.0;
+const TAB_MAX_W: f32 = 200.0;
+/// Space reserved after the scroll area for the `<`/`>` controls.
+const TAB_ARROW_W: f32 = 22.0;
+/// Space reserved at the far right for the new-tab button.
+const TAB_PLUS_W: f32 = 26.0;
+/// A title is laid out to one row at this width and ellipsized beyond it.
+const TAB_TITLE_MAX: f32 = 160.0;
+
+/// Lays a tab title out on one row, truncating with `…` when it does not fit.
+fn tab_title_galley(ui: &egui::Ui, title: &str, color: egui::Color32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        title.to_owned(),
+        egui::FontId::proportional(12.0),
+        color,
+    );
+    job.wrap.max_width = TAB_TITLE_MAX;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('\u{2026}');
+    ui.painter().layout_job(job)
+}
+
+/// Paints the active underline, hover/drag fills, title and close glyph.
+fn paint_tab(ui: &egui::Ui, tab: &DrawnTab) {
+    let painter = ui.painter();
+    if tab.active {
+        // The active tab shares the editor's fill so it reads as connected to
+        // the document below, with an accent bar on the top edge where the
+        // floating horizontal scrollbar cannot cover it. A drag overlays the
+        // active fill below, so dragging the active tab visibly moves it too.
+        painter.rect_filled(
+            tab.rect,
+            egui::CornerRadius {
+                nw: 4,
+                ne: 4,
+                sw: 0,
+                se: 0,
+            },
+            theme::dominant(),
+        );
+        painter.rect_filled(
+            egui::Rect::from_min_max(
+                tab.rect.left_top(),
+                egui::pos2(tab.rect.right(), tab.rect.top() + 2.0),
+            ),
+            egui::CornerRadius::ZERO,
+            theme::accent(),
+        );
+    }
+    if tab.dragging {
+        painter.rect_filled(tab.rect, egui::CornerRadius::same(4), theme::drop_fill());
+    } else if !tab.active && tab.hovered {
+        painter.rect_filled(tab.rect, egui::CornerRadius::same(4), theme::separator());
+    }
+    painter.galley(
+        egui::pos2(
+            tab.rect.left() + TAB_PAD_X,
+            tab.rect.center().y - tab.title.size().y / 2.0,
+        ),
+        tab.title.clone(),
+        tab.color,
+    );
+    if tab.show_close {
+        if tab.over_close {
+            painter.circle_filled(tab.close_rect.center(), 7.0, theme::separator());
+        }
+        painter.text(
+            tab.close_rect.center(),
+            Align2::CENTER_CENTER,
+            "\u{00d7}",
+            egui::FontId::proportional(13.0),
+            if tab.over_close {
+                theme::text()
+            } else {
+                theme::muted()
+            },
+        );
+    }
+}
+
+/// A 2 px accent bar in the gap the dragged tab would land in.
+fn paint_tab_drag_caret(ui: &egui::Ui, tabs: &[DrawnTab], index: usize) {
+    let Some(first) = tabs.first() else {
+        return;
+    };
+    let x = match tabs.get(index) {
+        Some(tab) => tab.rect.left() - 1.0,
+        None => tabs
+            .last()
+            .map_or(first.rect.right(), |tab| tab.rect.right() + 1.0),
+    };
+    // Keep the caret inside the viewport: the first and last gaps would
+    // otherwise be clipped away by the scroll area.
+    let view = ui.clip_rect();
+    let (low, high) = (view.left() + 1.0, view.right() - 1.0);
+    let x = if low <= high {
+        x.clamp(low, high)
+    } else {
+        view.center().x
+    };
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(x - 1.0, first.rect.top() + 2.0),
+            egui::pos2(x + 1.0, first.rect.bottom() - 2.0),
+        ),
+        egui::CornerRadius::ZERO,
+        theme::accent(),
+    );
+}
+
+/// One of the tab bar's `<`/`>` scroll controls. Disabled arrows stay visible
+/// but muted, so the strip never shifts when the tabs start or stop overflowing.
+fn tab_arrow(ui: &mut egui::Ui, glyph: &str, tip: &str, enabled: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(TAB_ARROW_W, theme::TAB_H), egui::Sense::click());
+    if enabled && response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let color = if !enabled {
+        theme::muted_dim()
+    } else if response.hovered() {
+        theme::text()
+    } else {
+        theme::muted()
+    };
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(14.0),
+        color,
+    );
+    response.on_hover_text(tip)
+}
+
+/// The tab Ctrl+Tab / Ctrl+Shift+Tab should switch to, if either shortcut was
+/// pressed. The shifted shortcut is consumed first on purpose: egui's logical
+/// modifier matching lets Shift+Ctrl+Tab also satisfy Ctrl+Tab, so checking the
+/// specific one second would make "previous" cycle forward.
+fn tab_cycle_target(
+    input: &mut egui::InputState,
+    active: usize,
+    count: usize,
+    next: &KeyboardShortcut,
+    prev: &KeyboardShortcut,
+) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    if input.consume_shortcut(prev) {
+        Some((active + count - 1) % count)
+    } else if input.consume_shortcut(next) {
+        Some((active + 1) % count)
+    } else {
+        None
+    }
+}
+
 /// In-flight close confirmation for a dirty tab (05-02, OPEN-01).
 enum ClosePrompt {
     /// The native Save / Don't Save / Cancel dialog is up for the tab with this id.
@@ -108,6 +310,12 @@ struct SaveConflictPending {
 pub struct WhimApp {
     tabs: Vec<Tab>,
     active: usize,
+    /// Set when the active tab changes; the strip scrolls that tab into view
+    /// once and then clears it.
+    scroll_active_tab: bool,
+    /// One-frame request from the tab strip's arrow controls. Applied to the
+    /// scroll area on the next frame, then cleared.
+    tab_scroll_request: Option<f32>,
     next_tab_id: u64,
     open_error: Option<String>,
     last_dir: Option<PathBuf>,
@@ -240,6 +448,8 @@ impl WhimApp {
         Self {
             tabs: Vec::new(),
             active: 0,
+            scroll_active_tab: false,
+            tab_scroll_request: None,
             next_tab_id: 1,
             open_error: None,
             last_dir: None,
@@ -534,6 +744,399 @@ impl WhimApp {
                 .show_error(format!("Could not save theme: {error}"));
         }
         ctx.request_repaint();
+    }
+
+    /// Draws the tab strip and reports what the user asked for. Separate from
+    /// `update` so a headless test can drive real egui pointer events through
+    /// the same layout, drag and context-menu code.
+    fn tab_strip(
+        &self,
+        ui: &mut egui::Ui,
+        close_text: &str,
+        new_tab_text: &str,
+        scroll_active: bool,
+        scroll_request: Option<f32>,
+    ) -> TabStripActions {
+        let mut actions = TabStripActions::default();
+        if !self.tabs.is_empty() {
+            egui::Panel::top("tabs")
+                .exact_size(theme::TAB_H)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::secondary())
+                        .inner_margin(egui::Margin::symmetric(8, 0)),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        // The + and arrow controls sit outside the scroll area,
+                        // so they stay reachable however many tabs overflow.
+                        let gap = ui.spacing().item_spacing.x;
+                        let controls_width = TAB_PLUS_W + TAB_ARROW_W * 2.0;
+                        let strip_width =
+                            (ui.available_width() - controls_width - gap * 3.0).max(0.0);
+                        let output = ui.allocate_ui_with_layout(
+                            vec2(strip_width, theme::TAB_H),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                // A horizontal-only scroll area would otherwise
+                                // ignore the vertical wheel. Allow it to use the
+                                // ordinary wheel over the tabs; shift+wheel still
+                                // works as the explicit horizontal gesture.
+                                ui.style_mut().always_scroll_the_only_direction = true;
+                                let mut scroll = egui::ScrollArea::horizontal()
+                                    .id_salt("tab_strip")
+                                    // Keep the strip's full width even with one
+                                    // tab, so the arrows stay at its far end.
+                                    .auto_shrink([false, false]);
+                                if let Some(offset) = scroll_request {
+                                    scroll = scroll.horizontal_scroll_offset(offset);
+                                }
+                                scroll.show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let pointer = ui.ctx().input(|i| i.pointer.interact_pos());
+                                            let mut drawn: Vec<DrawnTab> = Vec::new();
+                                            let mut drag_from = None;
+                                            let mut drag_stopped = false;
+                                            for (i, tab) in self.tabs.iter().enumerate() {
+                                                let is_active = i == self.active;
+                                                let (title, pending) = match &tab.doc {
+                                                    Some(doc) => {
+                                                        let base = truncate_middle(&doc.name, 30);
+                                                        let title = if doc.is_dirty() {
+                                                            format!("\u{2022} {base}")
+                                                        } else {
+                                                            base
+                                                        };
+                                                        (title, false)
+                                                    }
+                                                    // Still opening: `nameâ€¦` until the open
+                                                    // worker lands, in MUTED like before.
+                                                    None => {
+                                                        let name = tab
+                                                            .pending_open
+                                                            .as_ref()
+                                                            .map(|p| {
+                                                                truncate_middle(
+                                                                    &open::display_name(&p.path),
+                                                                    30,
+                                                                )
+                                                            })
+                                                            .unwrap_or_else(|| "Untitled".to_owned());
+                                                        (format!("{name}\u{2026}"), true)
+                                                    }
+                                                };
+                                                let color = if pending || !is_active {
+                                                    theme::muted()
+                                                } else {
+                                                    theme::text()
+                                                };
+                                                let galley = tab_title_galley(ui, &title, color);
+                                                let width = (TAB_PAD_X * 2.0
+                                                    + galley.size().x
+                                                    + TAB_CLOSE_W)
+                                                    .clamp(TAB_MIN_W, TAB_MAX_W);
+                                                let (rect, resp) = ui.allocate_exact_size(
+                                                    vec2(width, theme::TAB_H),
+                                                    egui::Sense::click_and_drag(),
+                                                );
+                                                if is_active && scroll_active {
+                                                    // Only scrolls when the tab is not already
+                                                    // fully visible, so clicking never jumps.
+                                                    ui.scroll_to_rect(rect, None);
+                                                }
+                                                let close_rect = egui::Rect::from_center_size(
+                                                    egui::pos2(rect.right() - TAB_PAD_X - 7.0, rect.center().y),
+                                                    vec2(14.0, 14.0),
+                                                );
+                                                let hovered = resp.hovered();
+                                                let over_close = hovered
+                                                    && pointer.is_some_and(|p| close_rect.contains(p));
+                                                let dragging = resp.dragged() || resp.drag_stopped();
+                                                let show_close = is_active || hovered || dragging;
+                                                if hovered {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                }
+                                                if resp.dragged() {
+                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                                                    drag_from = Some(i);
+                                                }
+                                                if resp.drag_started() || resp.drag_stopped() {
+                                                    drag_from = Some(i);
+                                                }
+                                                if resp.drag_stopped() {
+                                                    drag_stopped = true;
+                                                }
+                                                if resp.clicked() {
+                                                    // Only the glyph that is actually painted may
+                                                    // close; a touch tap at the tab's right edge
+                                                    // while the glyph is hidden selects instead.
+                                                    if show_close
+                                                        && pointer.is_some_and(|p| close_rect.contains(p))
+                                                    {
+                                                        actions.close = Some(i);
+                                                    } else {
+                                                        actions.activate = Some(i);
+                                                    }
+                                                }
+                                                if resp.clicked_by(egui::PointerButton::Middle) {
+                                                    actions.close = Some(i);
+                                                }
+                                                let is_last = i + 1 == self.tabs.len();
+                                                resp.clone().context_menu(|ui| {
+                                                    // Built only when the menu is actually
+                                                    // open, so a strip full of tabs does not
+                                                    // clone every path and name per frame.
+                                                    let tab_path = tab
+                                                        .doc
+                                                        .as_ref()
+                                                        .and_then(|doc| doc.path.clone())
+                                                        .or_else(|| {
+                                                            tab.pending_open.as_ref().map(|p| p.path.clone())
+                                                        });
+                                                    let tab_name = tab
+                                                        .doc
+                                                        .as_ref()
+                                                        .map(|doc| doc.name.clone())
+                                                        .or_else(|| {
+                                                            tab.pending_open
+                                                                .as_ref()
+                                                                .map(|p| open::display_name(&p.path))
+                                                        })
+                                                        .unwrap_or_else(|| "Untitled".to_owned());
+                                                    ui.set_min_width(190.0);
+                                                    if let Some(path) = &tab_path {
+                                                        if ui
+                                                            .add_enabled(
+                                                                path.is_file(),
+                                                                egui::Button::new("Open File Location"),
+                                                            )
+                                                            .on_disabled_hover_text(
+                                                                "The file is no longer on disk",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.menu =
+                                                                Some(TabMenuAction::Reveal(path.clone()));
+                                                            ui.close();
+                                                        }
+                                                        if ui.button("Copy Full Path").clicked() {
+                                                            actions.menu = Some(TabMenuAction::Copy {
+                                                                text: path.display().to_string(),
+                                                                notice: "Full path copied",
+                                                            });
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                    if ui.button("Copy File Name").clicked() {
+                                                        actions.menu = Some(TabMenuAction::Copy {
+                                                            text: tab_name.clone(),
+                                                            notice: "File name copied",
+                                                        });
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if ui.button("New Tab").clicked() {
+                                                        actions.menu = Some(TabMenuAction::NewTab);
+                                                        ui.close();
+                                                    }
+                                                    ui.separator();
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new("Close Tab")
+                                                                .shortcut_text(close_text.to_owned()),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.close = Some(i);
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .button("Close Other Tabs")
+                                                        .on_hover_text(
+                                                            "Tabs with unsaved changes stay open",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.menu = Some(TabMenuAction::CloseOthers(i));
+                                                        ui.close();
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_last,
+                                                            egui::Button::new("Close Tabs to the Right"),
+                                                        )
+                                                        .on_hover_text(
+                                                            "Tabs with unsaved changes stay open",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        actions.menu = Some(TabMenuAction::CloseRight(i));
+                                                        ui.close();
+                                                    }
+                                                });
+                                                let _ = resp.on_hover_ui(|ui| {
+                                                    let tooltip = match (&tab.doc, &tab.pending_open) {
+                                                        (Some(doc), _) => doc
+                                                            .path
+                                                            .as_ref()
+                                                            .map(|p| p.display().to_string())
+                                                            .unwrap_or_else(|| "Untitled tab".to_owned()),
+                                                        (None, Some(pending)) => {
+                                                            format!("Opening {}", pending.path.display())
+                                                        }
+                                                        (None, None) => "Untitled tab".to_owned(),
+                                                    };
+                                                    ui.label(tooltip);
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Drag to reorder \u{00b7} Right-click for tab actions",
+                                                        )
+                                                        .size(11.0)
+                                                        .color(theme::muted()),
+                                                    );
+                                                });
+                                                drawn.push(DrawnTab {
+                                                    rect,
+                                                    close_rect,
+                                                    title: galley,
+                                                    color,
+                                                    active: is_active,
+                                                    hovered,
+                                                    dragging,
+                                                    show_close,
+                                                    over_close,
+                                                });
+                                            }
+                                            let insert_at = pointer.map(|p| {
+                                                drawn
+                                                    .iter()
+                                                    .position(|tab| p.x < tab.rect.center().x)
+                                                    .unwrap_or(drawn.len())
+                                            });
+                                            if drag_from.is_some()
+                                                && let Some(at) = insert_at
+                                            {
+                                                paint_tab_drag_caret(ui, &drawn, at);
+                                            }
+                                            if drag_stopped
+                                                && let (Some(from), Some(at)) = (drag_from, insert_at)
+                                            {
+                                                actions.move_to = Some((from, at));
+                                            }
+                                            for tab in &drawn {
+                                                paint_tab(ui, tab);
+                                            }
+                                            // Dragging into either edge scrolls the
+                                            // strip so a tab can be moved past the
+                                            // visible viewport.
+                                            if drag_from.is_some()
+                                                && let Some(p) = pointer
+                                            {
+                                                let view = ui.clip_rect();
+                                                let edge = 30.0;
+                                                // Time-based so a 144 Hz window scrolls
+                                                // at the same speed as a 60 Hz one.
+                                                let dt = ui
+                                                    .input(|i| i.stable_dt)
+                                                    .clamp(1.0 / 240.0, 1.0 / 30.0);
+                                                let step = 1080.0 * dt;
+                                                let mut delta = 0.0;
+                                                if p.x > view.right() - edge {
+                                                    delta = -step
+                                                        * ((p.x - (view.right() - edge)) / edge)
+                                                            .clamp(0.0, 1.0);
+                                                } else if p.x < view.left() + edge {
+                                                    delta = step
+                                                        * (((view.left() + edge) - p.x) / edge)
+                                                            .clamp(0.0, 1.0);
+                                                }
+                                                if delta != 0.0 {
+                                                    // Positive delta moves the content
+                                                    // right; scrolling toward the right
+                                                    // edge moves it left.
+                                                    ui.scroll_with_delta(vec2(delta, 0.0));
+                                                    ui.ctx().request_repaint();
+                                                }
+                                            }
+                                        });
+                                    })
+                            },
+                        )
+                        .inner;
+                        let max_offset =
+                            (output.content_size.x - output.inner_rect.width()).max(0.0);
+                        let offset = output.state.clamped_offset().x;
+                        let page = (output.inner_rect.width() * 0.8).max(80.0);
+                        let can_scroll = max_offset > 0.5;
+                        let at_start = offset <= 0.5;
+                        let at_end = offset >= max_offset - 0.5;
+                        let left_tip = if !can_scroll {
+                            "All tabs are visible"
+                        } else if at_start {
+                            "Already at the first tab"
+                        } else {
+                            "Scroll tabs left"
+                        };
+                        let right_tip = if !can_scroll {
+                            "All tabs are visible"
+                        } else if at_end {
+                            "Already at the last tab"
+                        } else {
+                            "Scroll tabs right"
+                        };
+                        let left_enabled = can_scroll && !at_start;
+                        let left = tab_arrow(ui, "<", left_tip, left_enabled);
+                        if left_enabled && left.clicked() {
+                            actions.scroll_to = Some((offset - page).max(0.0));
+                        }
+                        let right_enabled = can_scroll && !at_end;
+                        let right = tab_arrow(ui, ">", right_tip, right_enabled);
+                        if right_enabled && right.clicked() {
+                            actions.scroll_to = Some((offset + page).min(max_offset));
+                        }
+                        let (plus_rect, plus) = ui.allocate_exact_size(
+                            vec2(TAB_PLUS_W, theme::TAB_H),
+                            egui::Sense::click(),
+                        );
+                        if plus.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().text(
+                            plus_rect.center(),
+                            Align2::CENTER_CENTER,
+                            "+",
+                            egui::FontId::proportional(15.0),
+                            if plus.hovered() {
+                                theme::text()
+                            } else {
+                                theme::muted()
+                            },
+                        );
+                        if plus
+                            .on_hover_text(format!("New tab ({new_tab_text})"))
+                            .clicked()
+                        {
+                            actions.new_tab = true;
+                        }
+                        // The controls sit outside the ScrollArea, so a wheel
+                        // over them would otherwise be a dead zone at the far
+                        // end of the bar. Treat it as strip scrolling too.
+                        let controls_rect = left.rect.union(right.rect).union(plus_rect);
+                        if can_scroll && ui.rect_contains_pointer(controls_rect) {
+                            let wheel = ui.input(|i| i.smooth_scroll_delta);
+                            let step = wheel.x + wheel.y;
+                            if step != 0.0 {
+                                let target = (offset - step).clamp(0.0, max_offset);
+                                if (target - offset).abs() > 0.01 {
+                                    actions.scroll_to = Some(target);
+                                }
+                            }
+                        }
+                    });
+                });
+        }
+        actions
     }
 
     // ---- Find/Replace panel (06-03/06-04, SRCH-01..05) ----
@@ -1146,6 +1749,7 @@ impl WhimApp {
                 prev.search.cancel_running();
             }
             self.active = idx;
+            self.scroll_active_tab = true;
             self.status.clear();
         }
     }
@@ -1169,6 +1773,7 @@ impl WhimApp {
             self.active = self.tabs.len() - 1;
         }
         if self.active != prev_active {
+            self.scroll_active_tab = true;
             self.status.clear();
         }
         // A close prompt (or pending replay) for the removed tab must not dangle.
@@ -1206,6 +1811,107 @@ impl WhimApp {
                 self.recovery_sessions.push(session);
             }
         }
+    }
+
+    /// Moves the tab at `from` into the gap before `insert_at` (`0..=len`, where
+    /// `len` is after the last tab). The active tab follows its document, so a
+    /// reorder never changes what is in view.
+    fn move_tab(&mut self, from: usize, insert_at: usize) {
+        if from >= self.tabs.len() {
+            return;
+        }
+        let mut to = insert_at.min(self.tabs.len());
+        if to > from {
+            to -= 1;
+        }
+        if to == from {
+            return;
+        }
+        let active_id = self.tabs.get(self.active).map(|tab| tab.id);
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if let Some(id) = active_id {
+            self.active = self.tab_index(id).unwrap_or(0);
+        }
+    }
+
+    /// Applies a tab menu command that does not need the deferred post-frame
+    /// close path (reveal, clipboard, new tab).
+    fn apply_tab_action(&mut self, ctx: &egui::Context, action: TabMenuAction) {
+        match action {
+            TabMenuAction::Reveal(path) => {
+                if let Err(error) = reveal::reveal(&path) {
+                    self.status.show_error(error);
+                }
+            }
+            TabMenuAction::Copy { text, notice } => {
+                ctx.copy_text(text);
+                self.status.show(notice, Some(NOTICE_TTL));
+                ctx.request_repaint_after(NOTICE_TTL);
+            }
+            TabMenuAction::NewTab => {
+                self.new_tab();
+            }
+            // Bulk closes are handled by the caller; a single close goes through
+            // TabStripActions::close so it is deferred past this frame.
+            TabMenuAction::CloseOthers(_) | TabMenuAction::CloseRight(_) => {}
+        }
+    }
+
+    /// Closes every clean tab to the right of `anchor_idx`, or every clean tab
+    /// other than it. Tabs with unsaved edits are kept rather than raising one
+    /// dialog per tab; the status line reports both counts.
+    fn close_tabs_where(&mut self, anchor_idx: usize, right_only: bool) {
+        if !self.commit_all_table_edits() {
+            return;
+        }
+        if anchor_idx >= self.tabs.len() {
+            return;
+        }
+        let mut clean = Vec::new();
+        let mut unsaved = 0usize;
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let in_scope = if right_only {
+                i > anchor_idx
+            } else {
+                i != anchor_idx
+            };
+            if !in_scope {
+                continue;
+            }
+            if tab.doc.as_ref().is_some_and(Doc::is_dirty) {
+                unsaved += 1;
+            } else {
+                clean.push(tab.id);
+            }
+        }
+        for id in &clean {
+            if let Some(idx) = self.tab_index(*id) {
+                self.close_tab(idx);
+            }
+        }
+        if clean.is_empty() && unsaved == 0 {
+            return;
+        }
+        let closed = clean.len();
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let message = match (closed, unsaved) {
+            (0, kept) => format!("Kept {kept} tab{} with unsaved changes", plural(kept)),
+            (closed, 0) => format!("Closed {closed} tab{}", plural(closed)),
+            (closed, kept) => format!(
+                "Closed {closed} tab{}; kept {kept} with unsaved changes",
+                plural(closed)
+            ),
+        };
+        self.status.show(message, None);
+    }
+
+    fn close_other_tabs(&mut self, anchor_idx: usize) {
+        self.close_tabs_where(anchor_idx, false);
+    }
+
+    fn close_tabs_to_right(&mut self, anchor_idx: usize) {
+        self.close_tabs_where(anchor_idx, true);
     }
 
     /// Requests closing the tab at `tab_idx` (Ã— button, middle-click, Ctrl+W):
@@ -2560,6 +3266,10 @@ impl eframe::App for WhimApp {
         let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
         let new_tab_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::T);
         let close_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
+        // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs on every platform. Ctrl (not
+        // Command) because Cmd+Tab is the macOS app switcher.
+        let next_tab_sc = KeyboardShortcut::new(Modifiers::CTRL, Key::Tab);
+        let prev_tab_sc = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
         let quit_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
         let open_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
         let save_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
@@ -2594,6 +3304,15 @@ impl eframe::App for WhimApp {
             if ui.input_mut(|i| i.consume_shortcut(&new_tab_sc)) {
                 // Ctrl+T (05-02, OPEN-01): new Untitled tab after the active one.
                 self.add_tab();
+            }
+            if !self.tabs.is_empty() {
+                let count = self.tabs.len();
+                let target = ui.input_mut(|i| {
+                    tab_cycle_target(i, self.active, count, &next_tab_sc, &prev_tab_sc)
+                });
+                if let Some(target) = target {
+                    self.activate(target);
+                }
             }
             if ui.input_mut(|i| i.consume_shortcut(&close_sc)) {
                 // Ctrl+W (05-02): close the active tab through the prompt flow.
@@ -2758,10 +3477,12 @@ impl eframe::App for WhimApp {
         }
 
         let new_text = ctx.format_shortcut(&new_sc);
+        let new_tab_text = ctx.format_shortcut(&new_tab_sc);
         let open_text = ctx.format_shortcut(&open_sc);
         let save_text = ctx.format_shortcut(&save_sc);
         let save_as_text = ctx.format_shortcut(&save_as_sc);
         let quit_text = ctx.format_shortcut(&quit_sc);
+        let close_text = ctx.format_shortcut(&close_sc);
         let undo_text = ctx.format_shortcut(&undo_sc);
         let redo_text = ctx.format_shortcut(&redo_sc);
         let cut_text_sc = ctx.format_shortcut(&cut_sc);
@@ -3168,121 +3889,42 @@ impl eframe::App for WhimApp {
 
         // Tab strip (24 pt, UI-SPEC D-08/D-11, 05-02 OPEN-01): visible when at
         // least one tab is open; `â€¢` dirty prefix, `Ã—` close button on hover/active,
-        // accent underline on the active tab, horizontal scroll on overflow.
-        // Virtualization budget: one label-button + one close button per tab and no
-        // per-tab layout caches, so hundreds of tabs stay responsive; the labels are
-        // the only per-tab cost.
-        if !self.tabs.is_empty() {
-            let mut activate_idx = None;
-            let mut close_idx = None;
-            egui::Panel::top("tabs")
-                .exact_size(theme::TAB_H)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(theme::secondary())
-                        .inner_margin(egui::Margin::symmetric(8, 0)),
-                )
-                .show(ui, |ui| {
-                    egui::ScrollArea::horizontal()
-                        .id_salt("tab_strip")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                for (i, tab) in self.tabs.iter().enumerate() {
-                                    let is_active = i == self.active;
-                                    let (title, color, full_path) = match &tab.doc {
-                                        Some(doc) => {
-                                            let base = truncate_middle(&doc.name, 30);
-                                            let title = if doc.is_dirty() {
-                                                format!("\u{2022} {base}")
-                                            } else {
-                                                base
-                                            };
-                                            let path = doc
-                                                .path
-                                                .as_ref()
-                                                .map(|p| p.display().to_string())
-                                                .unwrap_or_else(|| doc.name.clone());
-                                            (
-                                                title,
-                                                if is_active {
-                                                    theme::text()
-                                                } else {
-                                                    theme::muted()
-                                                },
-                                                path,
-                                            )
-                                        }
-                                        // Still opening: `nameâ€¦` in MUTED until the
-                                        // open worker lands.
-                                        None => {
-                                            let name = tab
-                                                .pending_open
-                                                .as_ref()
-                                                .map(|p| {
-                                                    truncate_middle(
-                                                        &open::display_name(&p.path),
-                                                        30,
-                                                    )
-                                                })
-                                                .unwrap_or_else(|| "Untitled".to_owned());
-                                            (
-                                                format!("{name}\u{2026}"),
-                                                theme::muted(),
-                                                String::new(),
-                                            )
-                                        }
-                                    };
-                                    let resp = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(title).size(12.0).color(color),
-                                        )
-                                        .frame(false),
-                                    );
-                                    let resp = if full_path.is_empty() {
-                                        resp
-                                    } else {
-                                        resp.on_hover_text(full_path)
-                                    };
-                                    if is_active {
-                                        let r = resp.rect;
-                                        ui.painter().line_segment(
-                                            [
-                                                egui::pos2(r.left(), r.bottom() + 2.0),
-                                                egui::pos2(r.right(), r.bottom() + 2.0),
-                                            ],
-                                            Stroke::new(2.0, theme::accent()),
-                                        );
-                                    }
-                                    if resp.clicked() {
-                                        activate_idx = Some(i);
-                                    }
-                                    if resp.clicked_by(egui::PointerButton::Middle) {
-                                        close_idx = Some(i);
-                                    }
-                                    if resp.hovered() || is_active {
-                                        let x = ui.add(
-                                            egui::Button::new(
-                                                RichText::new("\u{d7}")
-                                                    .size(12.0)
-                                                    .color(theme::muted()),
-                                            )
-                                            .frame(false),
-                                        );
-                                        if x.clicked() {
-                                            close_idx = Some(i);
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                });
-            if let Some(i) = activate_idx {
-                self.activate(i);
-            }
-            if let Some(i) = close_idx {
-                close_after_ui = Some(i);
-            }
+        // accent underline on the active tab, and horizontal scrolling on overflow
+        // (mouse wheel over the strip, or the `<`/`>` buttons at its far end).
+        // Each tab is one custom-painted widget (title, close glyph and drag hit
+        // area share it) with no per-tab layout cache; the title string and galley
+        // are the only per-tab work, so hundreds of tabs stay responsive. Drag to
+        // reorder, middle-click to close, right-click for path and bulk-close actions.
+        let scroll_request = self.tab_scroll_request.take();
+        let tab_actions = self.tab_strip(
+            ui,
+            &close_text,
+            &new_tab_text,
+            self.scroll_active_tab,
+            scroll_request,
+        );
+        self.scroll_active_tab = false;
+        if let Some(offset) = tab_actions.scroll_to {
+            self.tab_scroll_request = Some(offset);
+            ctx.request_repaint();
+        }
+        if let Some(i) = tab_actions.activate {
+            self.activate(i);
+        }
+        if let Some((from, at)) = tab_actions.move_to {
+            self.move_tab(from, at);
+        }
+        if tab_actions.new_tab {
+            self.new_tab();
+        }
+        match tab_actions.menu {
+            Some(TabMenuAction::CloseOthers(i)) => self.close_other_tabs(i),
+            Some(TabMenuAction::CloseRight(i)) => self.close_tabs_to_right(i),
+            Some(action) => self.apply_tab_action(&ctx, action),
+            None => {}
+        }
+        if let Some(i) = tab_actions.close {
+            close_after_ui = Some(i);
         }
 
         // Recovery banner (D-11, SAVE-09): leftover journals from a crash offer
@@ -5010,6 +5652,923 @@ mod tests {
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
             theme::palette_for(theme::ThemeMode::Dark).dominant
+        );
+    }
+
+    #[test]
+    fn move_tab_reorders_and_keeps_the_active_tab() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        app.add_tab();
+        let ids: Vec<u64> = app.tabs.iter().map(|tab| tab.id).collect();
+        app.activate(1);
+
+        // Drag the first tab into the gap just before the last tab.
+        app.move_tab(0, 2);
+        assert_eq!(
+            app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[0], ids[2]]
+        );
+        assert_eq!(
+            app.active_tab().expect("active tab").id,
+            ids[1],
+            "the active document stays in view across a reorder"
+        );
+
+        // Dragging the active tab itself keeps it active at its new slot.
+        app.move_tab(0, 3);
+        assert_eq!(
+            app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[1]]
+        );
+        assert_eq!(app.active_tab().expect("active tab").id, ids[1]);
+
+        // A drop in the tab's own gap, or past the end clamp, is a no-op.
+        app.move_tab(2, 2);
+        app.move_tab(99, 0);
+        assert_eq!(
+            app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[2], ids[1]]
+        );
+    }
+
+    #[test]
+    fn close_tabs_to_the_right_closes_clean_tabs() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        app.add_tab();
+        let first = app.tabs[0].id;
+        assert_eq!(app.active, 2, "each new tab starts active");
+
+        app.close_tabs_to_right(0);
+
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, first);
+        assert_eq!(app.active, 0, "active falls back to the surviving tab");
+    }
+
+    #[test]
+    fn bulk_close_keeps_tabs_with_unsaved_edits() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        app.add_tab();
+        let ids: Vec<u64> = app.tabs.iter().map(|tab| tab.id).collect();
+        let kept = app.tabs[1].doc.as_mut().expect("middle tab doc");
+        kept.journal_broken = true;
+        kept.apply_edit(0..0, b"unsaved", EditOrigin::Text, false)
+            .expect("edit the middle tab");
+        assert!(app.tabs[1].doc.as_ref().expect("middle doc").is_dirty());
+
+        // Close Other Tabs from the first tab closes the clean third tab only.
+        app.close_other_tabs(0);
+        assert_eq!(
+            app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[0], ids[1]]
+        );
+
+        // Close Tabs to the Right keeps the unsaved tab open.
+        app.close_tabs_to_right(0);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[1].id, ids[1]);
+        assert!(app.tabs[1].doc.as_ref().expect("kept doc").is_dirty());
+    }
+
+    /// Painted text and where it landed, including clipped tabs: a scrolled-out
+    /// tab still records a shape, so its position proves whether the strip moved.
+    fn strip_painted(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn visit(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.text().to_owned(),
+                    egui::Rect::from_min_size(text.pos, text.galley.size()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    /// Runs one real tab-strip frame headlessly and returns its actions and the
+    /// text it painted (including context-menu layers).
+    fn strip_frame(
+        app: &WhimApp,
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (TabStripActions, Vec<String>) {
+        strip_frame_sized(app, ctx, 800.0, time, events)
+    }
+
+    fn strip_frame_sized(
+        app: &WhimApp,
+        ctx: &egui::Context,
+        width: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (TabStripActions, Vec<String>) {
+        let (actions, painted) = strip_frame_observed(app, ctx, width, time, events);
+        (actions, painted.into_iter().map(|(text, _)| text).collect())
+    }
+
+    fn strip_frame_observed(
+        app: &WhimApp,
+        ctx: &egui::Context,
+        width: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> (TabStripActions, Vec<(String, egui::Rect)>) {
+        strip_frame_observed_request(app, ctx, width, time, events, None)
+    }
+
+    fn strip_frame_observed_request(
+        app: &WhimApp,
+        ctx: &egui::Context,
+        width: f32,
+        time: f64,
+        events: Vec<egui::Event>,
+        scroll_request: Option<f32>,
+    ) -> (TabStripActions, Vec<(String, egui::Rect)>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, 160.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut actions = None;
+        let output = ctx.run_ui(input, |ui| {
+            actions = Some(app.tab_strip(
+                ui,
+                "Ctrl+W",
+                "Ctrl+T",
+                app.scroll_active_tab,
+                scroll_request,
+            ));
+        });
+        let painted = strip_painted(&output);
+        output.drop_without_applying_deltas();
+        (actions.expect("the strip draws"), painted)
+    }
+
+    /// Runs one real shell frame (menu bar, tab strip, editor) headlessly.
+    fn app_frame(
+        app: &mut WhimApp,
+        ctx: &egui::Context,
+        frame: &mut eframe::Frame,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Rect)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(360.0, 200.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, frame));
+        let painted = strip_painted(&output);
+        output.drop_without_applying_deltas();
+        painted
+    }
+
+    fn wheel_event(delta_y: f32) -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn twenty_tab_app() -> WhimApp {
+        let mut app = test_app();
+        for i in 0..20 {
+            app.add_tab();
+            let doc = app.tabs[i].doc.as_mut().expect("tab doc");
+            doc.journal_broken = true;
+            doc.name = format!("tab{i:02}");
+        }
+        // add_tab activates each tab and asks for a scroll; these tests drive
+        // the strip directly, so only wheel/arrow input should move it.
+        app.scroll_active_tab = false;
+        app
+    }
+
+    #[test]
+    fn tab_strip_wheel_scrolls_overflowing_tabs() {
+        let app = twenty_tab_app();
+        let ctx = egui::Context::default();
+        let (_, painted) = strip_frame_observed(&app, &ctx, 360.0, 0.0, Vec::new());
+        let tab5_before = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 painted");
+        assert!(
+            tab5_before.left() > 340.0,
+            "tab05 starts outside the viewport: {tab5_before:?}"
+        );
+
+        let pointer = egui::pos2(100.0, 12.0);
+        let _ = strip_frame_observed(
+            &app,
+            &ctx,
+            360.0,
+            0.1,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        let wheel = wheel_event(-120.0);
+        let mut tab5_after = None;
+        for step in 0..30 {
+            let mut events = vec![egui::Event::PointerMoved(pointer)];
+            if step == 0 {
+                events.push(wheel.clone());
+            }
+            let (_, painted) =
+                strip_frame_observed(&app, &ctx, 360.0, 0.2 + step as f64 * 0.1, events);
+            if let Some((_, rect)) = painted.iter().find(|(text, _)| text == "tab05")
+                && rect.left() < 340.0
+            {
+                tab5_after = Some(*rect);
+                break;
+            }
+        }
+        let tab5_after = tab5_after.expect("the wheel scrolls tab05 into view");
+        assert!(
+            tab5_after.left() >= 7.0,
+            "tab05 landed inside the viewport: {tab5_after:?}"
+        );
+    }
+
+    #[test]
+    fn tab_strip_wheel_scrolls_over_the_arrow_controls() {
+        let app = twenty_tab_app();
+        let ctx = egui::Context::default();
+        let (_, painted) = strip_frame_observed(&app, &ctx, 360.0, 0.0, Vec::new());
+        let plus = painted
+            .iter()
+            .find(|(text, _)| text == "+")
+            .map(|(_, rect)| rect.center())
+            .expect("new-tab button");
+        let (actions, _) = strip_frame_observed(
+            &app,
+            &ctx,
+            360.0,
+            0.1,
+            vec![egui::Event::PointerMoved(plus), wheel_event(-120.0)],
+        );
+        let target = actions
+            .scroll_to
+            .expect("a wheel over the controls scrolls the strip");
+        assert!(target > 0.0, "the wheel pages toward later tabs");
+
+        let (_, painted) =
+            strip_frame_observed_request(&app, &ctx, 360.0, 0.2, Vec::new(), Some(target));
+        let tab5 = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 after scrolling over the controls");
+        assert!(tab5.left() < 340.0, "later tabs become visible: {tab5:?}");
+    }
+
+    #[test]
+    fn tab_strip_arrows_are_disabled_when_all_tabs_fit() {
+        let mut app = test_app();
+        app.add_tab();
+        app.scroll_active_tab = false;
+        let ctx = egui::Context::default();
+        let (_, painted) = strip_frame_observed(&app, &ctx, 800.0, 0.0, Vec::new());
+        for glyph in ["<", ">"] {
+            let center = painted
+                .iter()
+                .find(|(text, _)| text == glyph)
+                .map(|(_, rect)| rect.center())
+                .unwrap_or_else(|| panic!("{glyph} painted"));
+            let (actions, _) = strip_frame_observed(&app, &ctx, 800.0, 0.1, click_at(center));
+            assert_eq!(
+                actions.scroll_to, None,
+                "a disabled {glyph} arrow does nothing"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_strip_arrows_scroll_without_changing_the_active_tab() {
+        let app = twenty_tab_app();
+        let active = app.active;
+        let ctx = egui::Context::default();
+        let (_, painted) = strip_frame_observed(&app, &ctx, 360.0, 0.0, Vec::new());
+        let right_rect = painted
+            .iter()
+            .find(|(text, _)| text == ">")
+            .map(|(_, rect)| *rect)
+            .expect("right scroll arrow");
+        let plus_rect = painted
+            .iter()
+            .find(|(text, _)| text == "+")
+            .map(|(_, rect)| *rect)
+            .expect("new-tab button");
+        assert!(
+            right_rect.right() <= plus_rect.left(),
+            "arrows sit before the + button"
+        );
+        assert!(
+            plus_rect.right() > 330.0,
+            "the + button stays at the far right: {plus_rect:?}"
+        );
+
+        let left_start = painted
+            .iter()
+            .find(|(text, _)| text == "<")
+            .map(|(_, rect)| rect.center())
+            .expect("left scroll arrow");
+        let (actions, _) = strip_frame_observed(&app, &ctx, 360.0, 0.1, click_at(left_start));
+        assert_eq!(
+            actions.scroll_to, None,
+            "the left arrow is disabled at the start"
+        );
+
+        let (actions, _) =
+            strip_frame_observed(&app, &ctx, 360.0, 0.2, click_at(right_rect.center()));
+        let target = actions.scroll_to.expect("the right arrow scrolls");
+        assert!(target > 0.0, "the page moves toward later tabs");
+        assert_eq!(app.active, active, "scrolling must not activate a tab");
+
+        let (_, painted) =
+            strip_frame_observed_request(&app, &ctx, 360.0, 0.3, Vec::new(), Some(target));
+        let tab5 = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 painted after the arrow scroll");
+        assert!(
+            tab5.left() < 340.0,
+            "the right arrow reveals later tabs: {tab5:?}"
+        );
+
+        let left = painted
+            .iter()
+            .find(|(text, _)| text == "<")
+            .map(|(_, rect)| rect.center())
+            .expect("left scroll arrow");
+        let (actions, _) = strip_frame_observed(&app, &ctx, 360.0, 0.4, click_at(left));
+        assert_eq!(actions.scroll_to, Some(0.0), "the left arrow returns home");
+
+        let (_, painted) =
+            strip_frame_observed_request(&app, &ctx, 360.0, 0.5, Vec::new(), Some(1_000_000.0));
+        let right_end = painted
+            .iter()
+            .find(|(text, _)| text == ">")
+            .map(|(_, rect)| rect.center())
+            .expect("right scroll arrow at the end");
+        let (actions, _) = strip_frame_observed(&app, &ctx, 360.0, 0.6, click_at(right_end));
+        assert_eq!(
+            actions.scroll_to, None,
+            "the right arrow is disabled at the end"
+        );
+    }
+
+    #[test]
+    fn tab_strip_arrow_request_survives_into_the_next_app_frame() {
+        let mut app = twenty_tab_app();
+        let active = app.active;
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+
+        let painted = app_frame(&mut app, &ctx, &mut frame, 0.0, Vec::new());
+        let right = painted
+            .iter()
+            .find(|(text, _)| text == ">")
+            .map(|(_, rect)| rect.center())
+            .expect("right scroll arrow in the app frame");
+        let _ = app_frame(&mut app, &ctx, &mut frame, 0.1, click_at(right));
+        assert!(
+            app.tab_scroll_request.is_some(),
+            "the app queues the arrow's offset for the next frame"
+        );
+        assert_eq!(app.active, active, "scrolling must not activate a tab");
+
+        let painted = app_frame(&mut app, &ctx, &mut frame, 0.2, Vec::new());
+        assert!(
+            app.tab_scroll_request.is_none(),
+            "the queued offset is consumed on the next frame"
+        );
+        let tab5 = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 in the full app frame");
+        assert!(
+            tab5.left() < 340.0,
+            "the app frame applies the queued scroll: {tab5:?}"
+        );
+    }
+
+    #[test]
+    fn tab_strip_wheel_scrolls_inside_the_app_frame() {
+        let mut app = twenty_tab_app();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let painted = app_frame(&mut app, &ctx, &mut frame, 0.0, Vec::new());
+        let pointer = painted
+            .iter()
+            .find(|(text, _)| text == "tab00")
+            .map(|(_, rect)| rect.center())
+            .expect("tab00 in the app frame");
+        let tab5_before = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 before scrolling");
+        assert!(
+            tab5_before.left() > 340.0,
+            "tab05 starts outside the app viewport: {tab5_before:?}"
+        );
+
+        let _ = app_frame(
+            &mut app,
+            &ctx,
+            &mut frame,
+            0.1,
+            vec![egui::Event::PointerMoved(pointer)],
+        );
+        let wheel = wheel_event(-120.0);
+        let mut tab5_after = None;
+        for step in 0..30 {
+            let mut events = vec![egui::Event::PointerMoved(pointer)];
+            if step == 0 {
+                events.push(wheel.clone());
+            }
+            let painted = app_frame(&mut app, &ctx, &mut frame, 0.2 + step as f64 * 0.1, events);
+            if let Some((_, rect)) = painted.iter().find(|(text, _)| text == "tab05")
+                && rect.left() < 340.0
+            {
+                tab5_after = Some(*rect);
+                break;
+            }
+        }
+        assert!(
+            tab5_after.is_some(),
+            "the wheel scrolls tab05 into view in the real app frame"
+        );
+    }
+
+    #[test]
+    fn tab_strip_drag_reorders_tabs() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        let ids: Vec<u64> = app.tabs.iter().map(|tab| tab.id).collect();
+        let ctx = egui::Context::default();
+
+        // Lay out once without a pointer so the tab rects are known.
+        let _ = strip_frame(&app, &ctx, 0.0, Vec::new());
+        let mut row = ctx.interactive_rects_last_pass();
+        row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        assert_eq!(
+            row.len(),
+            5,
+            "two tabs, two scroll arrows and the new-tab button: {row:?}"
+        );
+        let (first, second) = (row[0], row[1]);
+
+        let _ = strip_frame(
+            &app,
+            &ctx,
+            1.0,
+            vec![egui::Event::PointerMoved(first.center())],
+        );
+        let _ = strip_frame(
+            &app,
+            &ctx,
+            2.0,
+            vec![egui::Event::PointerButton {
+                pos: first.center(),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        // Past the second tab's midpoint, so the drop gap is after it.
+        let target = egui::pos2(second.center().x + 4.0, second.center().y);
+        let _ = strip_frame(&app, &ctx, 3.0, vec![egui::Event::PointerMoved(target)]);
+        let (actions, _) = strip_frame(
+            &app,
+            &ctx,
+            4.0,
+            vec![
+                egui::Event::PointerMoved(target),
+                egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert_eq!(
+            actions.move_to,
+            Some((0, 2)),
+            "the drag reports its drop gap"
+        );
+        let (from, at) = actions.move_to.expect("drag reorder");
+        app.move_tab(from, at);
+        assert_eq!(
+            app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>(),
+            vec![ids[1], ids[0]]
+        );
+    }
+
+    #[test]
+    fn tab_strip_new_tab_button_reports_a_new_tab() {
+        let mut app = test_app();
+        app.add_tab();
+        let ctx = egui::Context::default();
+        let _ = strip_frame(&app, &ctx, 0.0, Vec::new());
+        let mut row = ctx.interactive_rects_last_pass();
+        row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let plus = row.last().expect("new-tab button").center();
+
+        let (actions, _) = strip_frame(
+            &app,
+            &ctx,
+            0.1,
+            vec![
+                egui::Event::PointerMoved(plus),
+                egui::Event::PointerButton {
+                    pos: plus,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: plus,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert!(actions.new_tab, "the + button asks for a new tab");
+    }
+
+    /// Right-clicks the first tab and returns the painted menu text and positions.
+    fn open_tab_menu_painted(app: &WhimApp, ctx: &egui::Context) -> Vec<(String, egui::Rect)> {
+        let _ = strip_frame(app, ctx, 0.0, Vec::new());
+        let mut row = ctx.interactive_rects_last_pass();
+        row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let tab = row[0].center();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: tab,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = strip_frame(app, ctx, 0.1, vec![egui::Event::PointerMoved(tab)]);
+        let (_, opening) =
+            strip_frame_observed(app, ctx, 800.0, 0.2, vec![click(true), click(false)]);
+        let (_, settled) = strip_frame_observed(app, ctx, 800.0, 0.3, Vec::new());
+        opening.into_iter().chain(settled).collect()
+    }
+
+    fn open_tab_menu(app: &WhimApp, ctx: &egui::Context) -> Vec<String> {
+        open_tab_menu_painted(app, ctx)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect()
+    }
+
+    #[test]
+    fn tab_strip_keeps_plus_visible_and_scrolls_while_dragging() {
+        let mut app = test_app();
+        for i in 0..20 {
+            app.add_tab();
+            let doc = app.tabs[i].doc.as_mut().expect("tab doc");
+            doc.journal_broken = true;
+            doc.name = format!("tab{i:02}");
+        }
+        // The real update clears this after one frame; here only the edge drag
+        // should scroll.
+        app.scroll_active_tab = false;
+        let ctx = egui::Context::default();
+        let (_, painted) = strip_frame_observed(&app, &ctx, 360.0, 0.0, Vec::new());
+        let mut row = ctx.interactive_rects_last_pass();
+        row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let plus = row
+            .iter()
+            .copied()
+            .filter(|rect| rect.right() <= 360.5)
+            .max_by(|a, b| a.right().total_cmp(&b.right()))
+            .expect("plus control");
+        assert!(
+            plus.left() > 320.0,
+            "the + stays pinned at the right edge: {plus:?}"
+        );
+        let tab5_before = painted
+            .iter()
+            .find(|(text, _)| text == "tab05")
+            .map(|(_, rect)| *rect)
+            .expect("tab05 painted");
+        assert!(
+            tab5_before.left() > 340.0,
+            "tab05 starts outside the viewport: {tab5_before:?}"
+        );
+
+        let start = row[0].center();
+        let edge = egui::pos2(357.0, start.y);
+        let _ = strip_frame_sized(
+            &app,
+            &ctx,
+            360.0,
+            0.1,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        let _ = strip_frame_sized(
+            &app,
+            &ctx,
+            360.0,
+            0.2,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let mut tab5_after = None;
+        for step in 0..30 {
+            let (_, painted) = strip_frame_observed(
+                &app,
+                &ctx,
+                360.0,
+                0.3 + step as f64 * 0.1,
+                vec![egui::Event::PointerMoved(edge)],
+            );
+            if let Some((_, rect)) = painted.iter().find(|(text, _)| text == "tab05")
+                && rect.left() < 340.0
+            {
+                tab5_after = Some(*rect);
+                break;
+            }
+        }
+        let tab5_after = tab5_after.expect("dragging at the edge scrolls tab05 into view");
+        assert!(
+            tab5_after.left() >= 7.0,
+            "tab05 landed inside the viewport: {tab5_after:?}"
+        );
+
+        let (actions, _) = strip_frame_sized(
+            &app,
+            &ctx,
+            360.0,
+            1.6,
+            vec![
+                egui::Event::PointerMoved(edge),
+                egui::Event::PointerButton {
+                    pos: edge,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(
+            actions.move_to.is_some(),
+            "a release after edge scrolling still reports a drop: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn activating_an_offscreen_tab_scrolls_it_into_view() {
+        let mut app = test_app();
+        for i in 0..20 {
+            app.add_tab();
+            let doc = app.tabs[i].doc.as_mut().expect("tab doc");
+            doc.journal_broken = true;
+            doc.name = format!("tab{i:02}");
+        }
+        let ctx = egui::Context::default();
+        // The last added tab is active and far outside a 360 pt strip.
+        assert!(app.scroll_active_tab, "activation asks for a scroll");
+        // Frame 0 requests the scroll; the real update clears the flag right
+        // after drawing, so later frames must not keep asking.
+        let _ = strip_frame_observed(&app, &ctx, 360.0, 0.0, Vec::new());
+        app.scroll_active_tab = false;
+        let mut active_rect = None;
+        for frame in 1..7 {
+            let (_, painted) =
+                strip_frame_observed(&app, &ctx, 360.0, frame as f64 * 0.1, Vec::new());
+            if let Some((_, rect)) = painted.iter().find(|(text, _)| text == "tab19")
+                && rect.left() >= 7.0
+                && rect.right() <= 324.0
+            {
+                active_rect = Some(*rect);
+                break;
+            }
+        }
+        let active_rect = active_rect.expect("the active tab is scrolled into view");
+        assert!(
+            active_rect.left() >= 7.0 && active_rect.right() <= 324.0,
+            "active tab is inside the viewport: {active_rect:?}"
+        );
+    }
+
+    #[test]
+    fn tab_strip_right_click_opens_the_tab_menu() {
+        let mut app = test_app();
+        app.add_tab();
+        let ctx = egui::Context::default();
+        let texts = open_tab_menu(&app, &ctx);
+
+        assert!(
+            texts.iter().any(|text| text == "Close Tab"),
+            "right-click should open the tab menu: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Copy File Name"),
+            "untitled tabs can copy their name: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn file_tab_menu_offers_the_path_actions() {
+        let dir = TempDir::new();
+        let path = dir.file("tab-menu.txt", b"hello");
+        let mut app = test_app();
+        app.add_tab();
+        let opened = open_blocking(&path).expect("open fixture");
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        app.tabs[0].doc = Some(doc);
+        let ctx = egui::Context::default();
+
+        let texts = open_tab_menu(&app, &ctx);
+
+        assert!(
+            texts.iter().any(|text| text == "Open File Location"),
+            "a file tab can reveal its folder: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Copy Full Path"),
+            "a file tab can copy its path: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn tab_strip_close_glyph_requests_that_tab() {
+        let mut app = test_app();
+        app.add_tab();
+        app.add_tab();
+        let ctx = egui::Context::default();
+        let _ = strip_frame(&app, &ctx, 0.0, Vec::new());
+        let mut row = ctx.interactive_rects_last_pass();
+        row.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let first = row[0];
+        let close = egui::pos2(first.right() - 17.0, first.center().y);
+        let _ = strip_frame(&app, &ctx, 0.1, vec![egui::Event::PointerMoved(close)]);
+        let (actions, _) = strip_frame(
+            &app,
+            &ctx,
+            0.2,
+            vec![
+                egui::Event::PointerMoved(close),
+                egui::Event::PointerButton {
+                    pos: close,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: close,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        assert_eq!(
+            actions.close,
+            Some(0),
+            "the painted close glyph closes its tab"
+        );
+    }
+
+    #[test]
+    fn tab_menu_copy_path_item_reports_the_copy() {
+        let dir = TempDir::new();
+        let path = dir.file("tab-menu.txt", b"hello");
+        let mut app = test_app();
+        app.add_tab();
+        let opened = open_blocking(&path).expect("open fixture");
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        app.tabs[0].doc = Some(doc);
+        let ctx = egui::Context::default();
+        let painted = open_tab_menu_painted(&app, &ctx);
+        let item = painted
+            .iter()
+            .rev()
+            .find(|(text, _)| text == "Copy Full Path")
+            .map(|(_, rect)| *rect)
+            .expect("Copy Full Path item");
+        let pos = item.center();
+
+        let (actions, _) = strip_frame(
+            &app,
+            &ctx,
+            0.4,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        match actions.menu {
+            Some(TabMenuAction::Copy { text, notice }) => {
+                assert_eq!(text, path.display().to_string());
+                assert_eq!(notice, "Full path copied");
+            }
+            other => panic!("expected a copy action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ctrl_tab_cycles_forward_and_shift_ctrl_tab_cycles_back() {
+        let next = KeyboardShortcut::new(Modifiers::CTRL, Key::Tab);
+        let prev = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
+        let cycle = |modifiers: Modifiers| -> Option<usize> {
+            let ctx = egui::Context::default();
+            ctx.begin_pass(egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            });
+            let target = ctx.input_mut(|input| tab_cycle_target(input, 1, 3, &next, &prev));
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+            target
+        };
+
+        assert_eq!(cycle(Modifiers::CTRL), Some(2), "Ctrl+Tab goes forward");
+        assert_eq!(
+            cycle(Modifiers::CTRL | Modifiers::SHIFT),
+            Some(0),
+            "Shift+Ctrl+Tab goes back, not forward"
         );
     }
 

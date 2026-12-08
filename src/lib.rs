@@ -27,6 +27,7 @@ pub mod markdown;
 pub mod open;
 pub mod piecetable;
 pub mod replace;
+pub mod reveal;
 pub mod save;
 pub mod scroll;
 pub mod search;
