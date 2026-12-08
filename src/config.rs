@@ -338,11 +338,26 @@ fn parse_json_string(text: &str) -> Option<(String, &str)> {
     None
 }
 
+/// How deep an unknown value may nest before the config is rejected.
+///
+/// `skip_json_value` recurses once per array or object, and the config is read
+/// before the window exists: a pathological file must fail the parse (defaults)
+/// rather than overflow the stack and kill Whim before it can show anything.
+const MAX_JSON_DEPTH: usize = 32;
+
 /// Skips one JSON value and returns the remaining input.
 ///
 /// Used for keys this version does not know: a newer Whim (or a hand-edited
 /// file) can add fields without the older build discarding the whole config.
 fn skip_json_value(text: &str) -> Option<&str> {
+    skip_json_value_at(text, 0)
+}
+
+/// [`skip_json_value`] with the recursion depth carried along.
+fn skip_json_value_at(text: &str, depth: usize) -> Option<&str> {
+    if depth > MAX_JSON_DEPTH {
+        return None;
+    }
     let rest = text.trim_start();
     if rest.starts_with('"') {
         return parse_json_string(rest).map(|(_, after)| after);
@@ -353,7 +368,7 @@ fn skip_json_value(text: &str) -> Option<&str> {
             return Some(after);
         }
         loop {
-            rest = skip_json_value(rest)?.trim_start();
+            rest = skip_json_value_at(rest, depth + 1)?.trim_start();
             if let Some(after) = rest.strip_prefix(']') {
                 return Some(after);
             }
@@ -368,7 +383,7 @@ fn skip_json_value(text: &str) -> Option<&str> {
         loop {
             let (_, after) = parse_json_string(rest)?;
             rest = after.trim_start().strip_prefix(':')?;
-            rest = skip_json_value(rest)?.trim_start();
+            rest = skip_json_value_at(rest, depth + 1)?.trim_start();
             if let Some(after) = rest.strip_prefix('}') {
                 return Some(after);
             }
@@ -788,6 +803,30 @@ mod tests {
         assert!(Config::parse("{\"future\":}").is_none());
         assert!(Config::parse("{\"future\":[1,}").is_none());
         assert!(Config::parse("{\"future\":nope}").is_none());
+    }
+
+    #[test]
+    fn deeply_nested_unknown_values_are_rejected_not_fatal() {
+        // A corrupted or hostile config must fail the parse instead of
+        // overflowing the stack while the app is still starting.
+        let depth = 100_000;
+        let arrays = format!("{{\"future\":{}{}}}", "[".repeat(depth), "]".repeat(depth));
+        assert!(Config::parse(&arrays).is_none(), "deep arrays are rejected");
+
+        let objects = format!(
+            "{{\"future\":{}{}}}",
+            "{\"a\":".repeat(depth),
+            "}".repeat(depth)
+        );
+        assert!(
+            Config::parse(&objects).is_none(),
+            "deep objects are rejected"
+        );
+
+        // Ordinary nesting still works and the known keys around it survive.
+        let shallow = Config::parse("{\"future\":[[{\"a\":[1,2]}],true],\"theme\":\"light\"}")
+            .expect("shallow unknown value parses");
+        assert_eq!(shallow.theme, ThemeMode::Light);
     }
 
     #[test]
