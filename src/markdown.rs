@@ -842,24 +842,77 @@ pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownMargin
 }
 
 /// Renders the document and returns a source rewrite requested by a table control.
-/// What the preview tints behind its text: the open Find query and the word
-/// selected with a click in the body.
+/// A caret in the preview: the block, the span inside that block, and the byte
+/// inside that span.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct PreviewCaret {
+    block: usize,
+    span: usize,
+    byte: usize,
+}
+
+/// One tab's preview selection: the word a plain click picked, whose
+/// occurrences are tinted, or the range a press-drag-release covered.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PreviewSelectionState {
+    /// Where the press landed, so a drag starts from the pointer and not from
+    /// the whole word the press selected.
+    press: Option<PreviewCaret>,
+    /// The dragged range, once the pointer has moved off the press position.
+    range: Option<(PreviewCaret, PreviewCaret)>,
+    /// The clicked word, tinted wherever it occurs.
+    occurrence: Option<String>,
+}
+
+/// What the preview tints behind its text: the open Find query, the clicked
+/// word and the dragged range.
 #[derive(Clone, Copy, Default)]
 struct PreviewMarks<'a> {
     query: Option<&'a CompiledQuery>,
     selected: Option<&'a str>,
+    range: Option<(PreviewCaret, PreviewCaret)>,
 }
 
-/// What is tinted behind one run of text.
+impl PreviewMarks<'_> {
+    /// The bytes of one span that the dragged range covers, if any.
+    fn span_range(&self, block: usize, span: usize, len: usize) -> Option<Range<usize>> {
+        let (start, end) = self.range?;
+        let (start, end) = if start <= end {
+            (start, end)
+        } else {
+            (end, start)
+        };
+        if block < start.block || block > end.block {
+            return None;
+        }
+        let from = if block == start.block && span == start.span {
+            start.byte
+        } else {
+            0
+        };
+        let to = if block == end.block && span == end.span {
+            end.byte
+        } else {
+            len
+        };
+        let (from, to) = (from.min(len), to.min(len));
+        (from < to).then_some(from..to)
+    }
+}
+
+/// What is tinted behind one run of text. The number is the priority when two
+/// marks start at the same byte: the lowest wins, so a dragged range sits over a
+/// Find hit, and a Find hit over an occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum RunKind {
-    Plain = 0,
+    Selected = 0,
     Search = 1,
     Occurrence = 2,
+    Plain = 3,
 }
 
-/// Where one tab's preview keeps the word selected with a click.
+/// Where one tab's preview keeps its selection.
 fn selection_id(tab_id: u64) -> egui::Id {
     egui::Id::unique(("md_preview_selection", tab_id))
 }
@@ -869,8 +922,9 @@ fn selection_id(tab_id: u64) -> egui::Id {
 ///
 /// `search` is the open Find query: its matches are tinted the way the source
 /// view tints them, in body text, table cells and fenced code blocks. Clicking a
-/// word in the body selects it for this tab, and every occurrence of it is
-/// tinted like the source view's occurrence highlight.
+/// word in the body selects it for this tab and tints every occurrence of it;
+/// pressing and dragging across spans selects the covered text instead, painted
+/// with the source view's selection colour. Escape clears the selection.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_table_editing(
     ui: &mut Ui,
@@ -883,12 +937,16 @@ pub fn show_with_table_editing(
     search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
     let selection = selection_id(tab_id);
-    let selected = ui
-        .data(|data| data.get_temp::<Option<String>>(selection))
-        .flatten();
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        ui.data_mut(|data| data.insert_temp(selection, PreviewSelectionState::default()));
+    }
+    let state = ui
+        .data(|data| data.get_temp::<PreviewSelectionState>(selection))
+        .unwrap_or_default();
     let marks = PreviewMarks {
         query: search,
-        selected: selected.as_deref(),
+        selected: state.occurrence.as_deref(),
+        range: state.range,
     };
     let vertical = margins.vertical as f32;
     ui.add_space(vertical);
@@ -1093,12 +1151,12 @@ fn render_block_body(
                 4 => 17.0,
                 _ => 15.0,
             };
-            render_spans(ui, spans, size, true, marks, selection);
+            render_spans(ui, spans, size, true, index, marks, selection);
             ui.add_space(4.0);
             None
         }
         BlockKind::Paragraph(spans) => {
-            render_spans(ui, spans, 14.0, false, marks, selection);
+            render_spans(ui, spans, 14.0, false, index, marks, selection);
             None
         }
         BlockKind::ListItem {
@@ -1110,7 +1168,7 @@ fn render_block_body(
                 ui.add_space(*depth as f32 * 18.0);
                 ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
-                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, marks, selection));
+                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, index, marks, selection));
             });
             None
         }
@@ -1229,7 +1287,7 @@ fn append_tinted(
 
 fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewMarks<'_>) {
     let trimmed = text.trim_end_matches('\n');
-    let hits = mark_runs(marks, trimmed);
+    let hits = mark_runs(marks, trimmed, None);
     #[cfg(not(feature = "syntax"))]
     let _ = lang;
     #[cfg(feature = "syntax")]
@@ -2556,7 +2614,7 @@ fn render_table_span(ui: &mut Ui, span: &Span, header: bool, marks: PreviewMarks
     if span.text.is_empty() {
         return;
     }
-    let job = span_job(ui, span, 14.0, header, marks);
+    let job = span_job(ui, span, 14.0, header, marks, None);
     span_label(ui, span, job, true);
 }
 
@@ -2565,11 +2623,12 @@ fn render_spans(
     spans: &[Span],
     size: f32,
     strong: bool,
+    block: usize,
     marks: PreviewMarks<'_>,
     selection: egui::Id,
 ) {
     ui.horizontal_wrapped(|ui| {
-        render_spans_inline(ui, spans, size, strong, marks, selection);
+        render_spans_inline(ui, spans, size, strong, block, marks, selection);
     });
 }
 
@@ -2580,8 +2639,15 @@ fn render_spans(
 /// Spans are scanned one at a time, so a match that straddles a style boundary
 /// (half bold, half plain) is not found. A zero-width match (e.g. `^`) steps one
 /// character, which keeps the scan finite.
-fn mark_runs(marks: PreviewMarks<'_>, text: &str) -> Vec<(Range<usize>, RunKind)> {
+fn mark_runs(
+    marks: PreviewMarks<'_>,
+    text: &str,
+    selected: Option<Range<usize>>,
+) -> Vec<(Range<usize>, RunKind)> {
     let mut hits: Vec<(usize, usize, RunKind)> = Vec::new();
+    if let Some(range) = selected.filter(|range| range.start < range.end) {
+        hits.push((range.start, range.end, RunKind::Selected));
+    }
     if let Some(query) = marks.query {
         let mut cursor = 0;
         while let Some((start, end)) = query.find_at(text, cursor) {
@@ -2607,8 +2673,8 @@ fn mark_runs(marks: PreviewMarks<'_>, text: &str) -> Vec<(Range<usize>, RunKind)
     if hits.is_empty() {
         return vec![(0..text.len(), RunKind::Plain)];
     }
-    // Find hits sort ahead of occurrences at one offset and win where they
-    // overlap, so the runs still tile the text exactly once.
+    // Lower kinds sort first at one offset and win where the marks overlap, so
+    // the runs still tile the text exactly once.
     hits.sort_by_key(|(start, _, kind)| (*start, *kind as u8));
     let mut runs = Vec::new();
     let mut cursor = 0;
@@ -2636,6 +2702,7 @@ fn mark_runs(marks: PreviewMarks<'_>, text: &str) -> Vec<(Range<usize>, RunKind)
 fn run_fill(kind: RunKind) -> egui::Color32 {
     match kind {
         RunKind::Plain => egui::Color32::TRANSPARENT,
+        RunKind::Selected => theme::selection(),
         RunKind::Search => theme::search_inactive_fill(),
         RunKind::Occurrence => theme::occurrence_fill(),
     }
@@ -2693,9 +2760,16 @@ fn span_format(ui: &Ui, span: &Span, size: f32, strong: bool, kind: RunKind) -> 
 }
 
 /// One wrapped, styled layout for a span, tinted according to `marks`.
-fn span_job(ui: &Ui, span: &Span, size: f32, strong: bool, marks: PreviewMarks<'_>) -> LayoutJob {
+fn span_job(
+    ui: &Ui,
+    span: &Span,
+    size: f32,
+    strong: bool,
+    marks: PreviewMarks<'_>,
+    selected: Option<Range<usize>>,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
-    for (range, kind) in mark_runs(marks, &span.text) {
+    for (range, kind) in mark_runs(marks, &span.text, selected) {
         if range.is_empty() {
             continue;
         }
@@ -2780,32 +2854,79 @@ fn byte_of_char(text: &str, char_index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_spans_inline(
     ui: &mut Ui,
     spans: &[Span],
     size: f32,
     strong: bool,
+    block: usize,
     marks: PreviewMarks<'_>,
     selection: egui::Id,
 ) {
     ui.spacing_mut().item_spacing.x = 0.0;
-    for span in spans {
+    let (pressed, down, pointer) = ui.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.pointer.primary_down(),
+            input.pointer.interact_pos(),
+        )
+    });
+    for (span_index, span) in spans.iter().enumerate() {
         if span.text.is_empty() {
             continue;
         }
-        let mut job = span_job(ui, span, size, strong, marks);
+        // A span's text is laid out as one job, so the drag tint and the Find
+        // tint never split a word across two labels.
+        let selected = marks.span_range(block, span_index, span.text.len());
+        let mut job = span_job(ui, span, size, strong, marks, selected);
         job.wrap.max_width = ui.available_width();
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let response = span_label(ui, span, galley.clone(), false);
-        if span.link.is_none()
-            && response.clicked()
-            && let Some(pos) = response.interact_pointer_pos()
-        {
-            let local = pos - response.rect.min;
-            let char_index = galley.cursor_from_pos(local).index.0;
-            let byte = byte_of_char(&galley.job.text, char_index);
-            let word = word_at(&galley.job.text, byte);
-            ui.data_mut(|data| data.insert_temp(selection, word));
+        // Links keep their click, so a press on one never starts a selection.
+        let Some(pos) = pointer.filter(|pos| response.rect.contains(*pos)) else {
+            continue;
+        };
+        if span.link.is_some() {
+            continue;
+        }
+        let local = pos - response.rect.min;
+        let char_index = galley.cursor_from_pos(local).index.0;
+        let caret = PreviewCaret {
+            block,
+            span: span_index,
+            byte: byte_of_char(&galley.job.text, char_index),
+        };
+        if pressed {
+            // A plain click selects the word under the pointer and tints its
+            // other occurrences; a drag replaces that with the dragged range.
+            let occurrence = word_at(&galley.job.text, caret.byte);
+            ui.data_mut(|data| {
+                data.insert_temp(
+                    selection,
+                    PreviewSelectionState {
+                        press: Some(caret),
+                        range: None,
+                        occurrence,
+                    },
+                );
+            });
+        } else if down {
+            let press = ui
+                .data(|data| data.get_temp::<PreviewSelectionState>(selection))
+                .and_then(|state| state.press);
+            if let Some(press) = press.filter(|press| *press != caret) {
+                ui.data_mut(|data| {
+                    data.insert_temp(
+                        selection,
+                        PreviewSelectionState {
+                            press: Some(press),
+                            range: Some((press, caret)),
+                            occurrence: None,
+                        },
+                    );
+                });
+            }
         }
     }
 }
@@ -4022,6 +4143,7 @@ mod tests {
         PreviewMarks {
             query: Some(query),
             selected: None,
+            range: None,
         }
     }
 
@@ -4030,7 +4152,7 @@ mod tests {
         let options = crate::search::SearchOptions::default();
         let query = CompiledQuery::new("alpha", options).expect("query compiles");
         assert_eq!(
-            mark_runs(query_marks(&query), "alpha beta alpha"),
+            mark_runs(query_marks(&query), "alpha beta alpha", None),
             vec![
                 (0..5, RunKind::Search),
                 (5..11, RunKind::Plain),
@@ -4038,7 +4160,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            mark_runs(PreviewMarks::default(), "alpha"),
+            mark_runs(PreviewMarks::default(), "alpha", None),
             vec![(0..5, RunKind::Plain)]
         );
 
@@ -4052,7 +4174,7 @@ mod tests {
         )
         .expect("query compiles");
         assert_eq!(
-            mark_runs(query_marks(&ci), "Alpha"),
+            mark_runs(query_marks(&ci), "Alpha", None),
             vec![(0..5, RunKind::Search)]
         );
 
@@ -4066,7 +4188,7 @@ mod tests {
         )
         .expect("query compiles");
         assert_eq!(
-            mark_runs(query_marks(&re), "ab cd"),
+            mark_runs(query_marks(&re), "ab cd", None),
             vec![(0..2, RunKind::Search), (2..5, RunKind::Plain)]
         );
 
@@ -4079,7 +4201,7 @@ mod tests {
             },
         )
         .expect("query compiles");
-        let runs = mark_runs(query_marks(&anchor), "ab");
+        let runs = mark_runs(query_marks(&anchor), "ab", None);
         assert!(
             runs.iter().all(|(_, kind)| *kind == RunKind::Plain),
             "{runs:?}"
@@ -4097,9 +4219,10 @@ mod tests {
         let marks = PreviewMarks {
             query: None,
             selected: Some("beta"),
+            range: None,
         };
         assert_eq!(
-            mark_runs(marks, "beta alpha beta"),
+            mark_runs(marks, "beta alpha beta", None),
             vec![
                 (0..4, RunKind::Occurrence),
                 (4..11, RunKind::Plain),
@@ -4113,8 +4236,25 @@ mod tests {
         let both = PreviewMarks {
             query: Some(&query),
             selected: Some("alpha"),
+            range: None,
         };
-        assert_eq!(mark_runs(both, "alpha"), vec![(0..5, RunKind::Search)]);
+        assert_eq!(
+            mark_runs(both, "alpha", None),
+            vec![(0..5, RunKind::Search)]
+        );
+
+        // A dragged range covers everything under it, Find matches included.
+        let query = CompiledQuery::new("beta", crate::search::SearchOptions::default())
+            .expect("query compiles");
+        let dragged = PreviewMarks {
+            query: Some(&query),
+            selected: Some("beta"),
+            range: None,
+        };
+        assert_eq!(
+            mark_runs(dragged, "beta beta", Some(0..6)),
+            vec![(0..6, RunKind::Selected), (6..9, RunKind::Plain)]
+        );
     }
 
     #[test]
@@ -4298,15 +4438,182 @@ mod tests {
             }
         }
 
-        let selected = ctx
-            .data(|data| data.get_temp::<Option<String>>(selection_id(1)))
-            .flatten();
-        assert_eq!(selected.as_deref(), Some("beta"));
+        let state = ctx
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection_id(1)))
+            .unwrap_or_default();
+        assert_eq!(state.occurrence.as_deref(), Some("beta"));
+        assert_eq!(state.range, None, "a plain click selects no range");
         assert_eq!(
             tinted.iter().filter(|text| text.as_str() == "beta").count(),
             2,
             "the selected word is tinted everywhere it appears: {tinted:?}"
         );
+    }
+
+    #[test]
+    fn dragging_across_spans_selects_the_covered_text() {
+        let doc = parse("alpha **beta** gamma\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut press = None;
+        let mut drag = None;
+        let mut selected = Vec::new();
+        for frame_index in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if frame_index == 1 {
+                let pos = press.expect("press position");
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            if frame_index == 2 {
+                raw.events
+                    .push(egui::Event::PointerMoved(drag.expect("drag position")));
+            }
+            if frame_index == 3 {
+                raw.events.push(egui::Event::PointerButton {
+                    pos: drag.expect("drag position"),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            if frame_index == 0 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                press = texts
+                    .iter()
+                    .find(|(text, ..)| text == "alpha ")
+                    .map(|(_, x, _, y)| egui::pos2(x + 2.0, y + 7.0));
+                drag = texts
+                    .iter()
+                    .find(|(text, ..)| text == "beta")
+                    .map(|(_, x, width, y)| egui::pos2(x + width - 1.0, y + 7.0));
+            }
+            selected.clear();
+            if frame_index == 5 {
+                for clipped in &frame.shapes {
+                    tinted_sections(&clipped.shape, theme::selection(), &mut selected);
+                }
+            }
+        }
+
+        let text = selected.join("");
+        assert!(
+            text.starts_with("alpha "),
+            "selection starts at the press: {text:?}"
+        );
+        assert!(
+            text.len() > "alpha ".len(),
+            "the drag reaches into the next span: {text:?}"
+        );
+        let state = ctx
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection_id(1)))
+            .unwrap_or_default();
+        assert!(state.range.is_some(), "the drag leaves a range: {state:?}");
+        assert_eq!(state.occurrence, None, "a drag drops the clicked word");
+    }
+
+    #[test]
+    fn escape_clears_the_preview_selection() {
+        let doc = parse("alpha beta alpha\n", false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut states = TableUiStates::default();
+        let mut target = None;
+        let mut tinted = Vec::new();
+        for frame_index in 0..6 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            if let Some(pos) = target {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame_index == 2,
+                    modifiers: egui::Modifiers::default(),
+                });
+                if frame_index == 3 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            if frame_index == 4 {
+                raw.events.push(egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownMargins::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            if frame_index == 1 {
+                let mut texts = Vec::new();
+                for clipped in &frame.shapes {
+                    collect_text(&clipped.shape, &mut texts);
+                }
+                target = texts
+                    .iter()
+                    .find(|(text, ..)| text == "alpha beta alpha")
+                    .map(|(_, x, _, y)| egui::pos2(x + 45.0, y + 7.0));
+            }
+            tinted.clear();
+            if frame_index == 5 {
+                for clipped in &frame.shapes {
+                    tinted_sections(&clipped.shape, theme::occurrence_fill(), &mut tinted);
+                }
+            }
+        }
+
+        let state = ctx
+            .data(|data| data.get_temp::<PreviewSelectionState>(selection_id(1)))
+            .unwrap_or_default();
+        assert_eq!(state, PreviewSelectionState::default(), "Escape clears it");
+        assert!(tinted.is_empty(), "nothing stays tinted: {tinted:?}");
     }
 
     #[test]
