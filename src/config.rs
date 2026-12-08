@@ -3,12 +3,16 @@
 //! Stored as JSON at `<config>/whim/config.json` (Windows `%APPDATA%`, macOS
 //! `~/Library/Application Support`, Linux `$XDG_CONFIG_HOME` or `~/.config`).
 //! Config is best-effort: a missing or unreadable file yields defaults, and
-//! save errors are returned so the UI can report them without failing. The
-//! JSON shape is tiny and fixed (an optional encoding label, the appearance
-//! mode and two Markdown margin numbers), so it is parsed and written by hand —
-//! no serde dependency, keeping the binary footprint lean.
+//! save errors are returned so the UI can report them without failing. Writes
+//! go through a temp file and an atomic rename, and unknown keys are skipped, so
+//! neither a crash mid-write nor a config written by a newer Whim can silently
+//! reset every preference. The JSON shape is tiny (an optional encoding label,
+//! the appearance mode, the interface scale, the session toggle, the new-document
+//! defaults and two Markdown margin numbers), so it is parsed and written by
+//! hand — no serde dependency, keeping the binary footprint lean.
 
 use crate::encoding::Encoding;
+use crate::source::EolKind;
 use crate::theme::ThemeMode;
 use std::path::Path;
 use std::path::PathBuf;
@@ -21,6 +25,12 @@ pub const DEFAULT_MARKDOWN_MARGIN_V: u32 = 24;
 pub const MAX_MARKDOWN_MARGIN: u32 = 120;
 /// Recent files are a convenience, not a history log.
 pub const MAX_RECENT_PATHS: usize = 12;
+/// Interface scale is a percentage of the native pixels-per-point. The bounds
+/// keep the settings slider useful without letting a config file make the
+/// window unusable.
+pub const DEFAULT_UI_SCALE: u32 = 100;
+pub const MIN_UI_SCALE: u32 = 80;
+pub const MAX_UI_SCALE: u32 = 150;
 /// Session restore is bounded so a hostile config cannot cause thousands of opens.
 pub const MAX_SESSION_TABS: usize = 20;
 
@@ -39,6 +49,14 @@ pub struct Config {
     pub default_encoding: Option<String>,
     /// Built-in appearance, persisted by its stable label.
     pub theme: ThemeMode,
+    /// Interface scale as a percentage (see [`MIN_UI_SCALE`]).
+    pub ui_scale: u32,
+    /// Restore the previous session's file-backed tabs on startup.
+    pub restore_session: bool,
+    /// Line endings used by a new Untitled document.
+    pub new_eol: EolKind,
+    /// How many recent paths to keep; 0 turns the recent list off.
+    pub recent_limit: u32,
     /// Left/right padding around rendered Markdown, in logical pixels.
     pub markdown_margin_h: u32,
     /// Top/bottom padding around rendered Markdown, in logical pixels.
@@ -54,6 +72,10 @@ impl Default for Config {
         Self {
             default_encoding: None,
             theme: ThemeMode::Dark,
+            ui_scale: DEFAULT_UI_SCALE,
+            restore_session: true,
+            new_eol: EolKind::Lf,
+            recent_limit: MAX_RECENT_PATHS as u32,
             markdown_margin_h: DEFAULT_MARKDOWN_MARGIN_H,
             markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
             recent_paths: Vec::new(),
@@ -98,6 +120,11 @@ pub fn config_path_in(dir: &Path) -> PathBuf {
     dir.join("config.json")
 }
 
+/// Sibling file a save is written to before it is renamed over the config.
+fn temp_path_in(dir: &Path) -> PathBuf {
+    dir.join("config.json.tmp")
+}
+
 impl Config {
     /// Loads the config from `dir`; any failure yields defaults.
     pub fn load_from(dir: &Path) -> Self {
@@ -108,9 +135,23 @@ impl Config {
     }
 
     /// Writes the config to `dir`, creating the directory if needed.
+    ///
+    /// The JSON is written to a sibling temp file and renamed over
+    /// `config.json`, like a document save replaces its target. A crash mid-write
+    /// therefore leaves the previous preferences in place instead of a truncated
+    /// file, which would fail to parse and reset every setting on next launch.
     pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
-        std::fs::write(config_path_in(dir), self.to_json())
+        let temp = temp_path_in(dir);
+        if let Err(error) = std::fs::write(&temp, self.to_json()) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        if let Err(error) = crate::save::atomic_replace(&temp, &config_path_in(dir)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Serializes to the on-disk JSON shape.
@@ -139,8 +180,12 @@ impl Config {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
             self.theme.label(),
+            self.ui_scale,
+            self.restore_session,
+            eol_label(self.new_eol),
+            self.recent_limit,
             self.markdown_margin_h,
             self.markdown_margin_v,
             recent,
@@ -150,9 +195,11 @@ impl Config {
 
     /// Parses the on-disk JSON shape; `None` when the text is not our shape.
     ///
-    /// Older files contain only `default_encoding`; missing margin fields use
-    /// the defaults, so upgrading does not reset unrelated preferences. Fields
-    /// may appear in any order and are read strictly by name.
+    /// Older files contain only `default_encoding`; missing fields use the
+    /// defaults, so upgrading does not reset unrelated preferences. Fields may
+    /// appear in any order and are read strictly by name. Unknown keys are
+    /// skipped rather than rejecting the file, so a config written by a newer
+    /// Whim keeps the preferences this version does understand.
     pub fn parse(text: &str) -> Option<Self> {
         let mut rest = text.trim().strip_prefix('{')?.trim_start();
         let mut config = Self::default();
@@ -180,6 +227,26 @@ impl Config {
                     config.theme = ThemeMode::from_label(&label).unwrap_or_default();
                     rest = after;
                 }
+                "ui_scale" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.ui_scale = value.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+                    rest = after;
+                }
+                "restore_session" => {
+                    let (value, after) = parse_bool(rest)?;
+                    config.restore_session = value;
+                    rest = after;
+                }
+                "new_eol" => {
+                    let (label, after) = parse_json_string(rest)?;
+                    config.new_eol = eol_from_label(&label).unwrap_or(EolKind::Lf);
+                    rest = after;
+                }
+                "recent_limit" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.recent_limit = value.min(MAX_RECENT_PATHS as u32);
+                    rest = after;
+                }
                 "markdown_margin_h" => {
                     let (value, after) = parse_u32(rest)?;
                     config.markdown_margin_h = value.min(MAX_MARKDOWN_MARGIN);
@@ -202,7 +269,7 @@ impl Config {
                     config.session_tabs = values;
                     rest = after;
                 }
-                _ => return None,
+                _ => rest = skip_json_value(rest)?,
             }
             rest = rest.trim_start();
             if let Some(after) = rest.strip_prefix(',') {
@@ -227,7 +294,8 @@ impl Config {
         };
         self.recent_paths.retain(|p| p != text);
         self.recent_paths.insert(0, text.to_owned());
-        self.recent_paths.truncate(MAX_RECENT_PATHS);
+        // The limit is a preference, not just a cap: 0 keeps no history.
+        self.recent_paths.truncate(self.recent_limit as usize);
     }
 
     /// Replaces the bounded last-session tab list.
@@ -242,7 +310,7 @@ impl Config {
             .retain(|p| !p.is_empty() && Path::new(p).is_file());
         self.session_tabs
             .retain(|entry| !entry.path.is_empty() && Path::new(&entry.path).is_file());
-        self.recent_paths.truncate(MAX_RECENT_PATHS);
+        self.recent_paths.truncate(self.recent_limit as usize);
         self.session_tabs.truncate(MAX_SESSION_TABS);
     }
 }
@@ -270,6 +338,57 @@ fn parse_json_string(text: &str) -> Option<(String, &str)> {
     None
 }
 
+/// Skips one JSON value and returns the remaining input.
+///
+/// Used for keys this version does not know: a newer Whim (or a hand-edited
+/// file) can add fields without the older build discarding the whole config.
+fn skip_json_value(text: &str) -> Option<&str> {
+    let rest = text.trim_start();
+    if rest.starts_with('"') {
+        return parse_json_string(rest).map(|(_, after)| after);
+    }
+    if let Some(mut rest) = rest.strip_prefix('[') {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(']') {
+            return Some(after);
+        }
+        loop {
+            rest = skip_json_value(rest)?.trim_start();
+            if let Some(after) = rest.strip_prefix(']') {
+                return Some(after);
+            }
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    if let Some(mut rest) = rest.strip_prefix('{') {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('}') {
+            return Some(after);
+        }
+        loop {
+            let (_, after) = parse_json_string(rest)?;
+            rest = after.trim_start().strip_prefix(':')?;
+            rest = skip_json_value(rest)?.trim_start();
+            if let Some(after) = rest.strip_prefix('}') {
+                return Some(after);
+            }
+            rest = rest.strip_prefix(',')?.trim_start();
+        }
+    }
+    // A number or one of the bare literals, ending at the next delimiter.
+    if !(rest.starts_with(|c: char| c == '-' || c.is_ascii_digit())
+        || rest.starts_with("true")
+        || rest.starts_with("false")
+        || rest.starts_with("null"))
+    {
+        return None;
+    }
+    let end = rest
+        .find(|c: char| c == ',' || c == '}' || c == ']' || c.is_whitespace())
+        .unwrap_or(rest.len());
+    Some(&rest[end..])
+}
+
 /// Parses a non-negative decimal integer and returns the remaining input.
 fn parse_u32(text: &str) -> Option<(u32, &str)> {
     let end = text
@@ -280,6 +399,36 @@ fn parse_u32(text: &str) -> Option<(u32, &str)> {
     }
     let value = text[..end].parse().ok()?;
     Some((value, &text[end..]))
+}
+
+/// Stable config label for a new-document line ending.
+fn eol_label(eol: EolKind) -> &'static str {
+    match eol {
+        EolKind::Crlf => "crlf",
+        EolKind::Cr => "cr",
+        _ => "lf",
+    }
+}
+
+/// Parses a persisted line-ending label; unknown values fall back to LF.
+fn eol_from_label(label: &str) -> Option<EolKind> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "lf" => Some(EolKind::Lf),
+        "crlf" => Some(EolKind::Crlf),
+        "cr" => Some(EolKind::Cr),
+        _ => None,
+    }
+}
+
+/// Parses `true` or `false` and returns the remaining input.
+fn parse_bool(text: &str) -> Option<(bool, &str)> {
+    if let Some(after) = text.strip_prefix("true") {
+        Some((true, after))
+    } else if let Some(after) = text.strip_prefix("false") {
+        Some((false, after))
+    } else {
+        None
+    }
 }
 
 /// Parses a non-negative decimal integer (64-bit) and returns the remainder.
@@ -347,7 +496,7 @@ fn parse_session_array(mut rest: &str) -> Option<(Vec<SessionTab>, &str)> {
                     entry.caret = value;
                     rest = after;
                 }
-                _ => return None,
+                _ => rest = skip_json_value(rest)?,
             }
             rest = rest.trim_start();
             if let Some(after) = rest.strip_prefix(',') {
@@ -473,6 +622,68 @@ mod tests {
     }
 
     #[test]
+    fn ui_scale_and_session_toggle_roundtrip_and_clamp() {
+        let cfg = Config {
+            ui_scale: 125,
+            restore_session: false,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+
+        let high = Config::parse("{\"ui_scale\":999,\"restore_session\":true}").unwrap();
+        assert_eq!(high.ui_scale, MAX_UI_SCALE);
+        assert!(high.restore_session);
+
+        let low = Config::parse("{\"ui_scale\":1}").unwrap();
+        assert_eq!(low.ui_scale, MIN_UI_SCALE);
+
+        // A config written before these keys existed keeps their defaults.
+        let old = Config::parse("{\"default_encoding\":null,\"theme\":\"light\"}").unwrap();
+        assert_eq!(old.ui_scale, DEFAULT_UI_SCALE);
+        assert!(old.restore_session);
+
+        assert!(Config::parse("{\"restore_session\":7}").is_none());
+    }
+
+    #[test]
+    fn new_document_defaults_roundtrip_and_fall_back() {
+        let cfg = Config {
+            new_eol: EolKind::Crlf,
+            recent_limit: 3,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+
+        let defaults = Config::parse("{}").unwrap();
+        assert_eq!(defaults.new_eol, EolKind::Lf);
+        assert_eq!(defaults.recent_limit, MAX_RECENT_PATHS as u32);
+
+        let clamped = Config::parse("{\"recent_limit\":99,\"new_eol\":\"crlf\"}").unwrap();
+        assert_eq!(clamped.recent_limit, MAX_RECENT_PATHS as u32);
+        assert_eq!(clamped.new_eol, EolKind::Crlf);
+
+        // An unknown label falls back instead of rejecting the whole config.
+        let unknown = Config::parse("{\"new_eol\":\"klingon\"}").unwrap();
+        assert_eq!(unknown.new_eol, EolKind::Lf);
+    }
+
+    #[test]
+    fn recent_history_honours_the_configured_limit() {
+        let mut cfg = Config {
+            recent_limit: 2,
+            ..Config::default()
+        };
+        for name in ["a", "b", "c"] {
+            cfg.remember_recent(Path::new(name));
+        }
+        assert_eq!(cfg.recent_paths, vec!["c", "b"]);
+
+        cfg.recent_limit = 0;
+        cfg.remember_recent(Path::new("d"));
+        assert!(cfg.recent_paths.is_empty(), "0 turns the list off");
+    }
+
+    #[test]
     fn markdown_margins_roundtrip_and_clamp() {
         let cfg = Config {
             default_encoding: None,
@@ -549,6 +760,106 @@ mod tests {
         cfg.prune_missing();
         assert_eq!(cfg.recent_paths.len(), 1);
         assert_eq!(cfg.session_tabs.len(), 1);
+    }
+
+    #[test]
+    fn unknown_keys_are_skipped_instead_of_resetting_preferences() {
+        let parsed = Config::parse(
+            "{\"future_flag\":true,\"theme\":\"light\",\
+             \"future_list\":[1,\"two\",{\"nested\":null},[]],\
+             \"future_object\":{\"a\":-2.5},\"markdown_margin_h\":44}",
+        )
+        .expect("a newer config still parses");
+        assert_eq!(parsed.theme, ThemeMode::Light);
+        assert_eq!(parsed.markdown_margin_h, 44);
+        assert_eq!(parsed.markdown_margin_v, DEFAULT_MARKDOWN_MARGIN_V);
+
+        // Unknown keys inside a session entry are skipped too.
+        let parsed = Config::parse(
+            "{\"session_tabs\":[{\"path\":\"a.txt\",\"scroll\":3,\"caret\":1,\
+              \"preview\":0.5,\"tags\":[\"x\"]}]}",
+        )
+        .expect("session entries tolerate new fields");
+        assert_eq!(parsed.session_tabs.len(), 1);
+        assert_eq!(parsed.session_tabs[0].path, "a.txt");
+        assert_eq!(parsed.session_tabs[0].scroll, 3);
+
+        // Skipping values must not turn broken JSON into a valid config.
+        assert!(Config::parse("{\"future\":}").is_none());
+        assert!(Config::parse("{\"future\":[1,}").is_none());
+        assert!(Config::parse("{\"future\":nope}").is_none());
+    }
+
+    #[test]
+    fn saving_replaces_the_config_atomically() {
+        let dir = TempDir::new();
+        let first = Config {
+            theme: ThemeMode::Light,
+            ..Config::default()
+        };
+        first.save_to(dir.path()).expect("first save");
+
+        let second = Config {
+            theme: ThemeMode::Dark,
+            ui_scale: 125,
+            ..Config::default()
+        };
+        second.save_to(dir.path()).expect("overwrite");
+        assert_eq!(Config::load_from(dir.path()), second);
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec!["config.json".to_owned()],
+            "the temp file is renamed over the config, never left behind"
+        );
+    }
+
+    #[test]
+    fn a_leftover_temp_file_does_not_replace_the_saved_config() {
+        let dir = TempDir::new();
+        let cfg = Config {
+            theme: ThemeMode::Light,
+            markdown_margin_h: 50,
+            ..Config::default()
+        };
+        cfg.save_to(dir.path()).expect("save");
+
+        // A crash mid-write leaves a partial temp file next to a good config.
+        std::fs::write(dir.path().join("config.json.tmp"), "{\"theme\":").expect("partial temp");
+        assert_eq!(
+            Config::load_from(dir.path()),
+            cfg,
+            "the config, not the in-flight temp, is what is read"
+        );
+
+        cfg.save_to(dir.path()).expect("save again");
+        assert_eq!(Config::load_from(dir.path()), cfg);
+        assert!(!dir.path().join("config.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_failed_replace_removes_the_temp_file() {
+        let dir = TempDir::new();
+        // A directory where the config belongs makes the replace fail.
+        std::fs::create_dir(dir.path().join("config.json")).expect("blocking dir");
+        assert!(
+            Config::default().save_to(dir.path()).is_err(),
+            "the failure is reported to the caller"
+        );
+        assert!(
+            !dir.path().join("config.json.tmp").exists(),
+            "no temp file is left behind"
+        );
     }
 
     #[test]
