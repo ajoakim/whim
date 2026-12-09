@@ -5,7 +5,9 @@
 //! never read the file themselves: a 20 GiB log costs the same as a 2 KiB note.
 //! All ranges are absolute file offsets. A pair whose partner lies outside the
 //! visible viewport is simply not highlighted (the scan is bounded by what the
-//! view has already decoded, never a whole-file search).
+//! view has already decoded, never a whole-file search). Occurrences and bracket
+//! pairs may cross a hard-split boundary: the segment cap cut one long line and
+//! put no newline between the two halves.
 
 use crate::text::{self, Decoded};
 use std::ops::Range;
@@ -29,7 +31,7 @@ pub struct SegmentView<'a> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decorations {
     /// Every visible occurrence of the selected text (including the selection
-    /// itself).
+    /// itself), with matches that cross a hard-split segment boundary included.
     pub occurrences: Vec<Range<u64>>,
     /// The bracket under or just behind the caret plus its partner, when both
     /// are inside the visible viewport.
@@ -46,6 +48,17 @@ pub fn decorations(segments: &[SegmentView<'_>], selection: Range<u64>, caret: u
             }
             occurrences_in(seg, &needle, &mut out.occurrences);
         }
+        for pair in segments.windows(2) {
+            if out.occurrences.len() >= MAX_OCCURRENCES {
+                break;
+            }
+            if hard_split(&pair[0], &pair[1]) {
+                occurrences_across_split(&pair[0], &pair[1], &needle, &mut out.occurrences);
+            }
+        }
+        // Segment scans append in order, but the split matches arrive after
+        // them; the painter binary-searches, so restore range order.
+        out.occurrences.sort_by_key(|r| r.start);
     }
     if let Some((open, close)) = matching_brackets(segments, caret) {
         out.brackets = vec![open, close];
@@ -53,31 +66,50 @@ pub fn decorations(segments: &[SegmentView<'_>], selection: Range<u64>, caret: u
     out
 }
 
-/// The selected text as displayed, if the selection lies inside one visible
-/// segment and is short enough to be a token.
+/// The selected text as displayed, if the selection lies inside the visible
+/// viewport and is short enough to be a token. Selections may cross a hard-split
+/// segment boundary, but not a line break.
 fn selection_needle(segments: &[SegmentView<'_>], selection: &Range<u64>) -> Option<String> {
     if selection.start >= selection.end || selection.end - selection.start > MAX_QUERY_BYTES {
         return None;
     }
-    let seg = segments
+    let first = segments
         .iter()
-        .find(|seg| selection.start >= seg.start && selection.end <= seg.end)?;
-    let decoded = seg.decoded;
-    let content = u64::from(*decoded.byte_of_char.last()?);
-    let rel_s = (selection.start - seg.start).min(content);
-    let rel_e = (selection.end - seg.start).min(content);
-    let c_start = text::char_for_byte(decoded, u32::try_from(rel_s).ok()?);
-    let c_end = text::char_for_byte(decoded, u32::try_from(rel_e).ok()?);
-    if c_end <= c_start {
+        .position(|seg| selection.start >= seg.start && selection.start < seg.end)?;
+    let mut needle = String::new();
+    let mut cursor = selection.start;
+    let mut prev: Option<&SegmentView<'_>> = None;
+    for seg in &segments[first..] {
+        if cursor >= selection.end {
+            break;
+        }
+        if let Some(prev) = prev
+            && !hard_split(prev, seg)
+        {
+            return None;
+        }
+        let decoded = seg.decoded;
+        let content = u64::from(*decoded.byte_of_char.last()?);
+        let rel_s = (cursor - seg.start).min(content);
+        let rel_e = (selection.end.min(seg.end) - seg.start).min(content);
+        let c_start = text::char_for_byte(decoded, u32::try_from(rel_s).ok()?);
+        let c_end = text::char_for_byte(decoded, u32::try_from(rel_e).ok()?);
+        let text = decoded.text.as_str();
+        needle.push_str(
+            &text[display_byte_of_char(text, c_start)..display_byte_of_char(text, c_end)],
+        );
+        cursor = selection.end.min(seg.end);
+        prev = Some(seg);
+    }
+    if cursor < selection.end {
+        // The selection continues past the decoded viewport.
         return None;
     }
-    let text = decoded.text.as_str();
-    let needle = &text[display_byte_of_char(text, c_start)..display_byte_of_char(text, c_end)];
     // A whitespace-only selection would tint every gap in the viewport.
     if needle.trim().is_empty() {
         return None;
     }
-    Some(needle.to_owned())
+    Some(needle)
 }
 
 fn occurrences_in(seg: &SegmentView<'_>, needle: &str, out: &mut Vec<Range<u64>>) {
@@ -139,6 +171,73 @@ struct BracketMark {
     pos: usize,
 }
 
+/// True when `next` continues `prev` on the same logical line: the segment cap
+/// cut one long line, so there is no newline between them.
+fn hard_split(prev: &SegmentView<'_>, next: &SegmentView<'_>) -> bool {
+    let Some(&content) = prev.decoded.byte_of_char.last() else {
+        return false;
+    };
+    prev.end == next.start
+        && prev.decoded.char_count() > 0
+        && prev.end.saturating_sub(prev.start) == u64::from(content)
+}
+
+/// Largest char boundary in `text` at or below `at`.
+fn floor_char_boundary(text: &str, mut at: usize) -> usize {
+    if at >= text.len() {
+        return text.len();
+    }
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// Absolute source offset of the display byte `pos` inside `seg`.
+fn source_offset(seg: &SegmentView<'_>, pos: usize) -> u64 {
+    let text = seg.decoded.text.as_str();
+    let char_index = text[..pos].chars().count();
+    seg.start + u64::from(seg.decoded.byte_for_char(char_index))
+}
+
+/// Finds matches of `needle` that straddle a hard-split boundary, which the
+/// per-segment scans cannot see.
+fn occurrences_across_split(
+    prev: &SegmentView<'_>,
+    next: &SegmentView<'_>,
+    needle: &str,
+    out: &mut Vec<Range<u64>>,
+) {
+    let room = MAX_OCCURRENCES.saturating_sub(out.len());
+    if room == 0 || needle.len() < 2 {
+        return;
+    }
+    let prev_text = prev.decoded.text.as_str();
+    let next_text = next.decoded.text.as_str();
+    // A crossing match starts within `needle.len() - 1` bytes of the previous
+    // end and ends at most that far into the next segment, so only those two
+    // slices are searched.
+    let tail_from =
+        floor_char_boundary(prev_text, prev_text.len().saturating_sub(needle.len() - 1));
+    let head_to = floor_char_boundary(next_text, next_text.len().min(needle.len() - 1));
+    if tail_from >= prev_text.len() || head_to == 0 {
+        return;
+    }
+    let tail = &prev_text[tail_from..];
+    let head = &next_text[..head_to];
+    let mut joined = String::with_capacity(tail.len() + head.len());
+    joined.push_str(tail);
+    joined.push_str(head);
+    let tail_len = tail.len();
+    for start in memchr::memmem::find_iter(joined.as_bytes(), needle.as_bytes()).take(room) {
+        let end = start + needle.len();
+        if start >= tail_len || end <= tail_len {
+            continue;
+        }
+        out.push(source_offset(prev, tail_from + start)..source_offset(next, end - tail_len));
+    }
+}
+
 fn segment_index_at(segments: &[SegmentView<'_>], caret: u64) -> Option<usize> {
     // `end` is past the segment's newline, so a caret there is already on the
     // next line; only the final segment can own a caret at its end.
@@ -180,10 +279,7 @@ fn matching_brackets(segments: &[SegmentView<'_>], caret: u64) -> Option<(Range<
     let across_split = if caret == seg.start
         && index > 0
         && let prev = &segments[index - 1]
-        && let Some(&prev_end) = prev.decoded.byte_of_char.last()
-        && prev.end == seg.start
-        && prev.end.saturating_sub(prev.start) == u64::from(prev_end)
-        && prev.decoded.char_count() > 0
+        && hard_split(prev, seg)
     {
         bracket_mark_at(segments, index - 1, prev.decoded.char_count() - 1)
     } else {
@@ -394,6 +490,50 @@ mod tests {
             },
         ];
         assert!(decorations(&segs, 0..6, 1).occurrences.is_empty());
+    }
+
+    #[test]
+    fn occurrences_across_a_hard_split_boundary_are_marked() {
+        // The segment cap cuts "alpha" between "alp" and "ha"; there is no
+        // newline, so both halves are one logical line.
+        let first = decode_segment(b"xx alp", false);
+        let second = decode_segment(b"ha yy alpha", false);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 6,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 6,
+                end: 17,
+                decoded: &second,
+            },
+        ];
+        // The whole word in the second segment is the selection.
+        let d = decorations(&segs, 12..17, 12);
+        assert_eq!(d.occurrences, vec![3..8, 12..17]);
+    }
+
+    #[test]
+    fn selection_across_a_hard_split_boundary_is_marked() {
+        let first = decode_segment(b"xx alp", false);
+        let second = decode_segment(b"ha yy", false);
+        let segs = [
+            SegmentView {
+                start: 0,
+                end: 6,
+                decoded: &first,
+            },
+            SegmentView {
+                start: 6,
+                end: 11,
+                decoded: &second,
+            },
+        ];
+        // The selection itself is cut by the cap, but it still names "alpha".
+        let d = decorations(&segs, 3..8, 8);
+        assert_eq!(d.occurrences, vec![3..8]);
     }
 
     #[test]
