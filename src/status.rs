@@ -108,6 +108,9 @@ pub enum SegmentKind {
     Eol,
     /// The user made the active tab read-only (Edit > Read-only).
     ReadOnly,
+    /// The grammar that paints the active file, e.g. "Rust". Hidden when the
+    /// file is painted plain.
+    Language,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,15 +121,16 @@ pub struct Segment {
 }
 
 /// Collapse order (D-16, UI-SPEC): drop EOL -> Encoding -> Size -> Col -> Offset
-/// -> Read-only. Line never drops.
+/// -> Read-only -> Language. Line never drops.
 pub fn fit_segments(mut segments: Vec<Segment>, available_width: f32) -> Vec<Segment> {
-    const DROP_ORDER: [SegmentKind; 6] = [
+    const DROP_ORDER: [SegmentKind; 7] = [
         SegmentKind::Eol,
         SegmentKind::Encoding,
         SegmentKind::Size,
         SegmentKind::Col,
         SegmentKind::Offset,
         SegmentKind::ReadOnly,
+        SegmentKind::Language,
     ];
     let avail = available_width.max(0.0) as u32;
     let total = |segs: &[Segment]| -> u32 { segs.iter().map(|s| s.est_width + 17).sum::<u32>() };
@@ -161,6 +165,8 @@ pub struct StatusCtx<'a> {
     pub search_cancel: bool,
     /// The user made the active tab read-only (Edit > Read-only).
     pub read_only: bool,
+    /// Grammar name for the active file, or `None` when it paints plain.
+    pub language: Option<&'a str>,
     /// Read-only follow mode is active for this tab (OPEN-08).
     pub tail: bool,
     /// Tail following is paused because the user scrolled up.
@@ -245,6 +251,13 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     kind: SegmentKind::ReadOnly,
                     text: "Read-only".to_owned(),
                     est_width: 63,
+                });
+            }
+            if let Some(language) = cx.language {
+                all.push(Segment {
+                    kind: SegmentKind::Language,
+                    text: language.to_owned(),
+                    est_width: (language.len() as u32) * 7,
                 });
             }
             all.push(Segment {
@@ -471,6 +484,27 @@ mod tests {
         let no_eol = fit_segments(sample_segments(), 360.0);
         assert!(!no_eol.iter().any(|s| s.kind == SegmentKind::Eol));
         assert!(no_eol.iter().any(|s| s.kind == SegmentKind::Encoding));
+    }
+
+    #[test]
+    fn language_segment_is_shown_and_dropped_last() {
+        let mut sample = sample_segments();
+        sample.push(Segment {
+            kind: SegmentKind::Language,
+            text: "Rust".into(),
+            est_width: 28,
+        });
+        let wide = fit_segments(sample.clone(), 1000.0);
+        assert!(wide.iter().any(|s| s.kind == SegmentKind::Language));
+
+        // The width keeps only the line and the language label: the label goes
+        // after every other optional segment.
+        let tight = fit_segments(sample.clone(), 122.0);
+        let kinds: Vec<_> = tight.iter().map(|s| s.kind).collect();
+        assert_eq!(kinds, vec![SegmentKind::Line, SegmentKind::Language]);
+
+        let tiny = fit_segments(sample, 10.0);
+        assert_eq!(tiny.len(), 1, "the line always stays, the label does not");
     }
 
     #[test]

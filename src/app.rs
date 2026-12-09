@@ -3566,8 +3566,6 @@ fn next_char_end(src: &dyn TextSource, off: u64) -> u64 {
 
 /// Grammar name for a file path, or `None` when the file is painted plain. The
 /// hint must match the colours, so a file without a grammar gets no name.
-/// Without the `syntax` feature the extension is passed through unchanged,
-/// which the plain text view ignores.
 fn language_hint(path: &std::path::Path) -> Option<String> {
     #[cfg(feature = "syntax")]
     {
@@ -3575,9 +3573,22 @@ fn language_hint(path: &std::path::Path) -> Option<String> {
     }
     #[cfg(not(feature = "syntax"))]
     {
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(str::to_owned)
+        let _ = path;
+        None
+    }
+}
+
+/// True when the text view can highlight a file of this size. Over the cap it
+/// paints plain, so the status label stays empty too.
+fn syntax_size_allowed(len: u64) -> bool {
+    #[cfg(feature = "syntax")]
+    {
+        crate::syntax::file_size_allowed(len)
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = len;
+        false
     }
 }
 
@@ -5038,6 +5049,14 @@ impl eframe::App for WhimApp {
         let tail_on = self.active_doc().is_some_and(|d| d.tail);
         let tail_paused = self.active_doc().is_some_and(|d| d.tail && !d.tail_follow);
         let convert_offer = self.active_doc().and_then(|d| d.convert_offer.as_deref());
+        // The label follows the painter: the toggle on, a file small enough to
+        // colour and no table view. Otherwise the file is plain and says nothing.
+        let language = self
+            .active_doc()
+            .filter(|_| self.config.syntax_highlight)
+            .filter(|doc| !doc.showing_table() && syntax_size_allowed(doc.len()))
+            .and_then(|doc| doc.path.as_deref())
+            .and_then(language_hint);
         let status_action = egui::Panel::bottom("status")
             .exact_size(24.0)
             .frame(
@@ -5063,6 +5082,7 @@ impl eframe::App for WhimApp {
                     search_text,
                     search_cancel,
                     read_only: self.active_doc().is_some_and(|doc| doc.read_only),
+                    language: language.as_deref(),
                     tail: tail_on,
                     tail_paused,
                     transient: self.status.transient.as_ref(),
@@ -6332,6 +6352,19 @@ mod tests {
             (false, true),
             "the wrap setting reached the tab"
         );
+    }
+
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn status_language_matches_the_painter() {
+        assert_eq!(
+            language_hint(std::path::Path::new("sample.h")).as_deref(),
+            Some("C")
+        );
+        assert_eq!(language_hint(std::path::Path::new("Cargo.toml")), None);
+        assert_eq!(language_hint(std::path::Path::new(".gitignore")), None);
+        assert!(syntax_size_allowed(4096));
+        assert!(!syntax_size_allowed(u64::MAX / 2));
     }
 
     #[test]
