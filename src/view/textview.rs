@@ -295,6 +295,7 @@ pub struct TextViewOutput {
     pub response: egui::Response,
     pub error: Option<SourceError>,
     pub top: u64,
+    /// Bytes covered by the rows painted whole (the scrollbar thumb size).
     pub visible_bytes: u64,
     pub notice: Option<&'static str>,
     pub edits: Vec<TextEditIntent>,
@@ -1263,9 +1264,8 @@ impl TextView {
         let mut visible_bytes = 0u64;
         if read_err.is_none() {
             match self.build_visible(ui, cx, content_w, visible_rows + 1, &mut notice) {
-                Ok((rows, vis_b)) => {
+                Ok((rows, _)) => {
                     built = rows;
-                    visible_bytes = vis_b;
                 }
                 Err(e) => read_err = Some(e),
             }
@@ -1333,7 +1333,7 @@ impl TextView {
         }
 
         // Paint visible rows (or last_good on error) with selection highlights.
-        paint_rows(
+        let painted_rows = paint_rows(
             &painter,
             rect,
             text_rect,
@@ -1351,6 +1351,11 @@ impl TextView {
             focused,
             ui,
         );
+        // The scrollbar shows the rows painted whole. The row decoded below the
+        // fold only smooths scrolling, so it must not enlarge the thumb.
+        if read_err.is_none() {
+            visible_bytes = whole_row_bytes(&self.last_good, painted_rows, self.anchor);
+        }
 
         // Inline IME preedit + static caret at sel.head (D-05, D-07).
         if focused && let Some(caret_pos) = self.caret_screen_pos(text_rect, sel.head, ppp) {
@@ -1742,7 +1747,7 @@ fn paint_rows(
     brackets: &[std::ops::Range<u64>],
     focused: bool,
     ui: &egui::Ui,
-) {
+) -> usize {
     if line_numbers {
         let sep_x = snap::snap(rect.left() + gutter_w + 0.5, ppp);
         painter.line_segment(
@@ -1768,6 +1773,7 @@ fn paint_rows(
             .iter()
             .all(|range| bracket_visible(rows, text_rect, hscroll_px, ppp, range));
 
+    let mut painted_rows = 0usize;
     let mut idx = 0usize;
     while idx < rows.len() {
         let first = &rows[idx];
@@ -1779,6 +1785,9 @@ fn paint_rows(
         while idx < rows.len() && rows[idx].seg.start == first.seg.start {
             let r = &rows[idx];
             let ry = snap::row_y(text_rect.top(), idx, theme::ROW_HEIGHT, ppp);
+            if ry + theme::ROW_HEIGHT <= text_rect.bottom() + 0.5 {
+                painted_rows += 1;
+            }
             // Occurrences of the selected text sit under find matches and the
             // selection itself.
             if !occurrences.is_empty() {
@@ -1936,6 +1945,19 @@ fn paint_rows(
         let gx = snap::snap(text_rect.left() - hscroll_px, ppp);
         let gy = snap::snap(y - seg_start_row_in_seg as f32 * theme::ROW_HEIGHT, ppp);
         seg_painter.galley(pos2(gx, gy), Arc::clone(&first.galley), theme::text());
+    }
+    painted_rows
+}
+
+/// Bytes from `anchor` through the rows painted whole. `rows` holds one extra
+/// row decoded below the viewport for smooth scrolling.
+fn whole_row_bytes(rows: &[VisibleRow], painted: usize, anchor: u64) -> u64 {
+    if let Some(next) = rows.get(painted) {
+        next.row_start.saturating_sub(anchor)
+    } else if let Some(last) = rows.last() {
+        last.row_end.saturating_sub(anchor)
+    } else {
+        0
     }
 }
 
@@ -2479,6 +2501,43 @@ mod tests {
             view.visible_rows,
             (613.0 / theme::ROW_HEIGHT).floor() as usize
         );
+    }
+
+    #[test]
+    fn scrollbar_reports_only_the_rows_painted_whole() {
+        // 613 px holds whole rows plus a remainder, so one more row is decoded
+        // below the fold for smooth scrolling. That row is not on screen and
+        // must not count as visible.
+        let data = fixtures::tiny_lines(400);
+        let len = data.len() as u64;
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 613.0))),
+            ..Default::default()
+        };
+        let mut out = None;
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let shown = view.show(ui, &cx, &mut sel);
+            assert!(shown.error.is_none());
+            out = Some((shown.top, shown.visible_bytes));
+        });
+        full.textures_delta.clear();
+
+        let (top, visible) = out.expect("frame ran");
+        let (_, end) = view.visible_row_bounds().expect("painted rows");
+        assert!(end < len, "the end starts below the fold: {end}");
+        assert_eq!(visible, end - top, "only whole rows count as visible");
     }
 
     #[test]
