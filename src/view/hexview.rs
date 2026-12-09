@@ -203,7 +203,7 @@ pub struct HexView {
     focus_requested: bool,
     last_good_anchor: u64,
     last_good_bytes: Vec<u8>,
-    /// Bytes covered by the rows the last frame painted; 0 before a frame.
+    /// Bytes covered by the rows the last frame painted whole; 0 before a frame.
     last_visible_bytes: u64,
     pub sub_col: HexSubColumn,
     pub pending_nibble: Option<(u64, u8)>,
@@ -245,6 +245,22 @@ impl HexView {
     /// modal hands the keyboard back to the editor.
     pub fn request_focus(&mut self) {
         self.focus_requested = false;
+    }
+
+    /// Absolute byte range of the rows painted whole last frame, top row first.
+    /// The read covers one extra row below the viewport for smooth scrolling,
+    /// so that row is left out. None before the first frame.
+    pub fn visible_row_bounds(&self) -> Option<(u64, u64)> {
+        if self.last_good_bytes.is_empty() {
+            return None;
+        }
+        let painted = self
+            .last_visible_bytes
+            .min(self.last_good_bytes.len() as u64);
+        Some((
+            self.last_good_anchor,
+            self.last_good_anchor.saturating_add(painted),
+        ))
     }
 
     pub fn reset(&mut self) {
@@ -433,8 +449,11 @@ impl HexView {
         );
         let content_rect = Rect::from_min_max(rect.min, pos2(vtrack.left(), vbar_bottom));
         let content_w = content_rect.width().max(16.0);
+        // Count only rows that fit whole: Ctrl+End reserves `visible_rows - 1`
+        // rows, so a counted-but-clipped row would leave the last row half
+        // below the fold.
         let visible_rows =
-            ((content_rect.height().max(0.0) / theme::ROW_HEIGHT).ceil() as usize).max(1);
+            ((content_rect.height().max(0.0) / theme::ROW_HEIGHT).floor() as usize).max(1);
 
         if self.frozen {
             let mut dim_painter = ui.painter_at(content_rect);
@@ -669,7 +688,7 @@ impl HexView {
             .map(|f| f(self.last_good_anchor, self.last_good_bytes.len()))
             .unwrap_or_default();
         let content_painter = ui.painter_at(content_rect);
-        paint_hex_rows(
+        let painted_rows = paint_hex_rows(
             &content_painter,
             content_rect,
             &cols,
@@ -684,7 +703,7 @@ impl HexView {
         );
 
         // Vertical scrollbar (exact proportional, f64).
-        let visible_bytes = (visible_rows as u64).saturating_mul(bpr as u64);
+        let visible_bytes = (painted_rows as u64).saturating_mul(bpr as u64);
         self.last_visible_bytes = visible_bytes;
         let start_frac = (self.anchor as f64 / len as f64).clamp(0.0, 1.0);
         let vis_frac = (visible_bytes as f64 / len as f64).clamp(0.0, 1.0);
@@ -774,7 +793,7 @@ fn paint_hex_rows(
     focused: bool,
     ppp: f32,
     font: &FontId,
-) {
+) -> usize {
     // Vertical separator before ASCII column.
     let sep_x = snap::snap(cols.sep_x + 0.5, ppp);
     painter.line_segment(
@@ -796,10 +815,14 @@ fn paint_hex_rows(
     // Reused for every group so painting a row allocates nothing per group.
     let mut group_buf = String::with_capacity(23);
 
+    let mut painted_rows = 0usize;
     for (row_i, chunk) in bytes.chunks(cols.bytes_per_row).enumerate() {
         let y = snap::row_y(content_rect.top(), row_i, theme::ROW_HEIGHT, ppp);
         if y >= content_rect.bottom() {
             break;
+        }
+        if y + theme::ROW_HEIGHT <= content_rect.bottom() + 0.5 {
+            painted_rows += 1;
         }
         let row_start =
             base_anchor.saturating_add((row_i as u64).saturating_mul(cols.bytes_per_row as u64));
@@ -921,6 +944,7 @@ fn paint_hex_rows(
             );
         }
     }
+    painted_rows
 }
 
 #[cfg(test)]
@@ -1069,6 +1093,76 @@ mod tests {
         });
         full.textures_delta.clear();
         assert!(hv_e.last_error.is_none());
+    }
+
+    #[test]
+    fn visible_rows_counts_only_whole_rows() {
+        // 613 px is a whole number of rows plus a remainder. Counting the
+        // remainder as a row makes Ctrl+End clip the last row.
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 613.0))),
+            ..Default::default()
+        };
+        let src = MemSource::new((0..4096).map(|i| (i & 0xFF) as u8).collect());
+        let mut hv = HexView::new();
+        let mut sel = Selection::caret(0);
+        let mut full = ctx.run_ui(input, |ui| {
+            let _ = hv.show(ui, &src, &mut sel);
+        });
+        full.textures_delta.clear();
+
+        let rows = (613.0 / theme::ROW_HEIGHT).floor() as u64;
+        assert_eq!(hv.last_visible_bytes, rows * hv.bytes_per_row as u64);
+    }
+
+    #[test]
+    fn ctrl_end_puts_the_last_row_in_the_painted_rows() {
+        // 613 px holds whole rows plus a remainder. Counting the remainder as
+        // a row makes Ctrl+End reserve one row too few, so the last row lands
+        // half below the fold.
+        let ctx = egui::Context::default();
+        let data: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+        let len = data.len() as u64;
+        let src = MemSource::new(data);
+        let mut hv = HexView::new();
+        let mut sel = Selection::caret(0);
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 613.0))),
+            events,
+            ..Default::default()
+        };
+        let run = |hv: &mut HexView, sel: &mut Selection, events: Vec<egui::Event>| {
+            let mut full = ctx.run_ui(input(events), |ui| {
+                let _ = hv.show(ui, &src, sel);
+            });
+            full.textures_delta.clear();
+        };
+
+        // Two frames take focus; then Ctrl+End jumps to the end of the file.
+        run(&mut hv, &mut sel, Vec::new());
+        run(&mut hv, &mut sel, Vec::new());
+        let (_, top_end) = hv.visible_row_bounds().expect("painted rows");
+        assert!(top_end < len, "the end starts below the fold: {top_end}");
+
+        // egui takes `command` from `ModifiersChanged`, not from the key event.
+        run(
+            &mut hv,
+            &mut sel,
+            vec![
+                egui::Event::ModifiersChanged(egui::Modifiers::COMMAND),
+                egui::Event::Key {
+                    key: Key::End,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::COMMAND,
+                },
+            ],
+        );
+        assert_eq!(sel.head, len, "Ctrl+End must move the caret to the end");
+        let (_, end) = hv.visible_row_bounds().expect("painted rows");
+        assert_eq!(end, len, "the last row must be on screen");
     }
 
     #[test]

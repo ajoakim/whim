@@ -1117,8 +1117,11 @@ impl TextView {
             pos2(vtrack.left(), vbar_bottom),
         );
         let content_w = text_rect.width().max(16.0);
+        // Count only rows that fit whole. A partly clipped row would make
+        // `anchor_for_end` reserve one row too few, so Ctrl+End would leave the
+        // last row half below the fold.
         let visible_rows =
-            ((text_rect.height().max(0.0) / theme::ROW_HEIGHT).ceil() as usize).max(1);
+            ((text_rect.height().max(0.0) / theme::ROW_HEIGHT).floor() as usize).max(1);
         self.visible_rows = visible_rows;
 
         // Frozen state: paint last good rows dimmed to 40%, no I/O, no input.
@@ -2442,6 +2445,84 @@ mod tests {
             (upper.width() * 3.0 - lower.width() * 2.0).abs() < 1.5,
             "two chars above, three below: {halves:?}"
         );
+    }
+
+    #[test]
+    fn visible_rows_counts_only_whole_rows() {
+        // 613 px holds whole rows plus a remainder. Counting the remainder as a
+        // row makes Ctrl+End reserve one row too few, so the last row lands
+        // half below the fold.
+        let data = b"one\ntwo\nthree\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 613.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        full.textures_delta.clear();
+
+        assert_eq!(
+            view.visible_rows,
+            (613.0 / theme::ROW_HEIGHT).floor() as usize
+        );
+    }
+
+    #[test]
+    fn ensure_caret_visible_scrolls_to_the_last_row() {
+        // The demo shape: 9998 x, "alpha" across the split, 97 y, "alpha\n".
+        // With the caret at the very end, the row that holds it must enter the
+        // painted rows, not stay in the extra row decoded below the fold.
+        let mut data = vec![b'x'; 9998];
+        data.extend_from_slice(b"alpha");
+        data.extend(std::iter::repeat_n(b'y', 97));
+        data.extend_from_slice(b"alpha\n");
+        let len = data.len() as u64;
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let run = |view: &mut TextView, sel: &mut Selection| {
+            let mut full = ctx.run_ui(input(), |ui| {
+                let cx = TextViewCtx {
+                    source: &src,
+                    index: &idx,
+                    frozen: false,
+                    keys_blocked: true,
+                    encoding: Encoding::Utf8,
+                };
+                let out = view.show(ui, &cx, sel);
+                assert!(out.error.is_none());
+            });
+            full.textures_delta.clear();
+        };
+
+        run(&mut view, &mut sel);
+        let (_, top_end) = view.visible_row_bounds().expect("painted rows");
+        assert!(top_end < len, "the end starts below the fold: {top_end}");
+
+        view.ensure_caret_visible(&src, len).expect("jump");
+        run(&mut view, &mut sel);
+        let (_, end) = view.visible_row_bounds().expect("painted rows");
+        assert_eq!(end, len, "the last row must be on screen");
     }
 
     #[test]
