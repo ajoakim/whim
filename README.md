@@ -48,8 +48,8 @@ Sizes are stripped release binaries; MB/MiB = 1,048,576 bytes. Full method and p
 
 | Metric | Latest result | Budget / note |
 |--------|---------------|---------------|
-| Linux release binary | **14.93 MiB** (15,650,352 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate, 78,288 B headroom |
-| Windows release binary | **11.81 MiB** (12,387,328 B) | v0.1.0 asset, built with `syntax`; 15 MiB hard gate |
+| Linux release binary | **12.5 MiB projected** (14.92 MiB at `opt-level = 3`) | built with `syntax`; 15 MiB hard gate; the CI `syntax-size` job records the new figure |
+| Windows release binary | **10.27 MiB** (10,769,408 B) | built with `syntax` at `opt-level = "s"`; 15 MiB hard gate, 4.73 MiB headroom |
 | Warm startup median | **292.5 ms** | Phase 6 local measurement; 300 ms gate, ~200 ms project target |
 | Idle footprint | **70.1 MB** settled working set | 70 MB budget; 0.1 MB over in the Phase 6 run |
 | Idle CPU | **0.00 %** | < 1 % |
@@ -57,7 +57,9 @@ Sizes are stripped release binaries; MB/MiB = 1,048,576 bytes. Full method and p
 A 20 GiB sparse file adds no measurable working set because file access is positional and bounded.
 The optional no-Parquet core build measured 9.92 MiB in the Plan 1 probe and is reported separately.
 The release binaries include Parquet, the Phase 6–8 features and syntax highlighting; the older
-12.59 MiB Linux row in [docs/measurements.md](docs/measurements.md) predates them.
+12.59 MiB Linux row in [docs/measurements.md](docs/measurements.md) predates them. The release
+profile moved to `opt-level = "s"` on 2026-12-09 to keep headroom under the 15 MiB gate; that pass
+re-measured Windows only, so the Linux figure is projected until the CI `syntax-size` job runs.
 
 ## Known gaps
 

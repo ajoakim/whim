@@ -40,7 +40,11 @@ rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] 
 egui_system_font_provider = { version = "0.37.0", default-features = false }
 
 [profile.release]
-opt-level = 3
+# Size first: the default build carries the Parquet codecs and the syntax pack.
+# Measured on Windows (2026-12-09): 12.22 MiB at level 3, 10.27 MiB at "s",
+# 10.40 MiB at "z". "z" was rejected: its 307 ms startup median is over the
+# 300 ms gate, while "s" stays at 288 ms. See docs/measurements.md.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

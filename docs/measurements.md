@@ -28,6 +28,7 @@ The 10 MiB Phase 1 gate was deliberately replaced after the Linux Parquet/syntax
 - **Core line:** `--no-default-features --features glow,bundled-mono` (Parquet absent) is **9.92 MiB** and stays report-only, so the portable core remains visible. That build keeps CSV/TSV previews and shows a clear "Parquet support is not enabled in this build" message for `.parquet` files instead of a broken preview.
 - **Parquet codecs:** Snappy-only is **10.68 MiB**; the Brotli/Zlib/LZ4/Zstd codec set costs **1.90 MiB**. Full codecs remain the default because 15 MiB covers them plus the measured syntax feature. `parquet-snap` remains available for constrained builds.
 - **Syntax headroom:** the optional `syntax` feature (`syntect` 5.3 with `default-syntaxes`, `default-themes`, `regex-fancy`, `parsing`) loads the bundled syntaxes and themes and runs one `HighlightLines` pass when `WHIM_SYNTAX_PROBE=1` is set. It measured **14.60 MiB** (+2.02 MiB), so it includes the syntax data, themes and fancy-regex. Reproduce with `cargo build --release --features syntax` and `WHIM_SYNTAX_PROBE=1 target/release/whim --version`; the manual `size-probe` job builds the same variant and the normal `syntax-size` job runs it plus the hard 15 MiB gate. It is not the full viewport integration; Plan 4 owns the real measurement and the 0.40 MiB margin. This spike is Linux-only; Windows and macOS syntax sizes remain Plan 4 release checks.
+- **Default-profile size pass (2026-12-09):** `syntax` became a default feature, so the Linux default moved to 14.92 MiB (85,680 B headroom) and the release profile switched to `opt-level = "s"`. This supersedes the "syntax is optional" and "0.40 MiB margin" wording above; see "Default build size pass" at the end of this file.
 - **Syntax integration (Plan 4, 2026-12-07):** the shipped viewport highlighter, Markdown fence highlighting and search overlay add **0.31 MiB** over the Plan 1 seam on Linux (15,642,960 B, **14.92 MiB**), leaving **85,680 B (0.082 MiB)** under the hard 15 MiB gate. Windows measures 12,371,968 B (11.80 MiB). The Linux number was reproduced in a clean Ubuntu 22.04 + rustc 1.99.0 container with the release profile; the normal `syntax-size` CI job remains the hard gate. macOS was not measured locally; the Linux job is the syntax gate. Because the margin is thin, any future syntax dependency growth must trim the bundled set or measure a curated pack rather than raising the ceiling.
 
 ## Plan 1 Linux probe (2026-12-07)
@@ -108,6 +109,7 @@ Linux and Windows CI use software GL (Xvfb/llvmpipe, Mesa llvmpipe) and stay rep
 | 2026-12-07 | 1 (Plan 1 probe) | Linux | Ubuntu 22.04 Docker (x86_64) | glow | default + syntax feature | 14.60 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | linux-probe-syntax | `syntax` feature; syntect 5.3 bundled syntaxes + themes loaded by `WHIM_SYNTAX_PROBE=1` with one highlight pass; 15,313,544 B; +2.02 MiB over default. Not a shipped highlighter; 0.40 MiB under the 15 MiB gate |
 | 2026-12-07 | 1 (Plan 1 probe) | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all, bundled-mono) | 9.63 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-plan1-default | Local release, 10,100,224 B; passes the 15 MiB gate. Size only; no runtime re-measure |
 | 2026-12-07 | 3 (Plan 3) | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all, bundled-mono) | 11.06 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-plan3-instance | Local release after the per-user named-pipe instance module, `winreg` association support and session persistence: 11,598,848 B, +1.43 MiB over the Plan 1 Windows row; passes the 15 MiB gate. Size only; no runtime re-measure |
+| 2026-12-09 | size pass | Windows 11 | Ryzen 9 5950X / Intel Arc B580 | glow | default (parquet-all, syntax) | 10.27 | n/a | n/a | n/a | n/a | n/a | n/a | n/a | windows-local-glow-sizepass | Release profile `opt-level = "s"`: 10,769,408 B, -2,048,512 B (-15.98 %) versus 12,817,920 B at level 3. Warm `startup_ms` median 288 ms (5 runs) versus 280 ms at level 3; not a harness run. Linux not re-measured (see the size-pass section) |
 
 ## Size deltas
 
@@ -231,3 +233,20 @@ Verdict:
 - **Idle RSS marginal:** 70.1 MB settled working set is 0.1 MB (0.14 %) over the 70 MB PROJECT.md budget — inside the run-to-run drift Phase 5 documented (70.4/72.3 MB). Search state is bounded (50,000 result rows at most) and nothing in Phase 6 scales with file size, so this is the same toolkit+GL floor, not a Phase 6 allocation. Peak and private bytes both dropped versus Phase 5. Re-measure at the Phase 8 boundary; the budget line remains at the edge of what egui/glow achieves here.
 
 Not measured in this pass: Linux and macOS Phase 6 footprints (Linux syntax size is covered by the CI `syntax-size` job at 14.92 MiB), and the `search`/`goto`/`scroll` core-promise workloads, whose 2026-12-07 baseline is recorded in "Plan 5 core-promise metrics" above.
+
+## Default build size pass (2026-12-09)
+
+`syntax` became a default feature, so a plain `cargo build --release` now matches the release binaries and the Linux default moved to 14.92 MiB (15,642,960 B): 85,680 B under the hard 15 MiB gate. That margin cannot absorb dependency growth, so the release profile now builds at `opt-level = "s"` instead of 3.
+
+Measured on Windows 11 (Ryzen 9 5950X, Intel Arc B580), glow, default features, `cargo build --release --locked` at the same commit each time, sized with `cargo xtask check-size`. Startup is `startup_ms` from five warm `--bench --bench-exit-after 2` launches of a 3-line `.rs` file; it is not a harness median.
+
+| Profile | Stripped size | Startup median (5 runs) | Verdict |
+|---------|---------------|-------------------------|---------|
+| `opt-level = 3` (previous) | 12,817,920 B (12.22 MiB) | 280 ms (264-306) | passes, Linux margin thin |
+| `opt-level = "z"` | 10,905,088 B (10.40 MiB) | 307 ms (290-315) | over the 300 ms startup gate |
+| `opt-level = "s"` (chosen) | 10,769,408 B (10.27 MiB) | 288 ms (286-301) | -2,048,512 B, startup inside the gate |
+
+- The Windows default binary is now 10.27 MiB: 4.73 MiB under the 15 MiB gate, against 2.78 MiB at level 3.
+- `opt-level = "z"` is not smaller than `"s"` here (10.40 versus 10.27 MiB) and its median is over the 300 ms gate, so it is rejected on both counts.
+- Linux was not re-measured in this pass. Docker did not answer on the local machine, and the WSL Ubuntu 22.04 distro has no Rust toolchain or GL development packages; installing them and a Rust toolchain would need more free space on `C:` than the machine has. Scaling the Windows cut to the 15,642,960 B Linux default projects about 13.1 MB (12.5 MiB), roughly 2.5 MiB of headroom, but that is an estimate. The `syntax-size` CI job builds the default feature set on Ubuntu 22.04 and hard-gates it at 15 MiB, so the next CI run records the real number.
+- Runtime was not re-measured. The 2026-12-07 core-promise baseline (first paint 46.66 ms, goto 0.09 ms, 5,764,386 matches/s, scroll p95 1.21 ms) was taken at level 3, and the CI budgets (2000 ms, 100 ms, 1000 matches/s, p95 100 ms) leave one to three orders of magnitude of margin, so the profile change is not expected to approach them.
