@@ -1803,8 +1803,8 @@ fn paint_rows(
                     if m.start >= r.seg.end {
                         break;
                     }
-                    let rel_s = m.start.max(r.seg.start).saturating_sub(r.seg.start);
-                    let rel_e = m.end.min(r.seg.end).saturating_sub(r.seg.start);
+                    let rel_s = m.start.saturating_sub(r.seg.start);
+                    let rel_e = m.end.saturating_sub(r.seg.start);
                     let c_start = text::char_for_byte(&r.decoded, rel_s as u32);
                     let c_end = text::char_for_byte(&r.decoded, rel_e as u32);
                     if let Some((x0, x1)) =
