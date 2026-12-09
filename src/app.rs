@@ -4727,11 +4727,10 @@ impl eframe::App for WhimApp {
             eol,
             indexing_pct,
         ) = if let Some(doc) = self.active_doc() {
-            let off = doc.current_top();
-            let (ln0, ex) = doc
-                .index
-                .line_of(&doc.buffer, off)
-                .unwrap_or((0, Exactness::Estimated));
+            // The readout follows the caret while it is on screen, and the top
+            // visible row once it scrolls away, so scrolling moves it too. It
+            // used to show the viewport anchor and a fixed column of 1.
+            let (off, ln, ex, col) = doc.status_position();
             let pct = if doc.index_job.is_some() && !doc.index.is_complete() {
                 Some(doc.index.progress_pct())
             } else {
@@ -4741,9 +4740,9 @@ impl eframe::App for WhimApp {
             (
                 true,
                 !doc.showing_table(),
-                ln0.saturating_add(1),
+                ln,
                 ex,
-                1u64,
+                col,
                 off,
                 doc.len(),
                 enc,

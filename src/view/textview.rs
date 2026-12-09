@@ -511,13 +511,7 @@ impl TextView {
         // `build_visible` decodes one extra row below the viewport for smooth
         // scrolling. A pair with an endpoint in that clipped row would paint a
         // one-sided outline, so only keep pairs fully inside visible rows.
-        let visible_start = self.last_good.first().map_or(0, |row| row.row_start);
-        let visible_end = self
-            .last_good
-            .iter()
-            .take(self.visible_rows)
-            .next_back()
-            .map_or(u64::MAX, |row| row.row_end);
+        let (visible_start, visible_end) = self.visible_row_bounds().unwrap_or((0, u64::MAX));
         if self
             .deco
             .brackets
@@ -526,6 +520,15 @@ impl TextView {
         {
             self.deco.brackets.clear();
         }
+    }
+
+    /// Absolute byte range of the rows painted last frame, top row first.
+    /// `build_visible` decodes one extra row below the viewport for smooth
+    /// scrolling, so that row is left out. None before the first frame.
+    pub fn visible_row_bounds(&self) -> Option<(u64, u64)> {
+        let first = self.last_good.first()?;
+        let last = self.last_good.iter().take(self.visible_rows).next_back()?;
+        Some((first.row_start, last.row_end))
     }
 
     /// Drops every cached layout so the next frame re-decodes and re-lays-out
@@ -2439,6 +2442,36 @@ mod tests {
             (upper.width() * 3.0 - lower.width() * 2.0).abs() < 1.5,
             "two chars above, three below: {halves:?}"
         );
+    }
+
+    #[test]
+    fn visible_row_bounds_cover_the_painted_rows() {
+        // Four rows fit the frame, so the whole file is on screen and the
+        // bounds run from the first row to the end of the last one.
+        let data = b"one\ntwo\nthree\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data.clone());
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        full.textures_delta.clear();
+
+        assert_eq!(view.visible_row_bounds(), Some((0, data.len() as u64)));
     }
 
     #[test]

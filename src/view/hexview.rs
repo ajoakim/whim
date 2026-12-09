@@ -203,6 +203,8 @@ pub struct HexView {
     focus_requested: bool,
     last_good_anchor: u64,
     last_good_bytes: Vec<u8>,
+    /// Bytes covered by the rows the last frame painted; 0 before a frame.
+    last_visible_bytes: u64,
     pub sub_col: HexSubColumn,
     pub pending_nibble: Option<(u64, u8)>,
     pub keys_blocked: bool,
@@ -229,6 +231,7 @@ impl HexView {
             focus_requested: false,
             last_good_anchor: 0,
             last_good_bytes: Vec::new(),
+            last_visible_bytes: 0,
             sub_col: HexSubColumn::Hex,
             pending_nibble: None,
             keys_blocked: false,
@@ -253,6 +256,7 @@ impl HexView {
         self.focus_requested = false;
         self.last_good_anchor = 0;
         self.last_good_bytes.clear();
+        self.last_visible_bytes = 0;
         self.sub_col = HexSubColumn::Hex;
         self.pending_nibble = None;
         self.last_error = None;
@@ -302,6 +306,16 @@ impl HexView {
 
     pub fn top(&self) -> u64 {
         self.anchor
+    }
+
+    /// Byte range of the rows the last frame painted; None before a frame.
+    pub fn visible_bounds(&self) -> Option<(u64, u64)> {
+        (self.last_visible_bytes > 0).then(|| {
+            (
+                self.anchor,
+                self.anchor.saturating_add(self.last_visible_bytes),
+            )
+        })
     }
 
     /// Position-preserving switch from text view -> hex view (D-09).
@@ -671,6 +685,7 @@ impl HexView {
 
         // Vertical scrollbar (exact proportional, f64).
         let visible_bytes = (visible_rows as u64).saturating_mul(bpr as u64);
+        self.last_visible_bytes = visible_bytes;
         let start_frac = (self.anchor as f64 / len as f64).clamp(0.0, 1.0);
         let vis_frac = (visible_bytes as f64 / len as f64).clamp(0.0, 1.0);
         if let Some(new_frac) = scrollbar::scrollbar(

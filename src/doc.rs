@@ -10,7 +10,9 @@ use crate::goto::{self, GotoTarget};
 use crate::journal::{
     JournalRecord, JournalReplayError, RecoveryJournal, recovery_dir, validate_journal,
 };
-use crate::lineindex::{IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer};
+use crate::lineindex::{
+    Exactness, IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer,
+};
 use crate::markdown::{self, MarkdownDoc};
 use crate::open::{self, Opened};
 use crate::piecetable::PieceTable;
@@ -2159,12 +2161,70 @@ impl Doc {
         }
     }
 
+    /// 1-based line, its exactness, and the 1-based byte column of `off`.
+    /// The column counts bytes from the line start, the same measure the search
+    /// results list shows. `offset_of` scans at most one index block, so this
+    /// stays cheap on a line of any length.
+    fn position_of(&self, off: u64) -> (u64, Exactness, u64) {
+        let caret = off.min(self.len());
+        let (line0, line_ex) = self
+            .index
+            .line_of(&self.buffer, caret)
+            .unwrap_or((0, Exactness::Estimated));
+        let (line_start, start_ex) = self
+            .index
+            .offset_of(&self.buffer, line0)
+            .unwrap_or((0, Exactness::Estimated));
+        let ex = if line_ex == Exactness::Exact && start_ex == Exactness::Exact {
+            Exactness::Exact
+        } else {
+            Exactness::Estimated
+        };
+        (
+            line0.saturating_add(1),
+            ex,
+            caret.saturating_sub(line_start).saturating_add(1),
+        )
+    }
+
+    /// 1-based line, its exactness, and the 1-based byte column of the caret.
+    pub fn caret_position(&self) -> (u64, Exactness, u64) {
+        self.position_of(self.sel.head.min(self.len()))
+    }
+
+    /// Byte, 1-based line, exactness and 1-based byte column for the status
+    /// bar. It describes the caret while the caret is inside the painted rows,
+    /// and the top visible row otherwise, so a scroll moves the readout too.
+    pub fn status_position(&self) -> (u64, u64, Exactness, u64) {
+        let caret = self.sel.head.min(self.len());
+        let bounds = match self.mode {
+            ViewMode::Text => self.text_view.visible_row_bounds(),
+            ViewMode::Hex => self.hex_view.visible_bounds(),
+        };
+        let off = readout_byte(caret, self.len(), bounds);
+        let (line, ex, col) = self.position_of(off);
+        (off, line, ex, col)
+    }
+
     pub fn len(&self) -> u64 {
         self.buffer.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.buffer.is_empty()
+    }
+}
+
+/// Byte the status bar describes: the caret while it sits inside the painted
+/// rows (or at the end of the file on the last one), else the top row, so a
+/// scroll alone still moves the readout.
+fn readout_byte(caret: u64, len: u64, bounds: Option<(u64, u64)>) -> u64 {
+    match bounds {
+        Some((start, end)) if caret >= start && (caret < end || (caret == len && end >= len)) => {
+            caret
+        }
+        Some((start, _)) => start,
+        None => caret,
     }
 }
 
@@ -2244,6 +2304,53 @@ mod tests {
         doc.toggle_mode();
         assert_eq!(doc.mode, ViewMode::Text);
         assert_eq!(doc.text_view.top(), 0);
+    }
+
+    #[test]
+    fn status_byte_prefers_the_caret_and_falls_back_to_the_top_row() {
+        // Visible rows 0..10: the caret inside them wins.
+        assert_eq!(readout_byte(5, 100, Some((0, 10))), 5);
+        // Caret scrolled above the viewport: the top row answers.
+        assert_eq!(readout_byte(2, 100, Some((40, 60))), 40);
+        // Caret scrolled below it: the top row answers too.
+        assert_eq!(readout_byte(90, 100, Some((40, 60))), 40);
+        // Caret at the end of the file stays on the last painted row.
+        assert_eq!(readout_byte(100, 100, Some((90, 100))), 100);
+        // No frame yet: keep the caret.
+        assert_eq!(readout_byte(5, 100, None), 5);
+    }
+
+    #[test]
+    fn caret_position_follows_the_caret_line_and_column() {
+        // "abc\ndefg\nhi": the caret drives the line, the column and the offset,
+        // so a click or a drag moves the readout in the status bar.
+        let dir = TempDir::new();
+        let path = dir.file("pos.txt", b"abc\ndefg\nhi");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        // Finish the index without waiting for the worker thread.
+        doc.handle_index_msg(IndexMsg::Done {
+            generation: 1,
+            total_newlines: 2,
+            cr_total: 0,
+        });
+
+        doc.sel = Selection::caret(0);
+        assert_eq!(doc.caret_position(), (1, Exactness::Exact, 1));
+        doc.sel = Selection::caret(5);
+        assert_eq!(doc.caret_position(), (2, Exactness::Exact, 2));
+        // Byte 8 is the newline that ends the second line; the third line
+        // starts right after it.
+        doc.sel = Selection::caret(8);
+        assert_eq!(doc.caret_position(), (2, Exactness::Exact, 5));
+        doc.sel = Selection::caret(9);
+        assert_eq!(doc.caret_position(), (3, Exactness::Exact, 1));
+        doc.sel = Selection::caret(doc.len());
+        assert_eq!(doc.caret_position(), (3, Exactness::Exact, 3));
+
+        // A selection reports the caret end, not the anchor.
+        doc.sel = Selection { anchor: 0, head: 6 };
+        assert_eq!(doc.caret_position(), (2, Exactness::Exact, 3));
     }
 
     #[test]
