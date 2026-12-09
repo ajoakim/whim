@@ -191,6 +191,9 @@ pub struct Doc {
     pub eol: EolKind,
     pub notice: Option<&'static str>,
     pub frozen: bool,
+    /// The user made this tab read-only from Edit > Read-only. Every edit path
+    /// refuses while set; the file on disk is not touched.
+    pub read_only: bool,
     /// Read-only follow mode (OPEN-08); Replace All is disabled while set.
     pub tail: bool,
     /// Whether new tail bytes auto-scroll the view. Scrolling up clears it; the
@@ -292,6 +295,7 @@ impl Doc {
             eol: EolKind::Lf,
             notice: None,
             frozen: false,
+            read_only: false,
             tail: false,
             tail_follow: false,
             tail_last_len: 0,
@@ -386,6 +390,7 @@ impl Doc {
             eol: opened.eol,
             notice: None,
             frozen: false,
+            read_only: false,
             tail: false,
             tail_follow: false,
             tail_last_len: len,
@@ -2033,6 +2038,9 @@ impl Doc {
         if self.tail {
             return Err("Replace All is disabled while tailing".to_owned());
         }
+        if self.read_only {
+            return Err("Replace All is disabled in a read-only tab".to_owned());
+        }
         if self.save_job.is_some() {
             return Err("a save is already in progress".to_owned());
         }
@@ -2108,6 +2116,12 @@ impl Doc {
                 if self.tail {
                     self.finish_replace_job();
                     return Some(Err("Replace All is disabled while tailing".to_owned()));
+                }
+                // The toggle can flip while the planner runs. Never apply a plan
+                // to a tab the user has since made read-only.
+                if self.read_only {
+                    self.finish_replace_job();
+                    return Some(Err("Read-only; Replace All was discarded".to_owned()));
                 }
                 let start_version = self.replace_start_version.take();
                 self.finish_replace_job();
@@ -3897,6 +3911,38 @@ mod tests {
         assert_eq!(read_clamped(&doc.buffer, 0, 7).unwrap(), b"foo foo");
         assert!(doc.replace_saving_label.is_none());
         assert!(doc.replace_progress.is_none());
+    }
+
+    #[test]
+    fn replace_done_is_refused_after_read_only_turns_on() {
+        let mut doc = seeded_doc(b"foo foo");
+        let query = CompiledQuery::new(
+            "foo",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "bar".to_owned(), Box::new(|| {}))
+            .unwrap();
+        let generation = doc.replace_job.as_ref().unwrap().generation;
+        doc.read_only = true;
+
+        let result = doc.handle_replace_msg(ReplaceMsg::Done {
+            generation,
+            plan: replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]),
+        });
+
+        assert!(matches!(result, Some(Err(ref message)) if message.contains("Read-only")));
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            b"foo foo",
+            "a plan that finishes after the toggle must not land"
+        );
+        assert!(!doc.replace_running());
+        assert!(doc.replace_saving_label.is_none());
     }
 
     #[test]

@@ -106,6 +106,8 @@ pub enum SegmentKind {
     Size,
     Encoding,
     Eol,
+    /// The user made the active tab read-only (Edit > Read-only).
+    ReadOnly,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,15 +117,16 @@ pub struct Segment {
     pub est_width: u32,
 }
 
-/// Collapse order (D-16, UI-SPEC): drop EOL -> Encoding -> Size -> Col -> Offset.
-/// Line never drops.
+/// Collapse order (D-16, UI-SPEC): drop EOL -> Encoding -> Size -> Col -> Offset
+/// -> Read-only. Line never drops.
 pub fn fit_segments(mut segments: Vec<Segment>, available_width: f32) -> Vec<Segment> {
-    const DROP_ORDER: [SegmentKind; 5] = [
+    const DROP_ORDER: [SegmentKind; 6] = [
         SegmentKind::Eol,
         SegmentKind::Encoding,
         SegmentKind::Size,
         SegmentKind::Col,
         SegmentKind::Offset,
+        SegmentKind::ReadOnly,
     ];
     let avail = available_width.max(0.0) as u32;
     let total = |segs: &[Segment]| -> u32 { segs.iter().map(|s| s.est_width + 17).sum::<u32>() };
@@ -156,6 +159,8 @@ pub struct StatusCtx<'a> {
     pub search_text: Option<&'a str>,
     /// True while the search worker can still be cancelled.
     pub search_cancel: bool,
+    /// The user made the active tab read-only (Edit > Read-only).
+    pub read_only: bool,
     /// Read-only follow mode is active for this tab (OPEN-08).
     pub tail: bool,
     /// Tail following is paused because the user scrolled up.
@@ -233,6 +238,13 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     kind: SegmentKind::Offset,
                     text: format!("0x{:X}", cx.offset),
                     est_width: 84,
+                });
+            }
+            if cx.read_only {
+                all.push(Segment {
+                    kind: SegmentKind::ReadOnly,
+                    text: "Read-only".to_owned(),
+                    est_width: 63,
                 });
             }
             all.push(Segment {
@@ -459,6 +471,22 @@ mod tests {
         let no_eol = fit_segments(sample_segments(), 360.0);
         assert!(!no_eol.iter().any(|s| s.kind == SegmentKind::Eol));
         assert!(no_eol.iter().any(|s| s.kind == SegmentKind::Encoding));
+    }
+
+    #[test]
+    fn read_only_segment_is_shown_and_dropped_last() {
+        let mut sample = sample_segments();
+        sample.push(Segment {
+            kind: SegmentKind::ReadOnly,
+            text: "Read-only".into(),
+            est_width: 63,
+        });
+        let wide = fit_segments(sample.clone(), 1000.0);
+        assert!(wide.iter().any(|s| s.kind == SegmentKind::ReadOnly));
+
+        let tight = fit_segments(sample, 10.0);
+        assert_eq!(tight.len(), 1);
+        assert_eq!(tight[0].kind, SegmentKind::Line);
     }
 
     #[test]

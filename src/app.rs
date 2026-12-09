@@ -44,6 +44,9 @@ use std::time::{Duration, Instant};
 
 const NOTICE_TTL: Duration = Duration::from_secs(6);
 
+/// Shown when an edit reaches a tab the user made read-only (Edit > Read-only).
+const READ_ONLY_NOTICE: &str = "Read-only \u{2014} turn it off in Edit to make changes";
+
 /// How long the Settings interface-scale slider must sit still before the whole
 /// UI rescales. Zooming on every step would drag the control out from under the
 /// pointer mid-drag, which is disorienting.
@@ -1318,6 +1321,17 @@ impl WhimApp {
                                                         (None, None) => "Untitled tab".to_owned(),
                                                     };
                                                     ui.label(tooltip);
+                                                    if tab
+                                                        .doc
+                                                        .as_ref()
+                                                        .is_some_and(|doc| doc.read_only)
+                                                    {
+                                                        ui.label(
+                                                            RichText::new("Read-only")
+                                                                .size(11.0)
+                                                                .color(theme::muted()),
+                                                        );
+                                                    }
                                                     ui.label(
                                                         RichText::new(
                                                             "Drag to reorder \u{00b7} Right-click for tab actions",
@@ -1712,6 +1726,10 @@ impl WhimApp {
         let Some(doc) = tab.doc.as_mut() else {
             return;
         };
+        if doc.read_only {
+            self.status.show(READ_ONLY_NOTICE, None);
+            return;
+        }
         if doc.save_in_progress() || doc.replace_running() || doc.tail {
             self.status.show(
                 "Replace is unavailable while saving, replacing or tailing",
@@ -1802,6 +1820,10 @@ impl WhimApp {
         }
         if tab.search.running {
             self.status.show("Wait for the search to finish", None);
+            return;
+        }
+        if doc.read_only {
+            self.status.show(READ_ONLY_NOTICE, None);
             return;
         }
         if doc.save_in_progress() || doc.replace_running() || doc.tail {
@@ -1934,6 +1956,11 @@ impl WhimApp {
         let Some(doc) = doc.as_mut() else {
             return true;
         };
+        // A read-only tab never applies a pending cell edit behind the toggle;
+        // Save, Close and Quit still proceed without it.
+        if doc.read_only {
+            return true;
+        }
         match doc.commit_pending_markdown_table_edit(markdown_table_states) {
             Ok(_) => true,
             Err(error) => {
@@ -2551,16 +2578,50 @@ impl WhimApp {
     fn clipboard_actions(&self) -> (bool, bool, bool, bool) {
         self.active_doc()
             .map(|doc| {
-                let editable = !doc.showing_rendered() && !doc.frozen;
+                // Copy and Select All stay available in a read-only tab; only the
+                // operations that mutate the buffer are gated.
+                let readable = !doc.showing_rendered() && !doc.frozen;
+                let writable = readable && !doc.read_only;
                 let has_selection = !doc.sel.is_empty();
                 (
-                    editable && has_selection,
-                    editable && has_selection && !doc.tail,
-                    editable && !doc.tail,
-                    editable,
+                    readable && has_selection,
+                    writable && has_selection && !doc.tail,
+                    writable && !doc.tail,
+                    readable,
                 )
             })
             .unwrap_or((false, false, false, false))
+    }
+
+    /// Edit > Read-only: flips the active tab's edit lock. Returns the new
+    /// state, or `None` when no document is open.
+    fn toggle_read_only(&mut self, ctx: &egui::Context) -> Option<bool> {
+        let on = self.active_doc_mut().map(|doc| {
+            doc.read_only = !doc.read_only;
+            doc.read_only
+        })?;
+        self.status.show(
+            if on {
+                "Read-only; editing is blocked"
+            } else {
+                "Editing is allowed"
+            },
+            Some(NOTICE_TTL),
+        );
+        ctx.request_repaint_after(NOTICE_TTL);
+        Some(on)
+    }
+
+    /// Edit > Copy Full Path: puts the active tab's path on the clipboard.
+    /// Returns false for an untitled tab.
+    fn copy_active_path(&mut self, ctx: &egui::Context) -> bool {
+        let Some(path) = self.active_doc().and_then(|doc| doc.path.clone()) else {
+            return false;
+        };
+        ctx.copy_text(path.display().to_string());
+        self.status.show("Full path copied", Some(NOTICE_TTL));
+        ctx.request_repaint_after(NOTICE_TTL);
+        true
     }
 
     fn trigger_copy(&mut self, ctx: &egui::Context) {
@@ -2593,6 +2654,10 @@ impl WhimApp {
         let Some(doc) = self.active_doc() else {
             return;
         };
+        if doc.read_only {
+            self.status.show(READ_ONLY_NOTICE, Some(NOTICE_TTL));
+            return;
+        }
         if doc.showing_rendered() || doc.sel.is_empty() || doc.frozen || doc.tail {
             return;
         }
@@ -2622,6 +2687,10 @@ impl WhimApp {
     /// thread and reads inline there. Either way [`Self::drain_clipboard`] applies
     /// the result on a later frame.
     fn paste_from_clipboard(&mut self, ctx: &egui::Context) {
+        if self.active_doc().is_some_and(|doc| doc.read_only) {
+            self.status.show(READ_ONLY_NOTICE, Some(NOTICE_TTL));
+            return;
+        }
         if self.clipboard_read.is_some() {
             // One read at a time: a clipboard owner that never yields must not
             // spawn a thread per keystroke.
@@ -2665,12 +2734,21 @@ impl WhimApp {
     }
 
     fn trigger_paste(&mut self, text: String) {
-        let Some((mode, tail, frozen, rendered)) = self
-            .active_doc()
-            .map(|doc| (doc.mode, doc.tail, doc.frozen, doc.showing_rendered()))
-        else {
+        let Some((mode, tail, frozen, rendered, read_only)) = self.active_doc().map(|doc| {
+            (
+                doc.mode,
+                doc.tail,
+                doc.frozen,
+                doc.showing_rendered(),
+                doc.read_only,
+            )
+        }) else {
             return;
         };
+        if read_only {
+            self.status.show(READ_ONLY_NOTICE, Some(NOTICE_TTL));
+            return;
+        }
         if rendered || frozen || tail || text.is_empty() {
             return;
         }
@@ -2754,6 +2832,13 @@ impl WhimApp {
     }
 
     fn apply_text_intents(&mut self, ctx: &egui::Context, intents: Vec<TextEditIntent>) {
+        if self.active_doc().is_some_and(|doc| doc.read_only) {
+            if !intents.is_empty() {
+                self.status.show(READ_ONLY_NOTICE, Some(NOTICE_TTL));
+                ctx.request_repaint_after(NOTICE_TTL);
+            }
+            return;
+        }
         for intent in intents {
             match intent {
                 TextEditIntent::Cut => self.trigger_cut(ctx),
@@ -2837,24 +2922,35 @@ impl WhimApp {
                         }
                     }
                 }
-                TextEditIntent::Delete => {
-                    if let Some(doc) = self.active_doc_mut() {
-                        let len = doc.len();
-                        let range = if !doc.sel.is_empty() {
-                            doc.sel.range()
-                        } else if doc.sel.head < len {
-                            let next = next_char_end(&doc.buffer, doc.sel.head);
-                            doc.sel.head..next
-                        } else {
-                            continue;
-                        };
-                        if let Err(e) = doc.apply_edit(range, &[], EditOrigin::Text, false) {
-                            doc.frozen = true;
-                            self.status.show_error(e.to_string());
-                        }
-                    }
-                }
+                TextEditIntent::Delete => self.delete_selection_or_forward(),
             }
+        }
+    }
+
+    /// Edit > Delete and the Delete key: removes the selection, or one character
+    /// after the caret when the selection is empty. Hex removes only a selection,
+    /// because a bare caret there is a byte position, not a text caret.
+    fn delete_selection_or_forward(&mut self) {
+        let Some(doc) = self.active_doc_mut() else {
+            return;
+        };
+        let len = doc.len();
+        let range = if !doc.sel.is_empty() {
+            doc.sel.range()
+        } else if doc.mode == ViewMode::Text && doc.sel.head < len {
+            let next = next_char_end(&doc.buffer, doc.sel.head);
+            doc.sel.head..next
+        } else {
+            return;
+        };
+        let origin = if doc.mode == ViewMode::Hex {
+            EditOrigin::Hex
+        } else {
+            EditOrigin::Text
+        };
+        if let Err(e) = doc.apply_edit(range, &[], origin, false) {
+            doc.frozen = true;
+            self.status.show_error(e.to_string());
         }
     }
 
@@ -3099,6 +3195,13 @@ impl WhimApp {
                                         if is_active {
                                             self.status.show(
                                                 "Rendered view is read-only; cut cancelled.",
+                                                Some(NOTICE_TTL),
+                                            );
+                                        }
+                                    } else if doc.read_only {
+                                        if is_active {
+                                            self.status.show(
+                                                "Read-only; cut cancelled.",
                                                 Some(NOTICE_TTL),
                                             );
                                         }
@@ -3970,7 +4073,9 @@ impl eframe::App for WhimApp {
                     let widget_focused = ctx.memory(|memory| memory.focused().is_some());
                     let can_undo_document = !table_view
                         && !widget_focused
-                        && !self.active_doc().is_some_and(|doc| doc.tail);
+                        && !self
+                            .active_doc()
+                            .is_some_and(|doc| doc.tail || doc.read_only);
                     if can_undo_document
                         && ui.input_mut(|i| {
                             i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
@@ -4199,8 +4304,16 @@ impl eframe::App for WhimApp {
                                 // though the surrounding text remains read-only.
                                 let can_undo_text = !d.showing_table();
                                 (
-                                    d.undo.can_undo() && !d.frozen && can_undo_text && !d.tail,
-                                    d.undo.can_redo() && !d.frozen && can_undo_text && !d.tail,
+                                    d.undo.can_undo()
+                                        && !d.frozen
+                                        && !d.read_only
+                                        && can_undo_text
+                                        && !d.tail,
+                                    d.undo.can_redo()
+                                        && !d.frozen
+                                        && !d.read_only
+                                        && can_undo_text
+                                        && !d.tail,
                                 )
                             })
                             .unwrap_or((false, false));
@@ -4269,6 +4382,31 @@ impl eframe::App for WhimApp {
                             self.paste_from_clipboard(&ctx);
                             ui.close();
                         }
+                        let delete_text = ctx.format_shortcut(&KeyboardShortcut::new(
+                            Modifiers::NONE,
+                            Key::Delete,
+                        ));
+                        let can_delete = self.active_doc().is_some_and(|doc| {
+                            let editable = !doc.showing_rendered()
+                                && !doc.frozen
+                                && !doc.read_only
+                                && !doc.tail
+                                && !doc.save_in_progress();
+                            // Hex has a byte caret, so only a selection is removable.
+                            let removable = !doc.sel.is_empty()
+                                || (doc.mode == ViewMode::Text && doc.sel.head < doc.len());
+                            editable && removable
+                        });
+                        if ui
+                            .add_enabled(
+                                can_delete,
+                                egui::Button::new("Delete").shortcut_text(delete_text),
+                            )
+                            .clicked()
+                        {
+                            self.delete_selection_or_forward();
+                            ui.close();
+                        }
                         ui.separator();
                         if ui
                             .add_enabled(
@@ -4280,6 +4418,26 @@ impl eframe::App for WhimApp {
                             if let Some(doc) = self.active_doc_mut() {
                                 doc.sel = Selection::select_all(doc.len());
                             }
+                            ui.close();
+                        }
+                        ui.separator();
+                        let has_path = self.active_doc().is_some_and(|doc| doc.path.is_some());
+                        if ui
+                            .add_enabled(has_path, egui::Button::new("Copy Full Path"))
+                            .clicked()
+                        {
+                            self.copy_active_path(&ctx);
+                            ui.close();
+                        }
+                        ui.separator();
+                        let read_only_on = self.active_doc().is_some_and(|doc| doc.read_only);
+                        let read_only_lbl = checked_label(read_only_on, "Read-only");
+                        if ui
+                            .add_enabled(has_doc, egui::Button::new(read_only_lbl))
+                            .on_hover_text("Refuse edits to this tab until you turn this off")
+                            .clicked()
+                        {
+                            self.toggle_read_only(&ctx);
                             ui.close();
                         }
                     });
@@ -4798,6 +4956,7 @@ impl eframe::App for WhimApp {
                     saving_text,
                     search_text,
                     search_cancel,
+                    read_only: self.active_doc().is_some_and(|doc| doc.read_only),
                     tail: tail_on,
                     tail_paused,
                     transient: self.status.transient.as_ref(),
@@ -4850,6 +5009,8 @@ impl eframe::App for WhimApp {
                 if let Some(doc) = doc.as_mut() {
                     let disabled_reason = if doc.tail {
                         Some("Tailing is read-only; turn off Tail to replace")
+                    } else if doc.read_only {
+                        Some("This tab is read-only; turn it off in Edit to replace")
                     } else if doc.save_in_progress() {
                         Some("A save is in progress")
                     } else if doc.replace_running() {
@@ -5143,6 +5304,7 @@ impl eframe::App for WhimApp {
                                 } else if let Some(md) = doc.markdown() {
                                     let allow_table_editing = doc.can_edit_markdown_tables()
                                         && !doc.frozen
+                                        && !doc.read_only
                                         && !doc.save_in_progress();
                                     table_action = markdown::show_with_table_editing(
                                         ui,
@@ -5298,14 +5460,20 @@ impl eframe::App for WhimApp {
         {
             doc.tail_follow = false;
         }
-        if self.active_doc().is_some_and(|doc| doc.tail)
-            && (!text_edits.is_empty() || !hex_edits.is_empty() || table_action.is_some())
-        {
+        let edits_waiting =
+            !text_edits.is_empty() || !hex_edits.is_empty() || table_action.is_some();
+        if self.active_doc().is_some_and(|doc| doc.tail) && edits_waiting {
             text_edits.clear();
             hex_edits.clear();
             table_action = None;
             self.status
                 .show("Tailing \u{2014} read-only; turn off Tail to edit", None);
+        } else if self.active_doc().is_some_and(|doc| doc.read_only) && edits_waiting {
+            text_edits.clear();
+            hex_edits.clear();
+            table_action = None;
+            self.status.show(READ_ONLY_NOTICE, Some(NOTICE_TTL));
+            ctx.request_repaint_after(NOTICE_TTL);
         }
 
         // Edits collected while a save is in flight are dropped, not applied: the
@@ -7838,5 +8006,139 @@ mod tests {
         assert!(app.reload_prompt.is_none());
         assert!(app.pending_reload.is_none());
         assert!(app.save_conflict.is_none());
+    }
+
+    /// Opens `path` as the active file-backed tab with journaling off, so the
+    /// test never writes to the real recovery directory.
+    fn file_tab(app: &mut WhimApp, path: &std::path::Path) {
+        let idx = app.add_tab();
+        let opened = open_blocking(path).expect("open fixture");
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.journal_broken = true;
+        app.tabs[idx].doc = Some(doc);
+        app.active = idx;
+    }
+
+    #[test]
+    fn read_only_refuses_text_edits_and_says_why() {
+        let dir = TempDir::new();
+        let path = dir.file("read-only.txt", b"hello");
+        let mut app = test_app();
+        file_tab(&mut app, &path);
+        let doc = app.active_doc_mut().expect("doc");
+        doc.read_only = true;
+        doc.sel = Selection::caret(5);
+        let ctx = egui::Context::default();
+
+        app.apply_text_intents(&ctx, vec![TextEditIntent::InsertText("!".into())]);
+
+        let doc = app.active_doc().expect("doc");
+        assert_eq!(doc_bytes(doc), b"hello", "read-only typed text is dropped");
+        assert!(!doc.is_dirty(), "a refused edit must not dirty the tab");
+        assert!(
+            app.status
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Read-only")),
+            "the refusal is explained in the status bar"
+        );
+    }
+
+    #[test]
+    fn read_only_toggle_flips_only_the_active_tab() {
+        let dir = TempDir::new();
+        let first = dir.file("first.txt", b"one");
+        let second = dir.file("second.txt", b"two");
+        let mut app = test_app();
+        file_tab(&mut app, &first);
+        file_tab(&mut app, &second);
+        assert_eq!(app.active, 1, "the second tab is active");
+
+        let ctx = egui::Context::default();
+        assert_eq!(app.toggle_read_only(&ctx), Some(true));
+        assert!(app.tabs[1].doc.as_ref().expect("doc").read_only);
+        assert!(!app.tabs[0].doc.as_ref().expect("doc").read_only);
+        assert!(
+            app.status
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.text.contains("Read-only")),
+            "the toggle is reported"
+        );
+
+        assert_eq!(app.toggle_read_only(&ctx), Some(false));
+        assert!(!app.tabs[1].doc.as_ref().expect("doc").read_only);
+    }
+
+    #[test]
+    fn read_only_keeps_copy_and_select_all_enabled() {
+        let dir = TempDir::new();
+        let path = dir.file("read-only-copy.txt", b"hello");
+        let mut app = test_app();
+        file_tab(&mut app, &path);
+        let doc = app.active_doc_mut().expect("doc");
+        doc.read_only = true;
+        doc.sel = Selection { anchor: 0, head: 3 };
+
+        let (can_copy, can_cut, can_paste, can_select_all) = app.clipboard_actions();
+        assert!(can_copy, "reading a read-only tab is allowed");
+        assert!(!can_cut, "cut would mutate the buffer");
+        assert!(!can_paste, "paste would mutate the buffer");
+        assert!(can_select_all);
+    }
+
+    #[test]
+    fn delete_removes_the_selection_or_the_character_after_the_caret() {
+        let dir = TempDir::new();
+        let path = dir.file("delete.txt", b"hello");
+        let mut app = test_app();
+        file_tab(&mut app, &path);
+        app.active_doc_mut().expect("doc").sel = Selection { anchor: 1, head: 4 };
+
+        app.delete_selection_or_forward();
+        assert_eq!(doc_bytes(app.active_doc().expect("doc")), b"ho");
+
+        app.active_doc_mut().expect("doc").sel = Selection::caret(1);
+        app.delete_selection_or_forward();
+        assert_eq!(
+            doc_bytes(app.active_doc().expect("doc")),
+            b"h",
+            "a bare caret deletes the character after it"
+        );
+    }
+
+    #[test]
+    fn copy_full_path_reports_and_copies_the_active_path() {
+        let dir = TempDir::new();
+        let path = dir.file("copy-path.txt", b"hello");
+        let mut app = test_app();
+        file_tab(&mut app, &path);
+        let ctx = egui::Context::default();
+        let expected = path.display().to_string();
+        let mut copied = false;
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            copied = app.copy_active_path(ui.ctx());
+        });
+        frame.textures_delta.clear();
+
+        assert!(copied, "a file-backed tab has a path to copy");
+        assert!(
+            frame
+                .platform_output
+                .commands
+                .iter()
+                .any(|command| matches!(
+                    command,
+                    egui::OutputCommand::CopyText(text) if text == &expected
+                )),
+            "the full path is put on the clipboard"
+        );
+        assert!(
+            app.status
+                .transient
+                .as_ref()
+                .is_some_and(|t| t.text == "Full path copied"),
+            "the copy is reported"
+        );
     }
 }
