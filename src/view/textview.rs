@@ -2016,6 +2016,26 @@ mod tests {
         out
     }
 
+    /// Rects filled with `fill`, in paint order.
+    fn filled_rects(shapes: &[egui::epaint::ClippedShape], fill: egui::Color32) -> Vec<Rect> {
+        fn visit(shape: &egui::epaint::Shape, fill: egui::Color32, out: &mut Vec<Rect>) {
+            match shape {
+                egui::epaint::Shape::Rect(rect) if rect.fill == fill => out.push(rect.rect),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, fill, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, fill, &mut out);
+        }
+        out
+    }
+
     fn complete_index(bytes: &[u8]) -> LineIndex {
         let mut idx = LineIndex::new(
             bytes.len() as u64,
@@ -2308,6 +2328,59 @@ mod tests {
 
         assert_eq!(view.deco.occurrences, vec![1..6, 13..18, 21..26]);
         assert_eq!(view.deco.brackets, vec![0..1, 6..7]);
+    }
+
+    #[test]
+    fn occurrence_across_a_hard_split_paints_on_both_rows() {
+        // One 10004-byte line: the cap splits it at 10000, so "alpha" at
+        // 9998..10003 is cut as "al" + "pha" over two segments. Selecting it
+        // must tint the tail on the last row of the first segment and the head
+        // on the first row of the second, each clipped to its own row.
+        let mut data = vec![b'x'; 9998];
+        data.extend_from_slice(b"alpha\n");
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        // Start on the row that holds the cut so both halves are visible.
+        view.anchor = 9998;
+        let mut sel = Selection {
+            anchor: 9998,
+            head: 10003,
+        };
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        let halves = filled_rects(&full.shapes, theme::occurrence_fill());
+        full.textures_delta.clear();
+
+        assert_eq!(view.deco.occurrences, vec![9998..10003]);
+        assert_eq!(halves.len(), 2, "one tint per row: {halves:?}");
+        let (upper, lower) = (halves[0], halves[1]);
+        assert!(
+            (lower.top() - upper.top() - theme::ROW_HEIGHT).abs() < 1.0,
+            "halves land on adjacent rows: {halves:?}"
+        );
+        assert!(
+            upper.left() > lower.left(),
+            "the tail paints at the end of its row: {halves:?}"
+        );
+        assert!(
+            (upper.width() * 3.0 - lower.width() * 2.0).abs() < 1.5,
+            "two chars above, three below: {halves:?}"
+        );
     }
 
     #[test]
