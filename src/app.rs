@@ -3564,12 +3564,14 @@ fn next_char_end(src: &dyn TextSource, off: u64) -> u64 {
     (off + 1).min(len)
 }
 
-/// Syntax token for a file path. Without the `syntax` feature the extension is
-/// passed through unchanged, which the plain text view ignores.
+/// Grammar name for a file path, or `None` when the file is painted plain. The
+/// hint must match the colours, so a file without a grammar gets no name.
+/// Without the `syntax` feature the extension is passed through unchanged,
+/// which the plain text view ignores.
 fn language_hint(path: &std::path::Path) -> Option<String> {
     #[cfg(feature = "syntax")]
     {
-        crate::syntax::language_for_path(path).map(str::to_owned)
+        crate::syntax::language_name_for_path(path).map(str::to_owned)
     }
     #[cfg(not(feature = "syntax"))]
     {
