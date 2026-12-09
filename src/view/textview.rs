@@ -1104,6 +1104,15 @@ impl TextView {
 
         let prelim_content_w = (rect.right() - VBAR_W - text_left).max(16.0);
         let show_hbar = !self.wrap && self.max_row_w > prelim_content_w;
+        // A wider window (or wrap on) can remove the horizontal bar. The old
+        // shift must not outlive the bar that can undo it.
+        if show_hbar {
+            self.hscroll_px = self
+                .hscroll_px
+                .clamp(0.0, (self.max_row_w - prelim_content_w).max(0.0));
+        } else {
+            self.hscroll_px = 0.0;
+        }
         let vbar_bottom = if show_hbar {
             rect.bottom() - HBAR_H
         } else {
@@ -1405,6 +1414,17 @@ impl TextView {
         } else {
             0.0
         };
+        // Search hits as ticks, so a far-away match is visible on the bar.
+        let mark_fracs: Vec<(f64, f64)> = if len > 0 {
+            let d = len as f64;
+            self.search_marks
+                .iter()
+                .take(scrollbar::MAX_MARKS)
+                .map(|m| (m.start as f64 / d, m.end as f64 / d))
+                .collect()
+        } else {
+            Vec::new()
+        };
         if let Some(new_frac) = scrollbar::scrollbar(
             ui,
             vtrack,
@@ -1412,12 +1432,11 @@ impl TextView {
             Axis::Vertical,
             start_frac,
             vis_frac,
+            &mark_fracs,
+            true,
         ) && read_err.is_none()
         {
-            let target = ((scrollbar::content_frac(new_frac, vis_frac)
-                * (len.saturating_sub(1) as f64))
-                .round() as u64)
-                .min(len.saturating_sub(1));
+            let target = scrollbar::target_offset(new_frac, vis_frac, len.saturating_sub(1));
             let mut lay = EguiLayouter {
                 view: self,
                 ui,
@@ -1452,6 +1471,8 @@ impl TextView {
                 Axis::Horizontal,
                 h_start,
                 h_vis,
+                &[],
+                false,
             ) {
                 self.hscroll_px = (new_h as f32 * max_h).clamp(0.0, max_h);
             }

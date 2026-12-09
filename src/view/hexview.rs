@@ -714,10 +714,12 @@ impl HexView {
             Axis::Vertical,
             start_frac,
             vis_frac,
+            &[],
+            true,
         ) {
             let max_row = align_row(len - 1, bpr as u64);
             let target = align_row(
-                (scrollbar::content_frac(new_frac, vis_frac) * max_row as f64).round() as u64,
+                scrollbar::target_offset(new_frac, vis_frac, max_row),
                 bpr as u64,
             )
             .min(max_row);
@@ -744,6 +746,8 @@ impl HexView {
                 Axis::Horizontal,
                 h_start,
                 h_vis,
+                &[],
+                false,
             ) {
                 self.hscroll_px = (new_h as f32 * max_h).clamp(0.0, max_h);
             }
