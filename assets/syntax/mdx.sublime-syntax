@@ -1,0 +1,29 @@
+%YAML 1.2
+---
+name: MDX
+file_extensions:
+  - mdx
+scope: source.mdx
+contexts:
+  main:
+    - match: '--.*$'
+      scope: comment.line.double-dash.mdx
+    - match: '//.*$'
+      scope: comment.line.double-slash.mdx
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.mdx
+      push:
+        - meta_scope: comment.block.mdx
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.mdx
+          pop: true
+    - match: '(?i)\b(SELECT|FROM|WHERE|WITH|MEMBER|SET|ON|AXIS|COLUMNS|ROWS|PAGES|CHAPTERS|SECTIONS|NON|EMPTY|NONEMPTY|CROSSJOIN|FILTER|ORDER|TOPCOUNT|BOTTOMCOUNT|DESCENDANTS|ANCESTORS|CHILDREN|PARENT|SIBLINGS|HIERARCHIZE|UNION|INTERSECT|EXCEPT|EXISTS|MEASURES|DIMENSION|PROPERTIES|CELL|FORMAT_STRING|CALCULATION|SCOPE|THIS|CREATE|ALTER|DROP|AS|AND|OR|NOT|IS|NULL|CASE|WHEN|THEN|ELSE|END|BY|ASC|DESC|ALL|DISTINCT|GENERATE|HEAD|TAIL|SUBSET|EXTRACT|STRTOSET|STRTOMEMBER|IIF|COALESCE|AGGREGATE|SUM|AVG|MIN|MAX|COUNT|DISTINCTCOUNT|OPENINGPERIOD|CLOSINGPERIOD|PARALLELPERIOD|YTD|QTD|MTD|WTD|LAG|LEAD|RANK|MEDIAN|STDEV|VAR|CORRELATION|COVARIANCE)\b'
+      scope: keyword.control.mdx
+    - match: '\[[^\]]*\]'
+      scope: variable.other.member.mdx
+    - match: "'(?:[^']|'')*'"
+      scope: string.quoted.single.mdx
+    - match: '\b\d+(\.\d+)?\b'
+      scope: constant.numeric.mdx
+    - match: '(:=|==|<>|<=|>=|=|<|>|\+|-|\*|/|\|\|)'
+      scope: keyword.operator.mdx

@@ -1,0 +1,29 @@
+%YAML 1.2
+---
+name: Essbase Calc
+file_extensions:
+  - csc
+  - esscalc
+  - calc
+scope: source.essbase
+contexts:
+  main:
+    - match: '//.*$'
+      scope: comment.line.double-slash.essbase
+    - match: '/\*'
+      scope: punctuation.definition.comment.begin.essbase
+      push:
+        - meta_scope: comment.block.essbase
+        - match: '\*/'
+          scope: punctuation.definition.comment.end.essbase
+          pop: true
+    - match: '(?i)\b(FIX|ENDFIX|IF|THEN|ELSE|ELSEIF|ENDIF|LOOP|ENDLOOP|EXIT|BREAK|CONTINUE|AGG|CALC|DIM|CLEARBLOCK|CLEARDATA|DATACOPY|DATAEXPORT|DATAIMPORT|SET|SETTINGS|SETFRAME|SETROW|SETCOLUMN|SETUPDATECALC|SETCACHE|SETMSG|SETNOTICE|SETERROR|SETLOCAL|SETREMOTE|SETLOCK|SETUNLOCK|SETHOTCALC|SETMISSING|SETZERO|SETEMPTY|SETEXITONERROR|SETNOCACHE|SETCALCPASS|SETCALCSHARE|SETCALCTASKS|SETCALCTASKDIMS|SETDIM|SETDIMNAME|SETDIMSHARE|SETDIMTOP|SETDIMBOTTOM|SETDIMBUILD|SETDIMCALC|SETDIMDENSE|SETDIMSPARSE|SETDIMSTORAGE|SETDIMLABEL|SETDIMFORMULA|SETDIMUDA|SETDIMATTRIBUTE|SETDIMHIERARCHY|SETDIMGEN|SETDIMLEVEL|SETDIMPARENT|SETDIMCHILD|SETDIMSIBLING|SETDIMORDER|SETDIMSORT|SETDIMFILTER|SETDIMSELECT)\b'
+      scope: keyword.control.essbase
+    - match: '@[A-Za-z_][A-Za-z0-9_]*'
+      scope: support.function.essbase
+    - match: '"([^"]|"")*"'
+      scope: string.quoted.double.essbase
+    - match: '\b\d+(\.\d+)?\b'
+      scope: constant.numeric.essbase
+    - match: '(:=|==|<>|<=|>=|=|<|>|\+|-|\*|/|%)'
+      scope: keyword.operator.essbase

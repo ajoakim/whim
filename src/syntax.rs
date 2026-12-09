@@ -20,7 +20,9 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use syntect::easy::HighlightLines;
 use syntect::highlighting::{HighlightState, Theme, ThemeSet};
-use syntect::parsing::{ParseState, SyntaxReference, SyntaxSet};
+use syntect::parsing::{
+    ParseState, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+};
 
 /// Files above this size are not highlighted in the source view. The threshold
 /// is intentionally far above normal source files but far below the multi-GB
@@ -130,64 +132,378 @@ fn plain(text: &str, mode: theme::ThemeMode) -> Vec<StyledSpan> {
     }
 }
 
-/// Canonical extension/token used by syntect for a path. Returns `None` for
-/// extensionless files and known binary/rendered formats that should stay plain.
+/// One supported file type: display name, extensions, and the syntax
+/// candidates to try, best first. The first candidate is the canonical token
+/// that [`language_for_path`] returns.
+///
+/// The bundled grammars do not cover every language, so a candidate list may
+/// end in a close relative (TypeScript falls back to JavaScript, for example).
+/// A file type with no usable grammar still opens; it is just painted plain.
+const LANGUAGES: &[(&str, &[&str], &[&str])] = &[
+    ("Rust", &["rs"], &["rs", "Rust"]),
+    ("C", &["c"], &["c", "C"]),
+    ("C Header", &["h"], &["h", "c"]),
+    (
+        "C++",
+        &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "ipp"],
+        &["cpp", "C++"],
+    ),
+    ("C#", &["cs", "csx"], &["cs", "C#"]),
+    ("Java", &["java"], &["java", "Java"]),
+    ("Kotlin", &["kt", "kts"], &["Kotlin", "kt", "java"]),
+    ("Scala", &["scala", "sc", "sbt"], &["scala", "Scala"]),
+    (
+        "Groovy",
+        &["groovy", "gvy", "gradle"],
+        &["groovy", "Groovy"],
+    ),
+    ("Go", &["go"], &["go", "Go"]),
+    ("Swift", &["swift"], &["swift", "Swift"]),
+    ("Objective-C", &["m", "mm"], &["m", "Objective-C"]),
+    ("Python", &["py", "pyw", "pyi"], &["py", "Python"]),
+    ("Ruby", &["rb", "rake", "gemspec", "ru"], &["rb", "Ruby"]),
+    (
+        "PHP",
+        &["php", "php3", "php4", "php5", "phtml"],
+        &["php", "PHP"],
+    ),
+    ("Perl", &["pl", "pm"], &["pl", "Perl"]),
+    ("Lua", &["lua"], &["lua", "Lua"]),
+    ("R", &["r"], &["r", "R"]),
+    ("Julia", &["jl"], &["Julia", "jl", "py"]),
+    ("Haskell", &["hs", "lhs"], &["hs", "Haskell"]),
+    ("OCaml", &["ml", "mli"], &["ml", "OCaml"]),
+    ("F#", &["fs", "fsi", "fsx"], &["F#", "fs", "ml"]),
+    (
+        "Clojure",
+        &["clj", "cljs", "cljc", "edn"],
+        &["clj", "Clojure"],
+    ),
+    ("Lisp", &["lisp", "lsp", "el", "cl"], &["lisp", "Lisp"]),
+    ("Scheme", &["scm", "ss"], &["Scheme", "scm", "lisp"]),
+    ("Erlang", &["erl", "hrl"], &["erl", "Erlang"]),
+    ("Elixir", &["ex", "exs"], &["Elixir", "ex", "rb"]),
+    ("Dart", &["dart"], &["Dart", "dart", "java"]),
+    ("JavaScript", &["js", "mjs", "cjs"], &["js", "JavaScript"]),
+    ("JSX", &["jsx"], &["jsx", "JSX", "js"]),
+    (
+        "TypeScript",
+        &["ts", "mts", "cts"],
+        &["TypeScript", "ts", "js"],
+    ),
+    ("TSX", &["tsx"], &["TSX", "tsx", "jsx", "js"]),
+    ("Vue", &["vue"], &["vue", "html"]),
+    ("Svelte", &["svelte"], &["svelte", "html"]),
+    ("HTML", &["html", "htm", "xhtml"], &["html", "HTML"]),
+    ("CSS", &["css"], &["css", "CSS"]),
+    ("SCSS", &["scss"], &["scss", "SCSS"]),
+    ("Sass", &["sass"], &["sass", "Sass"]),
+    ("Less", &["less"], &["less", "Less"]),
+    ("Stylus", &["styl"], &["Stylus", "styl", "css"]),
+    (
+        "XML",
+        &[
+            "xml", "xsd", "xsl", "xslt", "plist", "svg", "rss", "atom", "csproj", "vcxproj",
+            "props", "targets", "resx", "xaml",
+        ],
+        &["xml", "XML"],
+    ),
+    (
+        "JSON",
+        &["json", "jsonc", "json5", "ipynb", "map", "webmanifest"],
+        &["json", "JSON"],
+    ),
+    ("YAML", &["yaml", "yml"], &["yaml", "YAML"]),
+    ("TOML", &["toml"], &["toml", "TOML"]),
+    (
+        "INI",
+        &[
+            "ini",
+            "cfg",
+            "conf",
+            "properties",
+            "editorconfig",
+            "desktop",
+            "service",
+            "url",
+        ],
+        &["ini", "INI"],
+    ),
+    (
+        "Markdown",
+        &["md", "markdown", "mdown", "mkd"],
+        &["md", "Markdown"],
+    ),
+    (
+        "reStructuredText",
+        &["rst"],
+        &["reStructuredText", "rst", "md"],
+    ),
+    (
+        "LaTeX",
+        &["tex", "latex", "sty", "cls", "bib"],
+        &["tex", "LaTeX"],
+    ),
+    ("SQL", &["sql", "ddl", "dml"], &["sql", "SQL"]),
+    ("MDX SQL", &["mdx"], &["MDX", "mdx", "sql"]),
+    (
+        "Essbase Calc",
+        &["csc", "esscalc", "calc"],
+        &["Essbase Calc", "essbase", "csc"],
+    ),
+    (
+        "Shell",
+        &["sh", "bash", "zsh", "ksh", "bashrc", "profile", "zshrc"],
+        &["sh", "Shell-Unix-Generic"],
+    ),
+    ("Fish", &["fish"], &["Fish", "fish", "sh"]),
+    (
+        "PowerShell",
+        &["ps1", "psm1", "psd1"],
+        &["PowerShell", "ps1", "sh"],
+    ),
+    ("Batch", &["bat", "cmd"], &["bat", "Batch File"]),
+    ("Makefile", &["mk", "mak", "make"], &["make", "Makefile"]),
+    ("CMake", &["cmake"], &["CMake", "cmake", "make"]),
+    (
+        "Dockerfile",
+        &["dockerfile", "containerfile"],
+        &["dockerfile", "Dockerfile"],
+    ),
+    (
+        "Terraform",
+        &["tf", "tfvars", "hcl"],
+        &["Terraform", "tf", "hcl", "ini"],
+    ),
+    ("Nix", &["nix"], &["Nix", "nix", "sh"]),
+    (
+        "Protocol Buffers",
+        &["proto"],
+        &["Protocol Buffer", "proto", "cpp"],
+    ),
+    (
+        "GraphQL",
+        &["graphql", "gql"],
+        &["GraphQL", "graphql", "js"],
+    ),
+    ("Solidity", &["sol"], &["Solidity", "sol", "js"]),
+    ("Zig", &["zig"], &["Zig", "zig", "rs"]),
+    ("Nim", &["nim", "nims"], &["Nim", "nim", "py"]),
+    ("Verilog", &["v", "vh", "sv", "svh"], &["Verilog", "v", "c"]),
+    ("VHDL", &["vhd", "vhdl"], &["VHDL", "vhd", "c"]),
+    ("Assembly", &["asm", "s", "nasm"], &["asm", "Assembly x86"]),
+    ("Diff", &["diff", "patch"], &["diff", "Diff"]),
+    (
+        "Plain Text",
+        &["txt", "text", "log", "dat"],
+        &["txt", "Plain Text"],
+    ),
+    (
+        "CoffeeScript",
+        &["coffee", "litcoffee"],
+        &["coffee", "CoffeeScript", "js"],
+    ),
+    ("PureScript", &["purs"], &["PureScript", "purs", "hs"]),
+    ("Elm", &["elm"], &["Elm", "elm", "hs"]),
+    ("Racket", &["rkt"], &["Racket", "rkt", "lisp"]),
+    ("Ada", &["ada", "adb", "ads"], &["Ada", "ada"]),
+    ("COBOL", &["cob", "cbl", "cpy"], &["COBOL", "cob"]),
+    (
+        "Fortran",
+        &["f", "for", "f77", "f90", "f95", "f03", "f08"],
+        &["Fortran", "f"],
+    ),
+    ("Pascal", &["pas", "pp", "dpr"], &["Pascal", "pas"]),
+    ("Prolog", &["pro", "prolog"], &["Prolog", "pro"]),
+    (
+        "AppleScript",
+        &["applescript", "scpt"],
+        &["AppleScript", "applescript"],
+    ),
+    ("AutoHotkey", &["ahk"], &["AutoHotkey", "ahk"]),
+    (
+        "VBScript",
+        &["vbs", "vba", "bas"],
+        &["VBScript", "vbs", "vb"],
+    ),
+    ("Tcl", &["tcl", "tk"], &["Tcl", "tcl"]),
+    ("Awk", &["awk"], &["Awk", "awk"]),
+    ("MATLAB", &["matlab"], &["MATLAB", "matlab"]),
+    ("ActionScript", &["as"], &["ActionScript", "as"]),
+    ("Haxe", &["hx", "hxml"], &["Haxe", "hx", "as"]),
+    ("Crystal", &["cr"], &["Crystal", "cr", "rb"]),
+    (
+        "GLSL",
+        &["glsl", "frag", "vert", "geom", "comp", "shader"],
+        &["GLSL", "glsl", "c"],
+    ),
+    ("HLSL", &["hlsl", "fx", "fxh"], &["HLSL", "hlsl", "cpp"]),
+    ("CUDA", &["cu", "cuh"], &["CUDA", "cu", "cpp"]),
+    ("Arduino", &["ino", "pde"], &["Arduino", "ino", "cpp"]),
+    (
+        "Handlebars",
+        &["hbs", "handlebars"],
+        &["Handlebars", "hbs", "html"],
+    ),
+    ("ERB", &["erb", "ejs"], &["HTML (Rails)", "erb", "html"]),
+    ("Twig", &["twig"], &["Twig", "twig", "html"]),
+    (
+        "Jinja",
+        &["jinja", "jinja2", "j2"],
+        &["Jinja2", "jinja", "html"],
+    ),
+    ("Astro", &["astro"], &["Astro", "astro", "html"]),
+    ("Liquid", &["liquid"], &["Liquid", "liquid", "html"]),
+    ("Textile", &["textile"], &["Textile", "textile"]),
+    ("Graphviz", &["dot", "gv"], &["Graphviz", "dot"]),
+    (
+        "PlantUML",
+        &["puml", "plantuml", "iuml"],
+        &["PlantUML", "puml", "dot"],
+    ),
+    (
+        "Mermaid",
+        &["mmd", "mermaid"],
+        &["Mermaid", "mermaid", "md"],
+    ),
+    ("Org", &["org"], &["Org", "org", "md"]),
+    (
+        "AsciiDoc",
+        &["adoc", "asciidoc"],
+        &["AsciiDoc", "adoc", "md"],
+    ),
+    ("LLVM IR", &["ll"], &["LLVM", "ll", "asm"]),
+    (
+        "WebAssembly",
+        &["wat", "wast"],
+        &["WebAssembly", "wat", "asm"],
+    ),
+    ("Brainfuck", &["bf"], &["Brainfuck", "bf"]),
+    ("CSV", &["csv", "tsv"], &["CSV", "csv", "txt"]),
+    ("Git Config", &["gitconfig"], &["INI", "gitconfig", "ini"]),
+    (
+        "Git Ignore",
+        &["gitignore", "gitattributes", "gitmodules"],
+        &["INI", "gitignore", "ini"],
+    ),
+    ("Properties", &["env"], &["INI", "env", "ini"]),
+    ("Visual Basic", &["vb"], &["Visual Basic", "vb"]),
+    ("Raku", &["raku", "p6", "pm6"], &["Raku", "raku", "pl"]),
+    ("Vala", &["vala", "vapi"], &["Vala", "vala", "cs"]),
+    ("D", &["d"], &["D", "d", "c"]),
+    ("QML", &["qml"], &["QML", "qml", "js"]),
+    ("Smarty", &["tpl"], &["Smarty", "tpl", "html"]),
+    ("Mustache", &["mustache"], &["Mustache", "mustache", "html"]),
+    ("Razor", &["cshtml", "razor"], &["Razor", "cshtml", "html"]),
+    ("Pug", &["pug", "jade"], &["Pug", "pug", "html"]),
+    ("Haml", &["haml"], &["Haml", "haml", "html"]),
+    ("Slim", &["slim"], &["Slim", "slim", "html"]),
+    (
+        "Apache",
+        &["htaccess", "apacheconf"],
+        &["ApacheConf", "htaccess", "ini"],
+    ),
+    ("Nginx", &["nginxconf"], &["Nginx", "nginxconf", "ini"]),
+    ("Crontab", &["crontab"], &["Crontab", "crontab", "sh"]),
+    ("Move", &["move"], &["Move", "move", "rs"]),
+    ("Cairo", &["cairo"], &["Cairo", "cairo", "rs"]),
+    ("Gleam", &["gleam"], &["Gleam", "gleam", "rs"]),
+    ("Odin", &["odin"], &["Odin", "odin", "c"]),
+    ("Ballerina", &["bal"], &["Ballerina", "bal", "java"]),
+];
+
+/// Canonical syntax token for a path, or `None` when the file type is not in
+/// [`LANGUAGES`]. Extensionless names such as `Dockerfile` are matched too.
 pub fn language_for_path(path: &Path) -> Option<&'static str> {
-    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    let lang = match ext.as_str() {
-        "rs" => "rs",
-        "toml" => "toml",
-        "json" | "jsonc" => "json",
-        "js" | "mjs" | "cjs" => "js",
-        "jsx" => "jsx",
-        "ts" | "mts" | "cts" => "ts",
-        "tsx" => "tsx",
-        "py" | "pyw" => "py",
-        "md" | "markdown" | "mdown" => "md",
-        "c" => "c",
-        "h" => "h",
-        "cc" | "cpp" | "cxx" | "hpp" | "hh" => "cpp",
-        "css" => "css",
-        "scss" => "scss",
-        "html" | "htm" => "html",
-        "xml" | "svg" => "xml",
-        "yml" | "yaml" => "yaml",
-        "sh" | "bash" | "zsh" => "sh",
-        "go" => "go",
-        "java" => "java",
-        "rb" => "rb",
-        "php" => "php",
-        "sql" => "sql",
-        "ini" | "cfg" | "conf" => "ini",
-        "cs" => "cs",
-        "kt" | "kts" => "kt",
-        "swift" => "swift",
-        "lua" => "lua",
-        "r" => "r",
-        "pl" => "pl",
-        "dockerfile" => "dockerfile",
-        _ => return None,
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    let by_name = match name.as_str() {
+        "dockerfile" | "containerfile" => Some("dockerfile"),
+        "makefile" | "gnumakefile" => Some("makefile"),
+        "cmakelists.txt" => Some("cmake"),
+        "gemfile" | "rakefile" | "podfile" | "vagrantfile" => Some("rb"),
+        ".gitignore" | ".gitattributes" | ".gitmodules" | ".editorconfig" | ".env" => Some("ini"),
+        ".bashrc" | ".bash_profile" | ".profile" | ".zshrc" | ".zprofile" => Some("sh"),
+        _ => None,
     };
-    Some(lang)
+    if by_name.is_some() {
+        return by_name;
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    LANGUAGES
+        .iter()
+        .find(|(_, extensions, _)| extensions.contains(&ext.as_str()))
+        .and_then(|(_, _, candidates)| candidates.first().copied())
 }
 
-fn syntax_for_language(language: &str) -> Option<&'static SyntaxReference> {
-    let set = syntaxes();
-    let token = language.trim().trim_matches('{').trim_matches('}');
+/// The two grammars Whim ships itself, because the bundled set has no Essbase
+/// Calc or MDX SQL syntax. They live in a separate set so the default pack is
+/// untouched.
+fn custom_syntaxes() -> &'static SyntaxSet {
+    static CUSTOM: OnceLock<SyntaxSet> = OnceLock::new();
+    CUSTOM.get_or_init(|| {
+        let mut builder = SyntaxSetBuilder::new();
+        builder.add_plain_text_syntax();
+        for (source, name) in [
+            (
+                include_str!("../assets/syntax/essbase-calc.sublime-syntax"),
+                "Essbase Calc",
+            ),
+            (include_str!("../assets/syntax/mdx.sublime-syntax"), "MDX"),
+        ] {
+            if let Ok(syntax) = SyntaxDefinition::load_from_str(source, true, Some(name)) {
+                builder.add(syntax);
+            }
+        }
+        builder.build()
+    })
+}
+
+/// Looks a label up in one set by token, extension or display name.
+fn direct_lookup(set: &'static SyntaxSet, label: &str) -> Option<&'static SyntaxReference> {
+    let token = label.trim().trim_matches('{').trim_matches('}');
     if token.is_empty() {
         return None;
     }
-    // Fence labels are author-written: accept the extension, a token, or a
-    // human name ("Rust", "JavaScript") without ever loading user syntax files.
     set.find_syntax_by_token(token)
         .or_else(|| set.find_syntax_by_extension(token))
         .or_else(|| set.find_syntax_by_name(token))
+}
+
+/// Resolves a file extension, fence label or display name to a grammar and the
+/// set that owns it. Fence labels are author-written, so a human name such as
+/// "Rust" or "JavaScript" works too, and unknown labels stay plain.
+fn resolve_language(language: &str) -> Option<(&'static SyntaxSet, &'static SyntaxReference)> {
+    let label = language.trim().trim_matches('{').trim_matches('}');
+    if label.is_empty() {
+        return None;
+    }
+    if let Some(syntax) = direct_lookup(syntaxes(), label) {
+        return Some((syntaxes(), syntax));
+    }
+    if let Some(syntax) = direct_lookup(custom_syntaxes(), label) {
+        return Some((custom_syntaxes(), syntax));
+    }
+    let lower = label.to_ascii_lowercase();
+    let (_, _, candidates) = LANGUAGES.iter().find(|(name, extensions, _)| {
+        name.eq_ignore_ascii_case(label) || extensions.iter().any(|ext| *ext == lower)
+    })?;
+    for candidate in *candidates {
+        if let Some(syntax) = direct_lookup(syntaxes(), candidate) {
+            return Some((syntaxes(), syntax));
+        }
+        if let Some(syntax) = direct_lookup(custom_syntaxes(), candidate) {
+            return Some((custom_syntaxes(), syntax));
+        }
+    }
+    None
 }
 
 /// One parser instance for a language. Consecutive `spans_for_line` calls share
 /// state; a jump starts a fresh state rather than pretending stale state applies.
 pub struct Highlighter {
     syntax: &'static SyntaxReference,
+    /// The set that owns `syntax`; custom grammars live in their own set.
+    set: &'static SyntaxSet,
     theme: &'static Theme,
     mode: theme::ThemeMode,
     next_line: u64,
@@ -204,9 +520,10 @@ impl Highlighter {
     /// Builds a highlighter for an explicit appearance. Tests use this to
     /// inspect light-mode spans without changing the process theme.
     pub fn for_language_in(language: &str, mode: theme::ThemeMode) -> Option<Self> {
-        let syntax = syntax_for_language(language)?;
+        let (set, syntax) = resolve_language(language)?;
         Some(Self {
             syntax,
+            set,
             theme: theme_for(mode),
             mode,
             next_line: 0,
@@ -266,7 +583,7 @@ impl Highlighter {
         }
 
         let mut highlighter = self.new_lines();
-        let ranges = match highlighter.highlight_line(text, syntaxes()) {
+        let ranges = match highlighter.highlight_line(text, self.set) {
             Ok(ranges) => ranges,
             Err(_) => {
                 self.state = None;
@@ -403,8 +720,46 @@ mod tests {
         assert_eq!(language_for_path(Path::new("main.rs")), Some("rs"));
         assert_eq!(language_for_path(Path::new("Cargo.toml")), Some("toml"));
         assert_eq!(language_for_path(Path::new("app.JSON")), Some("json"));
+        assert_eq!(
+            language_for_path(Path::new("calc.csc")),
+            Some("Essbase Calc")
+        );
+        assert_eq!(language_for_path(Path::new("query.mdx")), Some("MDX"));
+        assert_eq!(
+            language_for_path(Path::new("Dockerfile")),
+            Some("dockerfile")
+        );
         assert_eq!(language_for_path(Path::new("README")), None);
         assert_eq!(language_for_path(Path::new("photo.png")), None);
+    }
+
+    #[test]
+    fn language_table_covers_a_hundred_types_with_unique_extensions() {
+        let mut seen = std::collections::HashSet::new();
+        for (name, extensions, candidates) in LANGUAGES {
+            assert!(!extensions.is_empty(), "{name} has no extension");
+            assert!(!candidates.is_empty(), "{name} has no candidate");
+            for ext in *extensions {
+                assert_eq!(*ext, ext.to_ascii_lowercase(), "{name}: {ext}");
+                assert!(seen.insert(*ext), "duplicate extension {ext} in {name}");
+            }
+        }
+        assert!(LANGUAGES.len() >= 100, "only {} languages", LANGUAGES.len());
+    }
+
+    #[test]
+    fn essbase_and_mdx_have_their_own_grammars() {
+        let mut calc = Highlighter::for_language("Essbase Calc").expect("essbase grammar");
+        let spans = calc.spans_for_line(0, "FIX (Jan, Feb) \"Sales\" = @SUM(Actual);\n");
+        assert!(
+            colors(&spans).len() >= 2,
+            "essbase spans: {:?}",
+            colors(&spans)
+        );
+
+        let mut mdx = Highlighter::for_language("MDX").expect("mdx grammar");
+        let spans = mdx.spans_for_line(0, "SELECT {[Measures].[Sales]} ON COLUMNS FROM [Cube]\n");
+        assert!(colors(&spans).len() >= 2, "mdx spans: {:?}", colors(&spans));
     }
 
     #[test]
@@ -443,7 +798,7 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].color, theme::text());
         assert!(Highlighter::for_language("definitely-not-a-language").is_none());
-        assert!(Highlighter::for_language("mermaid").is_none());
+        assert!(Highlighter::for_language("klingon").is_none());
     }
 
     #[test]
@@ -496,7 +851,7 @@ mod tests {
         let spans = highlight_block(Some("rust"), text).expect("rust fence");
         assert!(!spans.is_empty());
         assert_eq!(spans.last().map(|s| s.end), Some(text.len()));
-        assert!(highlight_block(Some("mermaid"), "graph TD\n A-->B\n").is_none());
+        assert!(highlight_block(Some("klingon"), "graph TD\n A-->B\n").is_none());
         assert!(highlight_block(None, text).is_none());
     }
 
