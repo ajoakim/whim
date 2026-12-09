@@ -142,7 +142,7 @@ fn plain(text: &str, mode: theme::ThemeMode) -> Vec<StyledSpan> {
 const LANGUAGES: &[(&str, &[&str], &[&str])] = &[
     ("Rust", &["rs"], &["rs", "Rust"]),
     ("C", &["c"], &["c", "C"]),
-    ("C Header", &["h"], &["h", "c"]),
+    ("C Header", &["h"], &["C", "c", "h"]),
     (
         "C++",
         &["cpp", "cc", "cxx", "c++", "hpp", "hh", "hxx", "ipp"],
@@ -477,25 +477,26 @@ fn resolve_language(language: &str) -> Option<(&'static SyntaxSet, &'static Synt
     if label.is_empty() {
         return None;
     }
+    // The table goes first: the bundled set gives the "h" extension to
+    // Objective-C, but a .h file is a C header here. Labels outside the table,
+    // such as a Markdown fence name, still fall back to a plain set lookup.
+    let lower = label.to_ascii_lowercase();
+    if let Some((_, _, candidates)) = LANGUAGES.iter().find(|(name, extensions, _)| {
+        name.eq_ignore_ascii_case(label) || extensions.contains(&lower.as_str())
+    }) {
+        for candidate in *candidates {
+            if let Some(syntax) = direct_lookup(syntaxes(), candidate) {
+                return Some((syntaxes(), syntax));
+            }
+            if let Some(syntax) = direct_lookup(custom_syntaxes(), candidate) {
+                return Some((custom_syntaxes(), syntax));
+            }
+        }
+    }
     if let Some(syntax) = direct_lookup(syntaxes(), label) {
         return Some((syntaxes(), syntax));
     }
-    if let Some(syntax) = direct_lookup(custom_syntaxes(), label) {
-        return Some((custom_syntaxes(), syntax));
-    }
-    let lower = label.to_ascii_lowercase();
-    let (_, _, candidates) = LANGUAGES.iter().find(|(name, extensions, _)| {
-        name.eq_ignore_ascii_case(label) || extensions.iter().any(|ext| *ext == lower)
-    })?;
-    for candidate in *candidates {
-        if let Some(syntax) = direct_lookup(syntaxes(), candidate) {
-            return Some((syntaxes(), syntax));
-        }
-        if let Some(syntax) = direct_lookup(custom_syntaxes(), candidate) {
-            return Some((custom_syntaxes(), syntax));
-        }
-    }
-    None
+    direct_lookup(custom_syntaxes(), label).map(|syntax| (custom_syntaxes(), syntax))
 }
 
 /// One parser instance for a language. Consecutive `spans_for_line` calls share
@@ -731,6 +732,21 @@ mod tests {
         );
         assert_eq!(language_for_path(Path::new("README")), None);
         assert_eq!(language_for_path(Path::new("photo.png")), None);
+    }
+
+    #[test]
+    fn c_headers_use_the_c_grammar() {
+        // The bundled set gives the "h" extension to Objective-C, so the table
+        // entry has to win. Pin both the label and the grammar it resolves to.
+        assert_eq!(language_for_path(Path::new("sample.h")), Some("C"));
+        let header = Highlighter::for_path(Path::new("sample.h")).expect("c header grammar");
+        assert_eq!(header.language(), "C");
+
+        // The neighbours keep their own grammars.
+        let source = Highlighter::for_path(Path::new("sample.c")).expect("c grammar");
+        assert_eq!(source.language(), "C");
+        let objc = Highlighter::for_path(Path::new("sample.m")).expect("objc grammar");
+        assert_eq!(objc.language(), "Objective-C");
     }
 
     #[test]
