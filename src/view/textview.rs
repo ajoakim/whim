@@ -1393,16 +1393,17 @@ impl TextView {
             });
         }
 
-        // Vertical scrollbar (f64 fractions).
-        let start_frac = if len > 0 {
-            self.anchor as f64 / len as f64
-        } else {
-            0.0
-        };
+        // Vertical scrollbar (f64 fractions). The thumb travels over
+        // `len - visible`, so its size and its end position agree.
         let vis_frac = if len > 0 {
             (visible_bytes.max(1) as f64 / len as f64).min(1.0)
         } else {
             1.0
+        };
+        let start_frac = if len > 0 {
+            scrollbar::travel_frac(self.anchor as f64 / len as f64, vis_frac)
+        } else {
+            0.0
         };
         if let Some(new_frac) = scrollbar::scrollbar(
             ui,
@@ -1413,7 +1414,9 @@ impl TextView {
             vis_frac,
         ) && read_err.is_none()
         {
-            let target = ((new_frac * (len.saturating_sub(1) as f64)).round() as u64)
+            let target = ((scrollbar::content_frac(new_frac, vis_frac)
+                * (len.saturating_sub(1) as f64))
+                .round() as u64)
                 .min(len.saturating_sub(1));
             let mut lay = EguiLayouter {
                 view: self,

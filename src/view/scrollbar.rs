@@ -15,6 +15,10 @@ pub enum Axis {
 
 /// Computes `(thumb_start, thumb_len)` along a track of length `track_len`.
 ///
+/// `start_frac` is the fraction of the scrollable range, not of the content:
+/// 0.0 puts the thumb at the track top and 1.0 puts it at the track bottom.
+/// Use [`travel_frac`] to convert `anchor / len`.
+///
 /// Fractions are `f64` so 20 GiB files never lose precision (Pitfall 10).
 pub fn thumb(start_frac: f64, visible_frac: f64, track_len: f32) -> (f32, f32) {
     let track = f64::from(track_len.max(0.0));
@@ -35,6 +39,24 @@ pub fn frac_for_thumb(thumb_start: f32, thumb_len: f32, track_len: f32) -> f64 {
         return 0.0;
     }
     (f64::from(thumb_start) / travel).clamp(0.0, 1.0)
+}
+
+/// Converts the content fraction of the view start (`anchor / len`) into the
+/// fraction of the scrollable range that the thumb travels on.
+///
+/// The range is `len - visible`, so the thumb reaches the track bottom when the
+/// last row is in view. Horizontal callers already pass this fraction.
+pub fn travel_frac(content_frac: f64, visible_frac: f64) -> f64 {
+    let range = 1.0 - visible_frac.clamp(0.0, 1.0);
+    if range <= 0.0 {
+        return 0.0;
+    }
+    (content_frac / range).clamp(0.0, 1.0)
+}
+
+/// Inverse of [`travel_frac`]: content fraction for a thumb travel fraction.
+pub fn content_frac(travel: f64, visible_frac: f64) -> f64 {
+    (travel * (1.0 - visible_frac.clamp(0.0, 1.0))).clamp(0.0, 1.0)
 }
 
 /// Paints a scrollbar track + thumb and returns `Some(new_start_frac)` while clicked or dragged.
@@ -141,6 +163,32 @@ mod tests {
             let back = frac_for_thumb(s, l, track);
             assert!((back - f).abs() < 1e-5, "f={f} back={back}");
         }
+    }
+
+    #[test]
+    fn thumb_reaches_track_end() {
+        let track = 900.0f32;
+        let vis = 30.0 / 121.0;
+        // The last whole rows are in view: the thumb must touch the bottom.
+        let (s, l) = thumb(travel_frac(1.0 - vis, vis), vis, track);
+        assert!((s + l - track).abs() < 1e-3, "s={s} l={l}");
+        // The position mapping does not change the size.
+        assert!((l - (f64::from(track) * vis) as f32).abs() < 0.5, "l={l}");
+        // The top of the file stays at the top of the track.
+        assert_eq!(thumb(travel_frac(0.0, vis), vis, track).0, 0.0);
+    }
+
+    #[test]
+    fn travel_frac_roundtrip() {
+        let vis = 0.25;
+        for f in [0.0, 0.1, 0.5, 0.75] {
+            let back = content_frac(travel_frac(f, vis), vis);
+            assert!((back - f).abs() < 1e-9, "f={f} back={back}");
+        }
+        // The last row is in view past the end of the scrollable range.
+        assert_eq!(travel_frac(1.0, vis), 1.0);
+        assert_eq!(content_frac(1.0, vis), 0.75);
+        assert_eq!(travel_frac(0.5, 1.0), 0.0);
     }
 
     #[test]

@@ -705,8 +705,8 @@ impl HexView {
         // Vertical scrollbar (exact proportional, f64).
         let visible_bytes = (painted_rows as u64).saturating_mul(bpr as u64);
         self.last_visible_bytes = visible_bytes;
-        let start_frac = (self.anchor as f64 / len as f64).clamp(0.0, 1.0);
         let vis_frac = (visible_bytes as f64 / len as f64).clamp(0.0, 1.0);
+        let start_frac = scrollbar::travel_frac(self.anchor as f64 / len as f64, vis_frac);
         if let Some(new_frac) = scrollbar::scrollbar(
             ui,
             vtrack,
@@ -716,8 +716,11 @@ impl HexView {
             vis_frac,
         ) {
             let max_row = align_row(len - 1, bpr as u64);
-            let target =
-                align_row((new_frac * max_row as f64).round() as u64, bpr as u64).min(max_row);
+            let target = align_row(
+                (scrollbar::content_frac(new_frac, vis_frac) * max_row as f64).round() as u64,
+                bpr as u64,
+            )
+            .min(max_row);
             if target != self.anchor {
                 self.anchor = target;
                 self.sub_px = 0.0;
@@ -1048,10 +1051,26 @@ mod tests {
         let len = 16_000u64;
         let anchor = 8_000u64;
         let vis = 320u64;
-        let (t_start, t_len) =
-            scrollbar::thumb(anchor as f64 / len as f64, vis as f64 / len as f64, 400.0);
-        let back = scrollbar::frac_for_thumb(t_start, t_len, 400.0);
+        let vis_frac = vis as f64 / len as f64;
+        let start = scrollbar::travel_frac(anchor as f64 / len as f64, vis_frac);
+        let (t_start, t_len) = scrollbar::thumb(start, vis_frac, 400.0);
+        let travel = scrollbar::frac_for_thumb(t_start, t_len, 400.0);
+        let back = scrollbar::content_frac(travel, vis_frac);
         assert!((back - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn scrollbar_thumb_reaches_bottom_at_end() {
+        let len = 16_000u64;
+        let vis = 320u64;
+        let vis_frac = vis as f64 / len as f64;
+        let start = scrollbar::travel_frac((len - vis) as f64 / len as f64, vis_frac);
+        let (t_start, t_len) = scrollbar::thumb(start, vis_frac, 400.0);
+        assert!(
+            (t_start + t_len - 400.0).abs() < 1e-3,
+            "end={}",
+            t_start + t_len
+        );
     }
 
     #[test]
