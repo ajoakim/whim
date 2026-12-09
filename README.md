@@ -7,11 +7,11 @@ The core promise: any file, from a 2 KB config to a 20 GB log, opens instantly a
 edited **without the whole file ever being loaded into memory**.
 
 > **Status: v0.1.0 release candidate, drafted but not published.** Phases 1–6 are complete on
-> automated evidence, Phase 7 ships behind the `syntax` feature, and Phase 8 is partial (see
+> automated evidence, Phase 7 (syntax highlighting) and Phase 8 are partial (see
 > [Known gaps](#known-gaps)). The manual GUI sign-off for the encoding/tabs (Phase 5) and
 > search/replace (Phase 6) flows is still pending. The tag workflow builds Windows, Linux and macOS
-> v0.1.0 assets as a draft release, built with the `syntax` feature, so highlighting is included.
-> A plain local `cargo build --release` omits it; use `--features syntax` to match the release.
+> v0.1.0 assets as a draft release. A plain local `cargo build --release` matches the release:
+> every feature, highlighting included, is on by default.
 > See [What works today](#what-works-today) and [Known gaps](#known-gaps).
 
 ## Goals
@@ -38,7 +38,7 @@ edited **without the whole file ever being loaded into memory**.
 | Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
-| Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is compiled behind the `syntax` feature, which the release binaries enable; a plain `cargo build --release` omits it |
+| Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is on by default; `--no-default-features` drops it for a smaller build |
 | Distribution | The `v0.1.0` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
 
 ## Measured footprint
@@ -83,11 +83,13 @@ installed automatically.
 cargo build --release
 ```
 
-Highlighting is behind the `syntax` feature: the release binaries enable it, a plain build omits it.
-Build it locally with (about +0.8 MiB on Linux):
+Every feature is on by default, so this build matches the release: syntax highlighting, Parquet,
+CSV/TSV, Markdown and hex. Highlighting costs about 0.8 MiB on Linux.
+
+For a smaller build without highlighting, drop the `syntax` feature:
 
 ```sh
-cargo build --release --features syntax
+cargo build --release --no-default-features --features glow,bundled-mono,parquet-all
 ```
 
 On Linux you need the usual X11/Wayland and OpenGL development packages for winit and glow.

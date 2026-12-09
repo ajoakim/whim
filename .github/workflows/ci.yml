@@ -105,11 +105,6 @@ jobs:
         run: cargo fmt --all --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      # `syntax` is opt-in, so the default lint above never compiles it and the size job
-      # only builds and tests the variant. Lint it here, where clippy is installed.
-      - name: Clippy (syntax feature)
-        if: runner.os == 'Linux'
-        run: cargo clippy -p whim --all-targets --locked --features syntax -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
 
