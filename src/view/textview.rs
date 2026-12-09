@@ -2387,6 +2387,61 @@ mod tests {
     }
 
     #[test]
+    fn search_match_across_a_hard_split_paints_on_both_rows() {
+        // Same split as the occurrence test: a find match at 9998..10003 is
+        // cut as "al" + "pha" over two segments. `char_for_byte` stops at the
+        // row's end and `row_x_span` cuts the span to the row, so the match
+        // must paint its tail and its head on their own rows.
+        let mut data = vec![b'x'; 9998];
+        data.extend_from_slice(b"alpha\n");
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        view.anchor = 9998;
+        view.set_search_marks(
+            vec![SearchMatch {
+                start: 9998,
+                end: 10003,
+            }],
+            None,
+        );
+        let mut sel = Selection::caret(9998);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input, |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf8,
+            };
+            let out = view.show(ui, &cx, &mut sel);
+            assert!(out.error.is_none());
+        });
+        let halves = filled_rects(&full.shapes, theme::search_inactive_fill());
+        full.textures_delta.clear();
+
+        assert_eq!(halves.len(), 2, "one match fill per row: {halves:?}");
+        let (upper, lower) = (halves[0], halves[1]);
+        assert!(
+            (lower.top() - upper.top() - theme::ROW_HEIGHT).abs() < 1.0,
+            "halves land on adjacent rows: {halves:?}"
+        );
+        assert!(
+            upper.left() > lower.left(),
+            "the tail paints at the end of its row: {halves:?}"
+        );
+        assert!(
+            (upper.width() * 3.0 - lower.width() * 2.0).abs() < 1.5,
+            "two chars above, three below: {halves:?}"
+        );
+    }
+
+    #[test]
     fn bracket_pair_across_visible_lines_is_highlighted() {
         // The open brace is on the first line and its partner on the third;
         // both are visible, so the pair must cross segment boundaries.
