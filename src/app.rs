@@ -52,9 +52,11 @@ const READ_ONLY_NOTICE: &str = "Read-only \u{2014} turn it off in Edit to make c
 /// pointer mid-drag, which is disorienting.
 const UI_SCALE_SETTLE: Duration = Duration::from_millis(450);
 
-/// Tallest the Settings body gets before it scrolls; the window itself is only
-/// as tall as the current section needs.
+/// Tallest the Settings body gets before it scrolls.
 const SETTINGS_BODY_MAX_H: f32 = 360.0;
+/// The Settings dialog is a fixed, modest size instead of growing to the window.
+const SETTINGS_WINDOW_W: f32 = 640.0;
+const SETTINGS_WINDOW_H: f32 = 460.0;
 
 #[derive(Clone, Debug)]
 enum PendingClipboardOp {
@@ -324,14 +326,16 @@ struct SaveConflictPending {
 enum SettingsSection {
     #[default]
     General,
+    Editor,
     NewDocument,
     Files,
     Markdown,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::General,
+        Self::Editor,
         Self::NewDocument,
         Self::Files,
         Self::Markdown,
@@ -340,6 +344,7 @@ impl SettingsSection {
     fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Editor => "Editor",
             Self::NewDocument => "New Document",
             Self::Files => "Files",
             Self::Markdown => "Markdown",
@@ -352,6 +357,9 @@ impl SettingsSection {
 struct SettingsDraft {
     theme: theme::ThemeMode,
     ui_scale: u32,
+    word_wrap: bool,
+    line_numbers: bool,
+    syntax_highlight: bool,
     encoding: Option<Encoding>,
     new_eol: EolKind,
     restore_session: bool,
@@ -365,6 +373,9 @@ impl SettingsDraft {
         Self {
             theme: config.theme,
             ui_scale: config.ui_scale,
+            word_wrap: config.word_wrap,
+            line_numbers: config.line_numbers,
+            syntax_highlight: config.syntax_highlight,
             encoding: config.default_encoding(),
             new_eol: config.new_eol,
             restore_session: config.restore_session,
@@ -380,6 +391,9 @@ impl SettingsDraft {
         *self = Self {
             theme: theme::ThemeMode::default(),
             ui_scale: crate::config::DEFAULT_UI_SCALE,
+            word_wrap: true,
+            line_numbers: true,
+            syntax_highlight: true,
             encoding: None,
             new_eol: EolKind::Lf,
             restore_session: true,
@@ -821,6 +835,77 @@ impl WhimApp {
         self.tabs.get_mut(self.active).and_then(|t| t.doc.as_mut())
     }
 
+    /// Applies the editor preferences to one document. A file over the wrap
+    /// limit always stays unwrapped, whatever the setting says.
+    fn apply_editor_prefs(doc: &mut Doc, config: &Config) {
+        doc.text_view.wrap = config.word_wrap && doc.len() <= LARGE_WRAP_LIMIT;
+        doc.text_view.line_numbers = config.line_numbers;
+    }
+
+    /// Applies the editor preferences to every open document.
+    fn apply_editor_prefs_all(&mut self) {
+        let config = self.config.clone();
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.doc.as_mut() {
+                Self::apply_editor_prefs(doc, &config);
+            }
+        }
+    }
+
+    /// Stages the draft into the live config. Returns whether the config
+    /// changed and whether an editor option that touches every open document
+    /// (word wrap or line numbers) changed. Other settings leave a tab's own
+    /// View menu choices alone.
+    fn apply_settings_draft(&mut self, draft: &SettingsDraft) -> (bool, bool) {
+        let mut changed = false;
+        let mut editor_changed = false;
+        if draft.markdown_h != self.config.markdown_margin_h {
+            self.config.markdown_margin_h = draft.markdown_h;
+            changed = true;
+        }
+        if draft.markdown_v != self.config.markdown_margin_v {
+            self.config.markdown_margin_v = draft.markdown_v;
+            changed = true;
+        }
+        if draft.encoding != self.config.default_encoding() {
+            self.config.default_encoding = draft.encoding.map(|enc| enc.label().to_owned());
+            changed = true;
+        }
+        if draft.restore_session != self.config.restore_session {
+            self.config.restore_session = draft.restore_session;
+            changed = true;
+        }
+        if draft.new_eol != self.config.new_eol {
+            self.config.new_eol = draft.new_eol;
+            changed = true;
+        }
+        if draft.recent_limit != self.config.recent_limit {
+            self.config.recent_limit = draft.recent_limit;
+            self.config
+                .recent_paths
+                .truncate(self.config.recent_limit as usize);
+            changed = true;
+        }
+        if draft.word_wrap != self.config.word_wrap {
+            self.config.word_wrap = draft.word_wrap;
+            changed = true;
+            editor_changed = true;
+        }
+        if draft.line_numbers != self.config.line_numbers {
+            self.config.line_numbers = draft.line_numbers;
+            changed = true;
+            editor_changed = true;
+        }
+        if draft.syntax_highlight != self.config.syntax_highlight {
+            self.config.syntax_highlight = draft.syntax_highlight;
+            changed = true;
+        }
+        if editor_changed {
+            self.apply_editor_prefs_all();
+        }
+        (changed, editor_changed)
+    }
+
     /// Writes preferences to disk when this process owns the user config, so
     /// bench runs and tests never touch the real settings file.
     fn persist_config(&mut self) {
@@ -857,17 +942,20 @@ impl WhimApp {
             draft.ui_scale = pending;
         }
         let mut actions = SettingsActions::default();
+        // A fixed, modest size: the dialog used to grow to the whole window.
+        // The body scrolls inside it, and a small screen still keeps a margin.
+        let size = vec2(
+            SETTINGS_WINDOW_W.min((screen.width() - 32.0).max(520.0)),
+            SETTINGS_WINDOW_H.min((screen.height() - 32.0).max(280.0)),
+        );
         egui::Window::new("Settings")
             .open(&mut open)
             .collapsible(false)
-            // Shrink-wrap: the dialog is only as tall (and wide) as the current
-            // section needs, instead of the window default that left a tall
-            // empty panel under the short sections.
-            .auto_sized()
+            .resizable(false)
+            .fixed_size(size)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
-                ui.set_min_width(600.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::TOP), |ui| {
                     ui.vertical(|ui| {
                         ui.set_width(124.0);
@@ -879,14 +967,14 @@ impl WhimApp {
                     });
                     ui.separator();
                     ui.vertical(|ui| {
-                        ui.set_min_width(400.0);
+                        ui.set_min_width(340.0);
                         // No minimum height: the scroll area shrinks to its
                         // content and only scrolls once it hits the cap.
                         egui::ScrollArea::vertical()
                             .id_salt("settings_body")
                             .max_height(SETTINGS_BODY_MAX_H)
                             .show(ui, |ui| {
-                                ui.set_min_width(392.0);
+                                ui.set_min_width(332.0);
                                 settings_body(
                                     ui,
                                     section,
@@ -920,36 +1008,9 @@ impl WhimApp {
         if draft.theme != theme::mode() {
             self.set_theme(ctx, draft.theme);
         }
-        let mut changed = false;
         // Rescaling is deferred until the slider settles (see `stage_ui_scale`).
         self.stage_ui_scale(ctx, draft.ui_scale);
-        if draft.markdown_h != self.config.markdown_margin_h {
-            self.config.markdown_margin_h = draft.markdown_h;
-            changed = true;
-        }
-        if draft.markdown_v != self.config.markdown_margin_v {
-            self.config.markdown_margin_v = draft.markdown_v;
-            changed = true;
-        }
-        if draft.encoding != self.config.default_encoding() {
-            self.config.default_encoding = draft.encoding.map(|enc| enc.label().to_owned());
-            changed = true;
-        }
-        if draft.restore_session != self.config.restore_session {
-            self.config.restore_session = draft.restore_session;
-            changed = true;
-        }
-        if draft.new_eol != self.config.new_eol {
-            self.config.new_eol = draft.new_eol;
-            changed = true;
-        }
-        if draft.recent_limit != self.config.recent_limit {
-            self.config.recent_limit = draft.recent_limit;
-            self.config
-                .recent_paths
-                .truncate(self.config.recent_limit as usize);
-            changed = true;
-        }
+        let (mut changed, _) = self.apply_settings_draft(&draft);
         if actions.clear_recent && !self.config.recent_paths.is_empty() {
             self.config.recent_paths.clear();
             changed = true;
@@ -1997,6 +2058,7 @@ impl WhimApp {
         // A new Untitled document starts with the configured line endings.
         let mut doc = Doc::new_empty(self.open_gen);
         doc.eol = self.config.new_eol;
+        Self::apply_editor_prefs(&mut doc, &self.config);
         self.tabs.insert(
             idx,
             Tab {
@@ -3330,6 +3392,7 @@ impl WhimApp {
                     generation,
                     Box::new(move || ctx_c.request_repaint()),
                 );
+                Self::apply_editor_prefs(&mut doc, &self.config);
                 if doc.wrap_auto_disabled && idx == self.active {
                     self.status
                         .show("Word wrap off for large files", Some(NOTICE_TTL));
@@ -3501,6 +3564,21 @@ fn next_char_end(src: &dyn TextSource, off: u64) -> u64 {
     (off + 1).min(len)
 }
 
+/// Syntax token for a file path. Without the `syntax` feature the extension is
+/// passed through unchanged, which the plain text view ignores.
+fn language_hint(path: &std::path::Path) -> Option<String> {
+    #[cfg(feature = "syntax")]
+    {
+        crate::syntax::language_for_path(path).map(str::to_owned)
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        path.extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_owned)
+    }
+}
+
 /// Paints one Settings section. Split from the window so a headless test can
 /// render every section: egui windows are not painted by the test harness.
 fn settings_body(
@@ -3532,6 +3610,32 @@ fn settings_body(
                 .step_by(5.0)
                 .suffix("%"),
             );
+        }
+        SettingsSection::Editor => {
+            ui.heading("Text view");
+            hint(
+                ui,
+                "Applies to every open text tab and to files you open later.",
+            );
+            ui.add_space(4.0);
+            ui.checkbox(&mut draft.word_wrap, "Wrap long lines");
+            hint(ui, "Files over 64 MB always open unwrapped.");
+            ui.add_space(6.0);
+            ui.checkbox(&mut draft.line_numbers, "Show line numbers");
+            ui.add_space(6.0);
+            let syntax_available = cfg!(feature = "syntax");
+            ui.add_enabled(
+                syntax_available,
+                egui::Checkbox::new(&mut draft.syntax_highlight, "Color code by language"),
+            );
+            if syntax_available {
+                hint(
+                    ui,
+                    "Covers 100+ file types, including Essbase Calc (.csc) and MDX (.mdx).",
+                );
+            } else {
+                hint(ui, "This build has no syntax highlighting.");
+            }
         }
         SettingsSection::NewDocument => {
             ui.heading("New document");
@@ -5271,6 +5375,9 @@ impl eframe::App for WhimApp {
             .get(self.active)
             .and_then(|tab| tab.search.compiled.clone());
 
+        // Read before the document borrow: the paint path needs it while the
+        // active doc is mutably borrowed.
+        let syntax_highlight = self.config.syntax_highlight;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -5318,12 +5425,11 @@ impl eframe::App for WhimApp {
                                     );
                                 }
                             } else {
-                                let language = doc
-                                    .path
-                                    .as_ref()
-                                    .and_then(|path| path.extension())
-                                    .and_then(|ext| ext.to_str())
-                                    .map(str::to_owned);
+                                let language = if syntax_highlight {
+                                    doc.path.as_ref().and_then(|path| language_hint(path))
+                                } else {
+                                    None
+                                };
                                 doc.text_view.set_language_hint(language.as_deref());
                                 if let Some((key, marks, active)) = &search_snapshot {
                                     doc.text_view.set_search_marks_keyed(
@@ -6122,6 +6228,14 @@ mod tests {
             "{files:?}"
         );
 
+        let editor = settings_body_texts(&ctx, SettingsSection::Editor, &mut draft, &[]);
+        assert!(
+            editor.iter().any(|text| text == "Wrap long lines")
+                && editor.iter().any(|text| text == "Show line numbers")
+                && editor.iter().any(|text| text == "Color code by language"),
+            "{editor:?}"
+        );
+
         let markdown = settings_body_texts(&ctx, SettingsSection::Markdown, &mut draft, &[]);
         assert!(
             markdown.iter().any(|text| text == "Horizontal margin"),
@@ -6154,7 +6268,68 @@ mod tests {
         assert_eq!(draft.recent_limit, crate::config::MAX_RECENT_PATHS as u32);
         assert_eq!(draft.markdown_h, DEFAULT_MARKDOWN_MARGIN_H);
         assert_eq!(draft.markdown_v, DEFAULT_MARKDOWN_MARGIN_V);
+        assert!(draft.word_wrap);
+        assert!(draft.line_numbers);
+        assert!(draft.syntax_highlight);
         assert_eq!(config.recent_paths, vec!["a.txt".to_owned()]);
+    }
+
+    #[test]
+    fn other_settings_keep_per_tab_view_choices() {
+        let mut app = test_app();
+        app.add_tab();
+        // A tab the user switched by hand: wrap on, line numbers off.
+        {
+            let doc = app.tabs[0].doc.as_mut().expect("doc");
+            doc.text_view.wrap = true;
+            doc.text_view.line_numbers = false;
+        }
+        let view = |app: &WhimApp| {
+            let doc = app.tabs[0].doc.as_ref().expect("doc");
+            (doc.text_view.wrap, doc.text_view.line_numbers)
+        };
+
+        // A Markdown margin is not an editor option.
+        let mut draft = SettingsDraft::from_config(&app.config);
+        draft.markdown_h = app.config.markdown_margin_h.saturating_add(10);
+        let (changed, editor_changed) = app.apply_settings_draft(&draft);
+        assert!(changed, "the margin is saved");
+        assert!(!editor_changed, "the margin touches no tab");
+        assert_eq!(
+            view(&app),
+            (true, false),
+            "the tab keeps its own View choices"
+        );
+
+        // A theme is not an editor option either.
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft::from_config(&app.config);
+        draft.theme = match app.config.theme {
+            theme::ThemeMode::Dark => theme::ThemeMode::Light,
+            theme::ThemeMode::Light => theme::ThemeMode::Dark,
+        };
+        // `apply_theme` skips the process-wide mode, so other tests keep theirs.
+        app.apply_theme(&ctx, draft.theme);
+        let (changed, editor_changed) = app.apply_settings_draft(&draft);
+        assert!(!changed, "the theme was already applied");
+        assert!(!editor_changed, "the theme touches no tab");
+        assert_eq!(
+            view(&app),
+            (true, false),
+            "the theme keeps the tab's own View choices"
+        );
+
+        // Word wrap is an editor option, so it does reach the tabs.
+        let mut draft = SettingsDraft::from_config(&app.config);
+        draft.word_wrap = false;
+        let (changed, editor_changed) = app.apply_settings_draft(&draft);
+        assert!(changed, "the wrap setting is saved");
+        assert!(editor_changed, "wrap applies to the open tabs");
+        assert_eq!(
+            view(&app),
+            (false, true),
+            "the wrap setting reached the tab"
+        );
     }
 
     #[test]

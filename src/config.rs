@@ -51,6 +51,12 @@ pub struct Config {
     pub theme: ThemeMode,
     /// Interface scale as a percentage (see [`MIN_UI_SCALE`]).
     pub ui_scale: u32,
+    /// Wrap long lines in the text view.
+    pub word_wrap: bool,
+    /// Show the line-number gutter in the text view.
+    pub line_numbers: bool,
+    /// Color source files with the bundled syntax grammars.
+    pub syntax_highlight: bool,
     /// Restore the previous session's file-backed tabs on startup.
     pub restore_session: bool,
     /// Line endings used by a new Untitled document.
@@ -73,6 +79,9 @@ impl Default for Config {
             default_encoding: None,
             theme: ThemeMode::Dark,
             ui_scale: DEFAULT_UI_SCALE,
+            word_wrap: true,
+            line_numbers: true,
+            syntax_highlight: true,
             restore_session: true,
             new_eol: EolKind::Lf,
             recent_limit: MAX_RECENT_PATHS as u32,
@@ -180,9 +189,12 @@ impl Config {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"word_wrap\": {},\n  \"line_numbers\": {},\n  \"syntax_highlight\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
             self.theme.label(),
             self.ui_scale,
+            self.word_wrap,
+            self.line_numbers,
+            self.syntax_highlight,
             self.restore_session,
             eol_label(self.new_eol),
             self.recent_limit,
@@ -230,6 +242,21 @@ impl Config {
                 "ui_scale" => {
                     let (value, after) = parse_u32(rest)?;
                     config.ui_scale = value.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+                    rest = after;
+                }
+                "word_wrap" => {
+                    let (value, after) = parse_bool(rest)?;
+                    config.word_wrap = value;
+                    rest = after;
+                }
+                "line_numbers" => {
+                    let (value, after) = parse_bool(rest)?;
+                    config.line_numbers = value;
+                    rest = after;
+                }
+                "syntax_highlight" => {
+                    let (value, after) = parse_bool(rest)?;
+                    config.syntax_highlight = value;
                     rest = after;
                 }
                 "restore_session" => {
@@ -658,6 +685,24 @@ mod tests {
         assert!(old.restore_session);
 
         assert!(Config::parse("{\"restore_session\":7}").is_none());
+    }
+
+    #[test]
+    fn editor_toggles_roundtrip_and_keep_old_defaults() {
+        let cfg = Config {
+            word_wrap: false,
+            line_numbers: false,
+            syntax_highlight: false,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+
+        let old = Config::parse("{\"theme\":\"light\"}").unwrap();
+        assert!(old.word_wrap, "an older config keeps wrapping on");
+        assert!(old.line_numbers);
+        assert!(old.syntax_highlight);
+
+        assert!(Config::parse("{\"word_wrap\":7}").is_none());
     }
 
     #[test]
