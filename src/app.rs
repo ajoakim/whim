@@ -5277,13 +5277,10 @@ impl eframe::App for WhimApp {
                         doc.reinterpret_with_notify(enc, Box::new(move || ctx_c.request_repaint()))
                     });
                     match result {
-                        Some(Ok(())) => self.status.show(
-                            format!(
-                                "Re-interpreted as {} \u{2014} file bytes unchanged",
-                                enc.label()
-                            ),
-                            Some(NOTICE_TTL),
-                        ),
+                        // The encoding label already shows the new codec, so no
+                        // message replaces the status bar. Clear any older one so
+                        // the labels come back at once.
+                        Some(Ok(())) => self.status.clear(),
                         Some(Err(e)) => self
                             .status
                             .show_error(format!("Could not re-interpret: {e}")),
@@ -5297,13 +5294,9 @@ impl eframe::App for WhimApp {
                     doc.convert_offer = Some(format!("Convert & Save as {}", enc.label()));
                     doc.convert_target = Some((enc, None));
                 }
-                self.status.show(
-                    format!(
-                        "Selected {} \u{2014} click Convert & Save to rewrite.",
-                        enc.label()
-                    ),
-                    None,
-                );
+                // The accent button in the status bar names the pending
+                // conversion, so no extra message is needed.
+                self.status.clear();
             }
             if let Some(enc) = def {
                 self.encoding_menu_open = false;
@@ -5347,8 +5340,7 @@ impl eframe::App for WhimApp {
                         ));
                         doc.convert_target = Some((cur_enc, Some(kind)));
                     }
-                    self.status
-                        .show("Click Convert & Save to rewrite line endings.", None);
+                    self.status.clear();
                 }
             }
         }
