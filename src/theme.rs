@@ -1,5 +1,5 @@
-//! Dark and light color palettes, spacing, text styles and bundled monospace
-//! font (UI-SPEC).
+//! Dark, light and automatic color palettes, spacing, text styles and bundled
+//! monospace font (UI-SPEC).
 //!
 //! Colors are read through accessor functions instead of constants so the whole
 //! UI — including custom-painted editors, tabs and scrollbars — follows the
@@ -9,12 +9,15 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, TextStyle};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// The two built-in appearances. Persisted by label in the config file.
+/// The built-in appearances. Persisted by label in the config file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
-    #[default]
     Dark,
     Light,
+    /// Match the light or dark setting of the operating system. This is the
+    /// first-run default, so a new install looks like the rest of the desktop.
+    #[default]
+    Auto,
 }
 
 impl ThemeMode {
@@ -23,23 +26,46 @@ impl ThemeMode {
         match self {
             Self::Dark => "dark",
             Self::Light => "light",
+            Self::Auto => "auto",
         }
     }
 
-    /// Parses a persisted label. Unknown values fall back to dark at the call
-    /// site so a newer config never makes Whim unreadable.
+    /// Parses a persisted label. Unknown values fall back to the default at the
+    /// call site so a newer config never makes Whim unreadable. `system` is
+    /// accepted as an alias for `auto`, the name an earlier build wrote.
     pub fn from_label(label: &str) -> Option<Self> {
         match label.trim().to_ascii_lowercase().as_str() {
             "dark" => Some(Self::Dark),
             "light" => Some(Self::Light),
+            "auto" | "system" => Some(Self::Auto),
             _ => None,
         }
     }
 
-    fn key(self) -> u8 {
+    /// The appearance to paint with. `Auto` follows `system_theme`, and falls
+    /// back to dark when the OS does not report a setting.
+    pub fn resolve(self, system_theme: Option<egui::Theme>) -> ThemeMode {
         match self {
-            Self::Dark => 0,
+            Self::Dark => Self::Dark,
+            Self::Light => Self::Light,
+            Self::Auto => match system_theme {
+                Some(egui::Theme::Light) => Self::Light,
+                _ => Self::Dark,
+            },
+        }
+    }
+
+    /// True when the user asked Whim to follow the OS.
+    pub fn is_auto(self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    /// Stored form of the painted mode; `Auto` is resolved before it is
+    /// stored, so the process never paints with a choice it cannot see.
+    fn key(self) -> u8 {
+        match self.resolve(None) {
             Self::Light => 1,
+            _ => 0,
         }
     }
 }
@@ -110,9 +136,9 @@ pub fn set_mode(mode: ThemeMode) {
 }
 
 pub fn palette_for(mode: ThemeMode) -> &'static Palette {
-    match mode {
-        ThemeMode::Dark => &Palette::DARK,
+    match mode.resolve(None) {
         ThemeMode::Light => &Palette::LIGHT,
+        _ => &Palette::DARK,
     }
 }
 
@@ -175,17 +201,19 @@ pub fn search_active_fill() -> Color32 {
 }
 
 fn search_active_fill_for(mode: ThemeMode) -> Color32 {
-    palette_for(mode).accent.gamma_multiply(match mode {
-        ThemeMode::Dark => 0.55,
-        ThemeMode::Light => 0.45,
-    })
+    palette_for(mode)
+        .accent
+        .gamma_multiply(match mode.resolve(None) {
+            ThemeMode::Light => 0.45,
+            _ => 0.55,
+        })
 }
 
 /// Non-active find matches.
 pub fn search_inactive_fill() -> Color32 {
     accent().gamma_multiply(match mode() {
-        ThemeMode::Dark => 0.22,
         ThemeMode::Light => 0.20,
+        _ => 0.22,
     })
 }
 
@@ -219,10 +247,11 @@ pub const MONO_SIZE: f32 = 14.0;
 pub const BANNER_H: f32 = 24.0;
 pub const TAB_H: f32 = 24.0;
 
-/// Applies spacing, text styles, the bundled font and the active palette. Call
-/// once at startup; [`apply_theme`] alone is enough for a theme switch.
-pub fn apply(ctx: &egui::Context) {
-    apply_theme(ctx, mode());
+/// Applies spacing, text styles, the bundled font and one appearance. Call
+/// once at startup with the saved preference; [`apply_theme`] alone is enough
+/// for a theme switch.
+pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
+    apply_theme(ctx, mode);
     configure_styles(ctx);
 
     #[cfg(feature = "bundled-mono")]
@@ -244,24 +273,28 @@ pub fn apply(ctx: &egui::Context) {
     }
 }
 
-/// Applies one mode as an explicit egui preference and refreshes both style
-/// slots. The explicit preference matters: with egui's default `System`
-/// preference, a light OS can select the light widget style while Whim's custom
-/// painting stays dark. Refreshing both slots also keeps a later theme switch
-/// from reviving default spacing/visuals on the other slot.
+/// Applies one mode and refreshes both style slots. Dark and Light become an
+/// explicit egui preference so Whim's custom painting and egui's widgets always
+/// agree. `Auto` passes egui its own `System` preference instead, so a change
+/// in the OS reaches the standard widgets without the user picking again.
 ///
 /// Fonts and spacing are handled by [`apply`]; this function is enough for a
 /// theme switch.
 pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) {
-    ctx.set_theme(egui_theme(mode));
     ctx.set_visuals_of(egui::Theme::Dark, visuals_for(ThemeMode::Dark));
     ctx.set_visuals_of(egui::Theme::Light, visuals_for(ThemeMode::Light));
+    match mode {
+        ThemeMode::Auto => ctx.set_theme(egui::ThemePreference::System),
+        explicit => ctx.set_theme(egui_theme(explicit)),
+    }
 }
 
+/// egui's selection for a mode. `Auto` has no fixed selection, so it maps to
+/// dark here and [`apply_theme`] asks egui to follow the OS instead.
 pub fn egui_theme(mode: ThemeMode) -> egui::Theme {
-    match mode {
-        ThemeMode::Dark => egui::Theme::Dark,
+    match mode.resolve(None) {
         ThemeMode::Light => egui::Theme::Light,
+        _ => egui::Theme::Dark,
     }
 }
 
@@ -290,10 +323,11 @@ fn configure_styles(ctx: &egui::Context) {
 /// Builds the standard-widget appearance for one mode. Split from
 /// [`apply_theme`] so it can be checked without touching the process theme.
 pub fn visuals_for(mode: ThemeMode) -> egui::Visuals {
+    let mode = mode.resolve(None);
     let p = palette_for(mode);
     let mut v = match mode {
-        ThemeMode::Dark => egui::Visuals::dark(),
         ThemeMode::Light => egui::Visuals::light(),
+        _ => egui::Visuals::dark(),
     };
     v.panel_fill = p.dominant;
     v.window_fill = p.dominant;
@@ -411,9 +445,69 @@ mod tests {
     fn labels_roundtrip_and_unknown_values_are_rejected() {
         assert_eq!(ThemeMode::from_label("dark"), Some(ThemeMode::Dark));
         assert_eq!(ThemeMode::from_label(" LIGHT "), Some(ThemeMode::Light));
+        assert_eq!(ThemeMode::from_label("Auto"), Some(ThemeMode::Auto));
+        assert_eq!(
+            ThemeMode::from_label("system"),
+            Some(ThemeMode::Auto),
+            "the label an earlier build wrote still loads"
+        );
         assert_eq!(ThemeMode::from_label("solarized"), None);
-        assert_eq!(ThemeMode::Dark.label(), "dark");
-        assert_eq!(ThemeMode::Light.label(), "light");
+        for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Auto] {
+            assert_eq!(ThemeMode::from_label(mode.label()), Some(mode));
+        }
+    }
+
+    #[test]
+    fn auto_matches_the_os_and_falls_back_to_dark() {
+        assert_eq!(
+            ThemeMode::Auto.resolve(Some(egui::Theme::Light)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::Auto.resolve(Some(egui::Theme::Dark)),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            ThemeMode::Auto.resolve(None),
+            ThemeMode::Dark,
+            "an OS that reports no setting paints dark"
+        );
+        assert!(ThemeMode::Auto.is_auto());
+        assert!(!ThemeMode::Light.is_auto());
+        // An explicit choice ignores the OS.
+        assert_eq!(
+            ThemeMode::Light.resolve(Some(egui::Theme::Dark)),
+            ThemeMode::Light
+        );
+        assert_eq!(
+            ThemeMode::Dark.resolve(Some(egui::Theme::Light)),
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            palette_for(ThemeMode::Auto).dominant,
+            Palette::DARK.dominant
+        );
+    }
+
+    #[test]
+    fn auto_preference_hands_the_os_theme_to_egui() {
+        for (os, want) in [
+            (egui::Theme::Light, egui::Theme::Light),
+            (egui::Theme::Dark, egui::Theme::Dark),
+        ] {
+            let ctx = egui::Context::default();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    system_theme: Some(os),
+                    ..Default::default()
+                },
+                |ui| {
+                    apply_theme(ui.ctx(), ThemeMode::Auto);
+                    assert_eq!(ui.ctx().theme(), want);
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 
     fn blend_over(fg: Color32, bg: Color32) -> Color32 {
@@ -508,7 +602,7 @@ mod glyph_tests {
         let ctx = egui::Context::default();
         // The stack the app installs, bundled monospace and all: the monospace glyphs
         // below live in JetBrains Mono, which is what `bundled-mono` adds.
-        apply(&ctx);
+        apply(&ctx, ThemeMode::Dark);
         frame(&ctx, |_| {}); // builds the font stacks
 
         let mut missing = Vec::new();

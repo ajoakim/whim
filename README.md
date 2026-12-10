@@ -39,6 +39,7 @@ edited **without the whole file ever being loaded into memory**.
 | Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
+| Appearance | Dark, Light or Auto theme (Auto matches the OS light or dark setting), under View > Theme and Settings > General; a new install starts in Auto and the choice is saved in `config.json` |
 | Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is on by default; `--no-default-features` drops it for a smaller build |
 | Distribution | The `v0.1.0-rc.1` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
 

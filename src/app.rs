@@ -535,8 +535,8 @@ impl WhimApp {
         app.persist_session = !bench;
         app.bench_options = bench_options;
         app.config = crate::config::load();
-        theme::set_mode(app.config.theme);
-        theme::apply(&cc.egui_ctx);
+        theme::set_mode(app.config.theme.resolve(cc.egui_ctx.system_theme()));
+        theme::apply(&cc.egui_ctx, app.config.theme);
         if let Some(p) = ppp {
             cc.egui_ctx.set_pixels_per_point(p);
         }
@@ -1097,7 +1097,7 @@ impl WhimApp {
                 });
             });
 
-        if draft.theme != theme::mode() {
+        if draft.theme != self.config.theme {
             self.set_theme(ctx, draft.theme);
         }
         // Rescaling is deferred until the slider settles (see `stage_ui_scale`).
@@ -1201,14 +1201,14 @@ impl WhimApp {
         ctx.request_repaint();
     }
 
-    /// Switches the built-in appearance from a user control. The process mode is
-    /// updated before the UI-wide state so paint-only code sees the new palette
-    /// on the same frame.
+    /// Switches the appearance from a user control. The process mode is updated
+    /// before the UI-wide state so paint-only code sees the new palette on the
+    /// same frame.
     fn set_theme(&mut self, ctx: &egui::Context, mode: theme::ThemeMode) {
-        if self.config.theme == mode && theme::mode() == mode {
+        if self.config.theme == mode {
             return;
         }
-        theme::set_mode(mode);
+        theme::set_mode(mode.resolve(ctx.system_theme()));
         self.apply_theme(ctx, mode);
     }
 
@@ -1218,18 +1218,38 @@ impl WhimApp {
     fn apply_theme(&mut self, ctx: &egui::Context, mode: theme::ThemeMode) {
         self.config.theme = mode;
         theme::apply_theme(ctx, mode);
-        for tab in &mut self.tabs {
-            if let Some(doc) = tab.doc.as_mut() {
-                doc.text_view.invalidate_theme();
-            }
-        }
+        self.refresh_theme_painting(ctx);
         if self.persist_session
             && let Err(error) = self.config.save()
         {
             self.status
                 .show_error(format!("Could not save theme: {error}"));
         }
+    }
+
+    /// Drops cached text layouts and repaints after the palette changed.
+    fn refresh_theme_painting(&mut self, ctx: &egui::Context) {
+        for tab in &mut self.tabs {
+            if let Some(doc) = tab.doc.as_mut() {
+                doc.text_view.invalidate_theme();
+            }
+        }
         ctx.request_repaint();
+    }
+
+    /// Keeps Whim's own painting in step with the OS while the user picked
+    /// Auto. egui's widgets follow on their own; this moves the palette that
+    /// every view paints with, and only touches the process mode on a change.
+    fn follow_auto_theme(&mut self, ctx: &egui::Context) {
+        if !self.config.theme.is_auto() {
+            return;
+        }
+        let resolved = self.config.theme.resolve(ctx.system_theme());
+        if theme::mode() == resolved {
+            return;
+        }
+        theme::set_mode(resolved);
+        self.refresh_theme_painting(ctx);
     }
 
     /// Draws the tab strip and reports what the user asked for. Separate from
@@ -3724,7 +3744,9 @@ fn settings_body(
             ui.horizontal(|ui| {
                 ui.radio_value(&mut draft.theme, theme::ThemeMode::Dark, "Dark");
                 ui.radio_value(&mut draft.theme, theme::ThemeMode::Light, "Light");
+                ui.radio_value(&mut draft.theme, theme::ThemeMode::Auto, "Auto");
             });
+            hint(ui, "Auto matches your OS light or dark setting.");
             ui.add_space(12.0);
             ui.separator();
             ui.add_space(8.0);
@@ -4054,6 +4076,7 @@ impl WhimApp {
 impl eframe::App for WhimApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.follow_auto_theme(&ctx);
         #[cfg(windows)]
         if let Some(incoming) = self.incoming.as_ref()
             && let Some(window) = window_handle(frame)
@@ -4812,20 +4835,16 @@ impl eframe::App for WhimApp {
                         }
                         ui.separator();
                         ui.menu_button("Theme", |ui| {
-                            let current = theme::mode();
-                            if ui
-                                .selectable_label(current == theme::ThemeMode::Dark, "Dark")
-                                .clicked()
-                            {
-                                self.set_theme(&ctx, theme::ThemeMode::Dark);
-                                ui.close();
-                            }
-                            if ui
-                                .selectable_label(current == theme::ThemeMode::Light, "Light")
-                                .clicked()
-                            {
-                                self.set_theme(&ctx, theme::ThemeMode::Light);
-                                ui.close();
+                            let current = self.config.theme;
+                            for (mode, label) in [
+                                (theme::ThemeMode::Dark, "Dark"),
+                                (theme::ThemeMode::Light, "Light"),
+                                (theme::ThemeMode::Auto, "Auto"),
+                            ] {
+                                if ui.selectable_label(current == mode, label).clicked() {
+                                    self.set_theme(&ctx, mode);
+                                    ui.close();
+                                }
                             }
                         });
                         ui.separator();
@@ -6538,7 +6557,10 @@ mod tests {
 
         let general = settings_body_texts(&ctx, SettingsSection::General, &mut draft, &[]);
         assert!(
-            general.iter().any(|text| text == "Interface scale"),
+            general.iter().any(|text| text == "Interface scale")
+                && general
+                    .iter()
+                    .any(|text| text == "Auto matches your OS light or dark setting."),
             "{general:?}"
         );
         assert!(!general.iter().any(|text| text == "Horizontal margin"));
@@ -6594,7 +6616,7 @@ mod tests {
         let mut draft = SettingsDraft::from_config(&config);
         draft.restore_defaults();
 
-        assert_eq!(draft.theme, theme::ThemeMode::Dark);
+        assert_eq!(draft.theme, theme::ThemeMode::Auto);
         assert_eq!(draft.ui_scale, crate::config::DEFAULT_UI_SCALE);
         assert_eq!(draft.encoding, None);
         assert_eq!(draft.new_eol, EolKind::Lf);
@@ -6638,9 +6660,10 @@ mod tests {
         // A theme is not an editor option either.
         let ctx = egui::Context::default();
         let mut draft = SettingsDraft::from_config(&app.config);
-        draft.theme = match app.config.theme {
-            theme::ThemeMode::Dark => theme::ThemeMode::Light,
-            theme::ThemeMode::Light => theme::ThemeMode::Dark,
+        draft.theme = if app.config.theme == theme::ThemeMode::Light {
+            theme::ThemeMode::Dark
+        } else {
+            theme::ThemeMode::Light
         };
         // `apply_theme` skips the process-wide mode, so other tests keep theirs.
         app.apply_theme(&ctx, draft.theme);
@@ -7137,6 +7160,16 @@ mod tests {
         assert_eq!(
             ctx.global_style().visuals.panel_fill,
             theme::palette_for(theme::ThemeMode::Dark).dominant
+        );
+
+        // Auto is saved as its own preference; with no OS setting to read it
+        // paints dark.
+        app.apply_theme(&ctx, theme::ThemeMode::Auto);
+        assert_eq!(app.config.theme, theme::ThemeMode::Auto);
+        assert_eq!(ctx.theme(), egui::Theme::Dark);
+        assert_eq!(
+            ctx.global_style().visuals.panel_fill,
+            theme::palette_for(theme::ThemeMode::Auto).dominant
         );
     }
 

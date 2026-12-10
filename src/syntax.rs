@@ -80,13 +80,11 @@ fn load_theme(preferred: &str, fallback: &str) -> Theme {
 fn theme_for(mode: theme::ThemeMode) -> &'static Theme {
     static DARK: OnceLock<Theme> = OnceLock::new();
     static LIGHT: OnceLock<Theme> = OnceLock::new();
-    match mode {
-        theme::ThemeMode::Dark => {
-            DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)"))
-        }
+    match mode.resolve(None) {
         theme::ThemeMode::Light => {
             LIGHT.get_or_init(|| load_theme("InspiredGitHub", "base16-ocean.light"))
         }
+        _ => DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)")),
     }
 }
 
@@ -114,9 +112,9 @@ fn readable_on_light(mut color: Color32) -> Color32 {
 
 fn color_of(style: syntect::highlighting::Style, mode: theme::ThemeMode) -> Color32 {
     let color = Color32::from_rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-    match mode {
-        theme::ThemeMode::Dark => color,
+    match mode.resolve(None) {
         theme::ThemeMode::Light => readable_on_light(color),
+        _ => color,
     }
 }
 

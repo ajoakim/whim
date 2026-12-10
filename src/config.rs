@@ -7,7 +7,7 @@
 //! go through a temp file and an atomic rename, and unknown keys are skipped, so
 //! neither a crash mid-write nor a config written by a newer Whim can silently
 //! reset every preference. The JSON shape is small (an optional encoding label,
-//! the appearance mode, the interface scale and editor font size, the session
+//! the appearance mode (dark, light or auto), the interface scale and editor font size, the session
 //! toggle, the new-document defaults, two Markdown margin numbers, recent paths,
 //! last-session tabs and per-file encoding choices), so it is parsed and written
 //! by hand — no serde dependency, keeping the binary footprint lean.
@@ -96,7 +96,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_encoding: None,
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::Auto,
             ui_scale: DEFAULT_UI_SCALE,
             editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             word_wrap: true,
@@ -770,7 +770,11 @@ mod tests {
     fn older_single_field_config_still_loads() {
         let parsed = Config::parse("{\n  \"default_encoding\": null\n}\n").unwrap();
         assert_eq!(parsed, Config::default());
-        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(
+            parsed.theme,
+            ThemeMode::Auto,
+            "a config from before themes existed matches the OS"
+        );
 
         let parsed = Config::parse("{\"default_encoding\":\"UTF-8\"}").expect("old shape parses");
         assert_eq!(parsed.default_encoding(), Some(Encoding::Utf8));
@@ -780,15 +784,33 @@ mod tests {
 
     #[test]
     fn theme_roundtrips_and_unknown_labels_fall_back() {
-        for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        assert_eq!(
+            Config::default().theme,
+            ThemeMode::Auto,
+            "a new install matches the OS"
+        );
+        for theme in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::Auto] {
             let cfg = Config {
                 theme,
                 ..Config::default()
             };
             assert_eq!(Config::parse(&cfg.to_json()).unwrap().theme, theme);
         }
+        // A saved explicit choice is kept exactly as it is.
+        assert_eq!(
+            Config::parse("{\"theme\":\"dark\"}").unwrap().theme,
+            ThemeMode::Dark
+        );
+        assert_eq!(
+            Config::parse("{\"theme\":\"light\"}").unwrap().theme,
+            ThemeMode::Light
+        );
         let parsed = Config::parse("{\"default_encoding\":null,\"theme\":\"solarized\"}").unwrap();
-        assert_eq!(parsed.theme, ThemeMode::Dark);
+        assert_eq!(
+            parsed.theme,
+            ThemeMode::Auto,
+            "an unknown label uses the default"
+        );
         assert_eq!(parsed.markdown_margin_h, DEFAULT_MARKDOWN_MARGIN_H);
     }
 
