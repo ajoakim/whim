@@ -10,6 +10,9 @@ use sysinfo::{Pid, ProcessesToUpdate, System};
 const MIB: f64 = 1_048_576.0;
 /// Idle sampling starts this many seconds after launch (startup transient is gone by then).
 const SETTLE_START_SECS: u64 = 20;
+/// Spacing of the settled-window samples. Several samples fit in a short window, so one
+/// slow sample cannot empty it.
+const SAMPLE_INTERVAL_MS: u64 = 250;
 
 /// Why a run's settled window cannot be trusted; `None` means it is valid.
 /// An empty window or an early child exit must never read as a passing gate.
@@ -26,6 +29,20 @@ pub fn window_problem(win_fp: &[f64], child_exited: bool) -> Option<&'static str
 /// Minimum of the settled-window samples (the gate metric); 0 when empty.
 pub fn window_min(v: &[f64]) -> f64 {
     v.iter().cloned().reduce(f64::min).unwrap_or(0.0)
+}
+
+/// Sample times, in milliseconds after launch, for the settled window `[start_ms, end_ms]`.
+/// The times sit on an absolute clock and the first one is the window start. A slow sample
+/// or a late wake-up therefore cannot skip the window: the first sample stays in it.
+pub fn window_schedule(start_ms: u64, end_ms: u64, interval_ms: u64) -> Vec<u64> {
+    let interval_ms = interval_ms.max(1);
+    let mut v = Vec::new();
+    let mut at = start_ms;
+    while at <= end_ms {
+        v.push(at);
+        at = at.saturating_add(interval_ms);
+    }
+    v
 }
 
 #[derive(Default, Clone, Debug)]
@@ -288,7 +305,8 @@ impl Drop for ChildGuard {
 
 /// Spawn one run; Err(msg) on launch failure. The child is returned still alive, guarded.
 fn launch(o: &Opts, bin: &PathBuf, file: &PathBuf) -> Result<(ChildGuard, Sample), String> {
-    let exit_after = (o.idle_secs + o.timeout_secs + 5).to_string();
+    // Keep the child alive past the settled window, not only past the launch timeout.
+    let exit_after = (SETTLE_START_SECS + o.idle_secs + o.timeout_secs + 5).to_string();
     let spawn_us = now_us();
     let mut child = ChildGuard(
         Command::new(bin)
@@ -600,9 +618,10 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
                 eprintln!("error: sysinfo could not initialise");
                 return ExitCode::from(2);
             };
-            // Settled window: wait until +SETTLE_START_SECS after launch, then sample
-            // once a second. The gate metric is the MIN footprint of the window; the max
-            // over all samples (incl. startup) is reported only.
+            // Settled window: wait until +SETTLE_START_SECS after launch, then sample on
+            // an absolute clock (see `window_schedule`). The gate metric is the MIN
+            // footprint of the window; the max over all samples (incl. startup) is
+            // reported only.
             let launched = Instant::now() - Duration::from_secs_f64(s.total_ms / 1000.0);
             let mut all_rss: Vec<f64> = Vec::new();
             let mut all_fp: Vec<f64> = Vec::new();
@@ -614,48 +633,46 @@ fn run_inner(o: &Opts, bin: &PathBuf, file: &PathBuf, file_len: u64) -> ExitCode
             let mut cpu_last: Option<(u64, Instant)> = None;
             let mut cpu_t0 = Instant::now();
             let mut child_exited = false;
-            let start = Duration::from_secs(SETTLE_START_SECS);
-            let end = start + Duration::from_secs(o.idle_secs);
+            let start_ms = SETTLE_START_SECS * 1000;
+            let end_ms = start_ms + o.idle_secs.max(1) * 1000;
             // One early sample so the reported peak includes the startup transient.
             std::thread::sleep(Duration::from_secs(2));
             if let Some(m) = snapshot(&mut sys, pid) {
                 all_rss.push(m.rss);
                 all_fp.push(m.footprint);
             }
-            loop {
+            for at_ms in window_schedule(start_ms, end_ms, SAMPLE_INTERVAL_MS) {
+                let at = Duration::from_millis(at_ms);
                 let el = launched.elapsed();
-                if el > end {
+                if el < at {
+                    std::thread::sleep(at - el);
+                }
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    child_exited = true;
                     break;
                 }
-                if el >= start {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        child_exited = true;
+                match snapshot(&mut sys, pid) {
+                    Some(m) => {
+                        all_rss.push(m.rss);
+                        all_fp.push(m.footprint);
+                        win_rss.push(m.rss);
+                        win_fp.push(m.footprint);
+                        if let Some(p) = m.private {
+                            win_priv.push(p);
+                        }
+                        virt.push(m.virt);
+                        if cpu_first.is_none() {
+                            cpu_first = Some(m.cpu_ms);
+                            cpu_t0 = Instant::now();
+                        }
+                        cpu_last = Some((m.cpu_ms, Instant::now()));
+                    }
+                    None => {
+                        child_exited = matches!(child.try_wait(), Ok(Some(_)));
+                        eprintln!("warning: could not sample process");
                         break;
                     }
-                    match snapshot(&mut sys, pid) {
-                        Some(m) => {
-                            all_rss.push(m.rss);
-                            all_fp.push(m.footprint);
-                            win_rss.push(m.rss);
-                            win_fp.push(m.footprint);
-                            if let Some(p) = m.private {
-                                win_priv.push(p);
-                            }
-                            virt.push(m.virt);
-                            if cpu_first.is_none() {
-                                cpu_first = Some(m.cpu_ms);
-                                cpu_t0 = Instant::now();
-                            }
-                            cpu_last = Some((m.cpu_ms, Instant::now()));
-                        }
-                        None => {
-                            child_exited = matches!(child.try_wait(), Ok(Some(_)));
-                            eprintln!("warning: could not sample process");
-                            break;
-                        }
-                    }
                 }
-                std::thread::sleep(Duration::from_secs(1));
             }
             if matches!(child.try_wait(), Ok(Some(_))) {
                 child_exited = true;
@@ -929,6 +946,18 @@ mod tests {
     fn window_min_is_minimum() {
         assert_eq!(window_min(&[60.0, 58.0, 59.5]), 58.0);
         assert_eq!(window_min(&[]), 0.0);
+    }
+
+    #[test]
+    fn window_schedule_never_skips_a_short_window() {
+        assert_eq!(
+            window_schedule(20_000, 21_000, SAMPLE_INTERVAL_MS),
+            vec![20_000, 20_250, 20_500, 20_750, 21_000]
+        );
+        // An interval longer than the window still yields the window start.
+        assert_eq!(window_schedule(20_000, 21_000, 5_000), vec![20_000]);
+        // A zero interval must not loop forever.
+        assert_eq!(window_schedule(20_000, 21_000, 0).len(), 1_001);
     }
 
     #[test]
