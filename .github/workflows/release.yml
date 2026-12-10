@@ -89,6 +89,43 @@ jobs:
           else
             cargo build --release --locked --features syntax --target "${{ matrix.target }}"
           fi
+      # Hard gate: the portable-binary budget. `check-size` exits 1 when the
+      # stripped binary is over 15 MiB (MB means MiB here).
+      - name: Size gate (15 MiB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/whim"
+          if [ -f "$bin.exe" ]; then bin="$bin.exe"; fi
+          test -f "$bin" || { echo "missing $bin" >&2; exit 1; }
+          cargo xtask check-size --max-mb 15 --label "${{ matrix.name }}" --bin "$bin"
+      # Windows: read the PE header and compare the Machine field with the target.
+      - name: Check Windows exe CPU type
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target/${{ matrix.target }}/release/whim.exe"
+          if (!(Test-Path $bin)) { throw "missing $bin" }
+          $fs = [System.IO.File]::OpenRead((Resolve-Path $bin))
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Seek(0x3C, "Begin") | Out-Null
+            $peOffset = $br.ReadInt32()
+            $fs.Seek($peOffset, "Begin") | Out-Null
+            $signature = [System.Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
+            if ($signature -ne "PE`0`0") { throw "not a PE file: $bin" }
+            $machine = $br.ReadUInt16()
+          } finally { $fs.Close() }
+          if ("${{ matrix.target }}" -eq "aarch64-pc-windows-msvc") {
+            $expected = 0xAA64; $name = "ARM64"
+          } else {
+            $expected = 0x8664; $name = "x86-64"
+          }
+          Write-Host ("machine=0x{0:X4} ({1}), expected 0x{2:X4}" -f $machine, $name, $expected)
+          if ($machine -ne $expected) {
+            throw ("{0} has machine 0x{1:X4}, expected 0x{2:X4} ({3})" -f $bin, $machine, $expected, $name)
+          }
       - name: Package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
