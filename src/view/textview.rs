@@ -2401,6 +2401,120 @@ mod tests {
         assert_eq!(rows, vec!["id,name", "1,上上上,x", "2,漢字,y", "3,z,w"]);
     }
 
+    fn painted_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn visit(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                egui::epaint::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in shapes {
+            visit(&clipped.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn a_read_error_after_a_reinterpret_keeps_the_whole_view() {
+        // A file that goes away between two repaints: every read fails, so the
+        // view paints the rows it built last. After a re-interpret the whole view
+        // must keep the old text. One row must never be newer than its neighbours.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakySource {
+            data: Vec<u8>,
+            fail: AtomicBool,
+        }
+        impl TextSource for FlakySource {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn version(&self) -> u64 {
+                0
+            }
+            fn read_range(&self, start: u64, buf: &mut [u8]) -> Result<(), SourceError> {
+                if self.fail.load(Ordering::Relaxed) {
+                    return Err(SourceError::Changed);
+                }
+                let end = start + buf.len() as u64;
+                if end > self.len() {
+                    return Err(SourceError::Changed);
+                }
+                buf.copy_from_slice(&self.data[start as usize..end as usize]);
+                Ok(())
+            }
+        }
+
+        let data = b"caf\xc3\xa9 alpha\nbeta\ngamma\n".to_vec();
+        let idx = complete_index(&data);
+        let src = FlakySource {
+            data,
+            fail: AtomicBool::new(false),
+        };
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut render = |enc: Encoding| {
+            let mut shown = None;
+            let mut full = ctx.run_ui(input.clone(), |ui| {
+                let cx = TextViewCtx {
+                    source: &src,
+                    index: &idx,
+                    frozen: false,
+                    keys_blocked: true,
+                    encoding: enc,
+                };
+                shown = Some(view.show(ui, &cx, &mut sel));
+            });
+            full.textures_delta.clear();
+            let rows: Vec<String> = view
+                .last_good
+                .iter()
+                .map(|row| row.galley.job.text.clone())
+                .collect();
+            (
+                shown.expect("frame output"),
+                painted_texts(&full.shapes),
+                rows,
+            )
+        };
+
+        let (first, before, rows_before) = render(Encoding::Utf8);
+        assert!(first.error.is_none());
+        assert_eq!(rows_before, ["caf\u{e9} alpha", "beta", "gamma"]);
+        for expected in &rows_before {
+            assert!(
+                before.iter().any(|text| text == expected),
+                "row {expected:?} was not painted: {before:?}"
+            );
+        }
+
+        src.fail.store(true, Ordering::Relaxed);
+        let (second, after, rows_after) = render(Encoding::Utf16Le);
+        assert!(
+            second.error.is_some(),
+            "a failing read must reach the caller"
+        );
+        assert_eq!(
+            rows_after, rows_before,
+            "every row keeps the old text, so the whole view stays old"
+        );
+        assert_eq!(
+            after, before,
+            "the painted view does not mix old and new rows: {after:?}"
+        );
+    }
+
     #[test]
     fn frozen_rows_are_recolored_for_a_new_theme() {
         let data = b"alpha\nbeta\n".to_vec();
