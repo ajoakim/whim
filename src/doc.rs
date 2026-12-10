@@ -2019,6 +2019,18 @@ impl Doc {
         if msg.generation() != active_gen {
             return None;
         }
+        // The text was decoded with the codec the copy started under. A re-interpret
+        // since then makes it the wrong text, so it must not reach the clipboard.
+        if self
+            .copy_job
+            .as_ref()
+            .is_some_and(|job| job.encoding != self.encoding)
+        {
+            self.copy_job = None;
+            return Some(Err(
+                "Encoding changed during Copy; nothing was copied".to_owned()
+            ));
+        }
         match msg {
             CopyMsg::Progress { .. } => None,
             CopyMsg::Done { text, .. } => {
@@ -2138,6 +2150,19 @@ impl Doc {
                 if self.read_only {
                     self.finish_replace_job();
                     return Some(Err("Read-only; Replace All was discarded".to_owned()));
+                }
+                // The matches were found with the codec the planner started under,
+                // and a re-interpret keeps the buffer version, so only the codec
+                // can tell that every offset now means different text.
+                if self
+                    .replace_job
+                    .as_ref()
+                    .is_some_and(|job| job.encoding != self.encoding)
+                {
+                    self.finish_replace_job();
+                    return Some(Err(
+                        "Encoding changed during Replace All; results discarded".to_owned(),
+                    ));
                 }
                 let start_version = self.replace_start_version.take();
                 self.finish_replace_job();
@@ -2343,6 +2368,99 @@ mod tests {
         });
         assert!(doc.index.is_complete(), "the rule on screen installs");
         assert_eq!(doc.index.total_lines(), (1, Exactness::Exact));
+    }
+
+    #[test]
+    fn a_copy_started_before_a_reinterpret_cannot_reach_the_clipboard() {
+        use crate::copy::{CopyKind, CopyMsg, spawn_copy};
+
+        let dir = TempDir::new();
+        let path = dir.file("cafe.txt", "caf\u{e9} au lait\n".as_bytes());
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 2, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf8);
+
+        let len = doc.buffer.len();
+        doc.copy_job = Some(spawn_copy(
+            1,
+            Box::new(doc.buffer.snapshot()),
+            0..len,
+            CopyKind::Text,
+            Box::new(|| {}),
+            Encoding::Utf8,
+        ));
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+
+        // The worker sends text decoded by UTF-8, the codec the copy started with.
+        let msg = loop {
+            let received = doc
+                .copy_job
+                .as_ref()
+                .map(|job| job.rx.recv_timeout(Duration::from_secs(5)));
+            match received {
+                Some(Ok(CopyMsg::Progress { .. })) => continue,
+                Some(Ok(msg)) => break msg,
+                Some(Err(error)) => panic!("copy worker stopped: {error}"),
+                None => panic!("the copy job is gone"),
+            }
+        };
+        assert!(
+            matches!(doc.handle_copy_msg(msg), Some(Err(_))),
+            "text from the old codec must not reach the clipboard"
+        );
+        assert!(doc.copy_job.is_none(), "the copy is dropped");
+    }
+
+    #[test]
+    fn a_replace_plan_started_before_a_reinterpret_is_discarded() {
+        use crate::replace::ReplaceMsg;
+
+        let dir = TempDir::new();
+        let path = dir.file("r.txt", "caf\u{e9}\n".as_bytes());
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 3, Box::new(|| {}));
+        let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
+        let version = doc.buffer.version();
+        let query = CompiledQuery::new(
+            "caf\u{e9}",
+            crate::search::SearchOptions {
+                case_sensitive: true,
+                whole_word: false,
+                regex: false,
+            },
+        )
+        .unwrap();
+        doc.start_replace_all(query, "tea".to_owned(), Box::new(|| {}))
+            .unwrap();
+
+        // A re-interpret normally drops the planner. Keep this one, as a stale job
+        // that a future change could leave attached, and deliver its plan anyway.
+        let job = doc.replace_job.take().expect("planner");
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        doc.replace_job = Some(job);
+        doc.replace_start_version = Some(version);
+
+        let msg = loop {
+            let received = doc
+                .replace_job
+                .as_ref()
+                .map(|job| job.rx.recv_timeout(Duration::from_secs(5)));
+            match received {
+                Some(Ok(ReplaceMsg::Progress { .. })) => continue,
+                Some(Ok(msg)) => break msg,
+                Some(Err(error)) => panic!("planner stopped: {error}"),
+                None => panic!("the planner is gone"),
+            }
+        };
+        let outcome = doc.handle_replace_msg(msg);
+        assert!(
+            matches!(&outcome, Some(Err(message)) if message.contains("Encoding changed")),
+            "the plan from the old codec must be refused"
+        );
+        assert_eq!(
+            read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap(),
+            before,
+            "no bytes change"
+        );
+        assert!(doc.replace_job.is_none());
     }
 
     #[test]

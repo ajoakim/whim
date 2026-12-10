@@ -107,6 +107,9 @@ impl CopyMsg {
 
 pub struct CopyJob {
     pub generation: u64,
+    /// Codec the copied text is decoded with. The receiver drops the text when
+    /// the document no longer shows this codec.
+    pub encoding: Encoding,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<CopyMsg>,
     pub started: Instant,
@@ -319,6 +322,7 @@ pub fn spawn_copy(
 
     CopyJob {
         generation,
+        encoding,
         cancel,
         rx,
         started,
