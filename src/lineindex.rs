@@ -61,20 +61,26 @@ pub enum Exactness {
 pub enum IndexMsg {
     Batch {
         generation: u64,
+        /// The rule that counted these lines; the receiver rejects a message
+        /// whose rule no longer matches its decode.
+        scan: NewlineScan,
         cum_tail: Vec<u64>,
         covered: u64,
     },
     Done {
         generation: u64,
+        scan: NewlineScan,
         total_newlines: u64,
         cr_total: u64,
     },
     Failed {
         generation: u64,
+        scan: NewlineScan,
         error: String,
     },
     Cancelled {
         generation: u64,
+        scan: NewlineScan,
     },
 }
 
@@ -84,7 +90,17 @@ impl IndexMsg {
             Self::Batch { generation, .. }
             | Self::Done { generation, .. }
             | Self::Failed { generation, .. }
-            | Self::Cancelled { generation } => generation,
+            | Self::Cancelled { generation, .. } => generation,
+        }
+    }
+
+    /// The newline rule this message was counted with.
+    pub fn scan(&self) -> NewlineScan {
+        match *self {
+            Self::Batch { scan, .. }
+            | Self::Done { scan, .. }
+            | Self::Failed { scan, .. }
+            | Self::Cancelled { scan, .. } => scan,
         }
     }
 }
@@ -508,6 +524,7 @@ pub fn spawn_indexer(
             if tx
                 .send(IndexMsg::Done {
                     generation,
+                    scan,
                     total_newlines: 0,
                     cr_total: 0,
                 })
@@ -532,14 +549,14 @@ pub fn spawn_indexer(
 
         while pos < len {
             if cancel_w.load(Ordering::Relaxed) {
-                send_cancelled(&tx, generation, &notify);
+                send_cancelled(&tx, generation, scan, &notify);
                 return;
             }
 
             // Yield to the foreground while the user is active. A single scan
             // read is allowed to finish, then the next read waits for quiet.
             if wait_for_quiet(&cancel_w, &activity_w, &mut seen_activity, &mut quiet_until) {
-                send_cancelled(&tx, generation, &notify);
+                send_cancelled(&tx, generation, scan, &notify);
                 return;
             }
 
@@ -548,6 +565,7 @@ pub fn spawn_indexer(
                 if tx
                     .send(IndexMsg::Failed {
                         generation,
+                        scan,
                         error: e.to_string(),
                     })
                     .is_ok()
@@ -586,6 +604,7 @@ pub fn spawn_indexer(
                 if tx
                     .send(IndexMsg::Batch {
                         generation,
+                        scan,
                         cum_tail,
                         covered,
                     })
@@ -602,6 +621,7 @@ pub fn spawn_indexer(
             if tx
                 .send(IndexMsg::Batch {
                     generation,
+                    scan,
                     cum_tail: pending,
                     covered,
                 })
@@ -614,6 +634,7 @@ pub fn spawn_indexer(
         if tx
             .send(IndexMsg::Done {
                 generation,
+                scan,
                 total_newlines: total_nl,
                 cr_total,
             })
@@ -632,8 +653,13 @@ pub fn spawn_indexer(
     }
 }
 
-fn send_cancelled(tx: &mpsc::Sender<IndexMsg>, generation: u64, notify: &(dyn Fn() + Send)) {
-    if tx.send(IndexMsg::Cancelled { generation }).is_ok() {
+fn send_cancelled(
+    tx: &mpsc::Sender<IndexMsg>,
+    generation: u64,
+    scan: NewlineScan,
+    notify: &(dyn Fn() + Send),
+) {
+    if tx.send(IndexMsg::Cancelled { generation, scan }).is_ok() {
         notify();
     }
 }
@@ -884,6 +910,7 @@ mod tests {
         let c2 = c1 + memchr::memchr_iter(b'\n', &data[65_536..131_072]).count() as u64;
         idx.apply(&IndexMsg::Batch {
             generation: 1,
+            scan: NewlineScan::Bytes,
             cum_tail: vec![c1, c2],
             covered: 131_072,
         });
@@ -915,6 +942,7 @@ mod tests {
         let c1 = memchr::memchr_iter(b'\n', &data[..65_536]).count() as u64;
         idx.apply(&IndexMsg::Batch {
             generation: 1,
+            scan: NewlineScan::Bytes,
             cum_tail: vec![c1],
             covered: 65_536,
         });

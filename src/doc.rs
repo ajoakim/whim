@@ -1971,10 +1971,15 @@ impl Doc {
         self.generation = generation;
     }
 
-    /// Processes an [`IndexMsg`], ignoring messages from stale generations.
+    /// Processes an [`IndexMsg`], ignoring messages from stale generations and
+    /// from a newline rule that no longer matches the codec on screen.
     /// Returns `Some(err_msg)` if indexing failed.
     pub fn handle_index_msg(&mut self, msg: IndexMsg) -> Option<String> {
-        if msg.generation() != self.generation {
+        // A job that outlived a re-interpret keeps the old rule and the same
+        // generation, so its counts are only safe to drop.
+        if msg.generation() != self.generation
+            || msg.scan() != NewlineScan::for_encoding(self.encoding)
+        {
             return None;
         }
         let mut failed = None;
@@ -2286,6 +2291,7 @@ mod tests {
         let mut doc = Doc::new(opened, 5, Box::new(|| {}));
         doc.handle_index_msg(IndexMsg::Done {
             generation: 4,
+            scan: NewlineScan::Bytes,
             total_newlines: 99,
             cr_total: 0,
         });
@@ -2293,11 +2299,50 @@ mod tests {
 
         doc.handle_index_msg(IndexMsg::Done {
             generation: 5,
+            scan: NewlineScan::Bytes,
             total_newlines: 2,
             cr_total: 0,
         });
         assert!(doc.index.is_complete());
         assert!(doc.index_job.is_none());
+    }
+
+    #[test]
+    fn a_stale_scan_rule_cannot_install_line_counts() {
+        // A job that started before a re-interpret keeps the old newline rule, and
+        // its generation still matches. Its counts must not install anyway.
+        let dir = TempDir::new();
+        let path = dir.file("lines.txt", b"a,b\r\nc,d\r\n");
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 4, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf8);
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+
+        // The bytes hold two LF bytes, so the byte rule says 3 lines. Under UTF-16
+        // LE neither pair is U+000A, so the codec on screen says 1 line.
+        doc.handle_index_msg(IndexMsg::Done {
+            generation: 4,
+            scan: NewlineScan::Bytes,
+            total_newlines: 2,
+            cr_total: 2,
+        });
+        assert!(
+            !doc.index.is_complete(),
+            "a message from the old rule must not install"
+        );
+        assert_ne!(
+            doc.index.total_lines().0,
+            3,
+            "the old rule counted two newlines"
+        );
+
+        doc.handle_index_msg(IndexMsg::Done {
+            generation: 4,
+            scan: NewlineScan::Aligned2 { phase: 0 },
+            total_newlines: 0,
+            cr_total: 0,
+        });
+        assert!(doc.index.is_complete(), "the rule on screen installs");
+        assert_eq!(doc.index.total_lines(), (1, Exactness::Exact));
     }
 
     #[test]
@@ -2356,6 +2401,7 @@ mod tests {
         // Finish the index without waiting for the worker thread.
         doc.handle_index_msg(IndexMsg::Done {
             generation: 1,
+            scan: NewlineScan::Bytes,
             total_newlines: 2,
             cr_total: 0,
         });
