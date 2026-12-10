@@ -145,10 +145,14 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$app" \
             "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
           test -s "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
+      # Only the archives: the staging folders under `dist/` must not reach the
+      # draft job, or the checksums and the upload would pick up directories.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.name }}
-          path: dist/*
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
           if-no-files-found: error
 
   draft:
@@ -172,6 +176,11 @@ jobs:
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           find dist -maxdepth 1 -type f -printf '%f\n' | sort
+          if find dist -mindepth 1 -maxdepth 1 -type d | grep -q .; then
+            echo "a directory reached dist/: only archives are allowed" >&2
+            find dist -mindepth 1 -maxdepth 1 -type d >&2
+            exit 1
+          fi
           assets=(
             "whim-${tag}-windows-x64.zip"
             "whim-${tag}-windows-arm64.zip"
@@ -183,7 +192,8 @@ jobs:
           for asset in "${assets[@]}"; do
             test -f "dist/$asset" || { echo "missing dist/$asset" >&2; exit 1; }
           done
-          (cd dist && sha256sum ./* > SHA256SUMS)
+          (cd dist && sha256sum ./*.zip ./*.tar.gz > SHA256SUMS)
+          test "$(wc -l < dist/SHA256SUMS)" -eq 6
           test -s dist/SHA256SUMS
       - name: Create draft release
         shell: bash
