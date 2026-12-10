@@ -232,7 +232,9 @@ jobs:
           (cd dist && sha256sum ./*.zip ./*.tar.gz > SHA256SUMS)
           test "$(wc -l < dist/SHA256SUMS)" -eq 6
           test -s dist/SHA256SUMS
-      - name: Create draft release
+      # A re-run must refresh the existing draft, not stop with "release
+      # already exists". A published release is never touched.
+      - name: Create or update draft release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -244,10 +246,21 @@ jobs:
             echo "missing release notes for ${tag}: $notes" >&2
             exit 1
           fi
-          gh release create "$tag" \
-            --draft \
-            --title "Whim $tag" \
-            --notes-file "$notes" \
-            dist/*
+          if gh release view "$tag" >/dev/null 2>&1; then
+            if [ "$(gh release view "$tag" --json isDraft -q .isDraft)" != "true" ]; then
+              echo "release $tag is published; not overwriting it" >&2
+              exit 1
+            fi
+            echo "updating the existing draft release $tag"
+            gh release edit "$tag" --draft --title "Whim $tag" --notes-file "$notes"
+            gh release upload "$tag" dist/* --clobber
+          else
+            echo "creating the draft release $tag"
+            gh release create "$tag" \
+              --draft \
+              --title "Whim $tag" \
+              --notes-file "$notes" \
+              dist/*
+          fi
           test "$(gh release view "$tag" --json isDraft -q .isDraft)" = "true"
           gh release view "$tag" --json assets -q '.assets[].name' | sort
