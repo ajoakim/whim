@@ -107,9 +107,10 @@ pub fn open_blocking_with(path: &Path, options: OpenOptions) -> Result<Opened, O
         name: name.clone(),
         reason: e.to_string(),
     })?;
-    let binary = looks_binary(&head);
     let (mut encoding, mut encoding_source, has_bom) =
         encoding::detect_with_default(&head, options.default_encoding);
+    // A UTF-16 head is full of NUL bytes but is text, not a binary file.
+    let binary = looks_binary(&head) && !encoding.is_utf16();
     let needs_body_sample = len > head.len() as u64
         && (encoding_source == EncodingSource::Default
             || (encoding_source == EncodingSource::Utf8Validated && head.is_ascii()));
@@ -327,6 +328,22 @@ mod tests {
         let mut late_nul = vec![b'a'; 9_001];
         late_nul[9_000] = 0;
         assert!(!looks_binary(&late_nul));
+    }
+
+    #[test]
+    fn bomless_utf16_file_is_text_not_binary() {
+        let dir = TempDir::new();
+        let bytes: Vec<u8> = "name,city\r\ncaf\u{e9},M\u{fc}nchen\r\n"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let path = dir.file("bomless.csv", &bytes);
+        let opened = open_blocking(&path).unwrap();
+        assert_eq!(opened.encoding, Encoding::Utf16Le);
+        assert_eq!(opened.encoding_source, EncodingSource::Detected);
+        assert!(!opened.has_bom);
+        assert_eq!(opened.eol, EolKind::Crlf);
+        assert!(!opened.binary, "UTF-16 has NUL bytes but is text");
     }
 
     #[test]

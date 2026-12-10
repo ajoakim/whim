@@ -1,8 +1,9 @@
 //! Encoding abstraction over `encoding_rs` (ENC-01, ENC-02, ENC-04, ENC-05).
 //!
 //! [`Encoding`] names the codecs Whim displays and converts between; detection
-//! (BOM -> strict UTF-8 -> `chardetng`) and the chunked decode/convert helpers
-//! live in this module so every view and worker shares one codec definition.
+//! (BOM -> NUL-pattern UTF-16 -> strict UTF-8 -> `chardetng`) and the chunked
+//! decode/convert helpers live in this module so every view and worker shares
+//! one codec definition.
 //!
 //! Conversion streams ([`ConvertStream`]) carry decoder/encoder state across
 //! chunk boundaries, so converting a multi-gigabyte file never loads it: the
@@ -189,9 +190,10 @@ pub enum EncodingSource {
 /// Detects the encoding of `head` (the first ~64 KiB of a file):
 ///
 /// 1. BOM first: UTF-8 `EF BB BF`, UTF-16 LE `FF FE` (not `FF FE BF`), UTF-16 BE `FE FF`.
-/// 2. Strict UTF-8 validation (an incomplete *trailing* sequence still counts as UTF-8).
-/// 3. `chardetng` over the head, mapped onto [`Encoding`].
-/// 4. No signal: Latin-1, which never fails to decode.
+/// 2. BOM-less UTF-16 from the NUL pattern (see [`detect_utf16_by_nul_pattern`]).
+/// 3. Strict UTF-8 validation (an incomplete *trailing* sequence still counts as UTF-8).
+/// 4. `chardetng` over the head, mapped onto [`Encoding`].
+/// 5. No signal: Latin-1, which never fails to decode.
 ///
 /// Returns `(encoding, source, has_bom)`.
 pub fn detect(head: &[u8]) -> (Encoding, EncodingSource, bool) {
@@ -228,7 +230,15 @@ pub fn detect_with_default(
         );
     }
 
-    // 2. Strict UTF-8 (an incomplete trailing sequence is still UTF-8:
+    // 2. BOM-less UTF-16. An ASCII-heavy UTF-16 head either passes strict
+    // UTF-8 (NUL is valid ASCII) or fails on its first non-ASCII code unit, so
+    // this check must run before both. `chardetng` cannot find UTF-16 without
+    // a BOM.
+    if let Some(enc) = detect_utf16_by_nul_pattern(head) {
+        return (enc, EncodingSource::Detected, false);
+    }
+
+    // 3. Strict UTF-8 (an incomplete trailing sequence is still UTF-8:
     // `error_len() == None` means the input ends mid-character).
     match std::str::from_utf8(head) {
         Ok(_) => return (Encoding::Utf8, EncodingSource::Utf8Validated, false),
@@ -238,7 +248,7 @@ pub fn detect_with_default(
         Err(_) => {}
     }
 
-    // 3. chardetng over the head.
+    // 4. chardetng over the head.
     let mut detector = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     detector.feed(head, true);
     let guessed = detector.guess(None, chardetng::Utf8Detection::Deny);
@@ -246,13 +256,62 @@ pub fn detect_with_default(
         return (enc, EncodingSource::Detected, false);
     }
 
-    // 4. No signal: the user's configured default, else Latin-1 (which never
+    // 5. No signal: the user's configured default, else Latin-1 (which never
     // fails to decode).
     (
         fallback.unwrap_or(Encoding::Latin1),
         EncodingSource::Default,
         false,
     )
+}
+
+/// Detects BOM-less UTF-16 from the NUL pattern of the first bytes.
+///
+/// ASCII-heavy UTF-16 LE puts a NUL in every odd byte; UTF-16 BE puts it in
+/// every even byte. A candidate needs four code units, one byte parity that is
+/// mostly zero and the other nearly free of zeros, and a decode with no
+/// replacement character and no control character except tab, CR and LF. Those
+/// conditions keep a binary file with scattered NULs from becoming text, and
+/// they reject UTF-32, whose two low bytes are both zero.
+///
+/// Text with many CJK characters has few NULs, so it is not detected here;
+/// the user can still re-interpret it by hand.
+fn detect_utf16_by_nul_pattern(head: &[u8]) -> Option<Encoding> {
+    const MIN_UNITS: usize = 4;
+    /// Percent of code units that must hold a NUL in the codec's byte position.
+    const ZERO_SHARE: usize = 20;
+    /// Percent of code units that may hold a NUL in the other position.
+    const OTHER_SHARE: usize = 5;
+
+    if !head.contains(&0) {
+        return None;
+    }
+    let units = head.len() / 2;
+    if units < MIN_UNITS {
+        return None;
+    }
+    let mut zeros_even = 0usize;
+    let mut zeros_odd = 0usize;
+    for unit in head[..units * 2].as_chunks::<2>().0 {
+        zeros_even += usize::from(unit[0] == 0);
+        zeros_odd += usize::from(unit[1] == 0);
+    }
+    let le = zeros_odd * 100 >= ZERO_SHARE * units && zeros_even * 100 <= OTHER_SHARE * units;
+    let be = zeros_even * 100 >= ZERO_SHARE * units && zeros_odd * 100 <= OTHER_SHARE * units;
+    let candidate = match (le, be) {
+        (true, false) => Encoding::Utf16Le,
+        (false, true) => Encoding::Utf16Be,
+        _ => return None,
+    };
+    let text = decode_bytes(&head[..units * 2], candidate);
+    if text.contains('\u{fffd}')
+        || text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return None;
+    }
+    Some(candidate)
 }
 
 /// Runs chardetng over bounded regions from several parts of a file. The head
@@ -595,6 +654,62 @@ mod tests {
 
         let big5 = encode_with(Encoding::Big5, &"繁體中文測試".repeat(20));
         assert_eq!(detect(&big5).0, Encoding::Big5);
+    }
+
+    #[test]
+    fn detect_bomless_utf16_before_utf8_validation() {
+        // LE with non-ASCII bytes is invalid UTF-8, so it used to fall through
+        // to chardetng and become Latin-1.
+        let le = encode_with(Encoding::Utf16Le, "name,city\r\ncaf\u{e9},M\u{fc}nchen\r\n");
+        assert_eq!(
+            detect(&le),
+            (Encoding::Utf16Le, EncodingSource::Detected, false)
+        );
+        let be = encode_with(Encoding::Utf16Be, "name,city\r\ncaf\u{e9},M\u{fc}nchen\r\n");
+        assert_eq!(
+            detect(&be),
+            (Encoding::Utf16Be, EncodingSource::Detected, false)
+        );
+
+        // ASCII-only UTF-16 is valid UTF-8 (NUL is ASCII), so the NUL pattern
+        // must win before the strict UTF-8 step.
+        let ascii = encode_with(Encoding::Utf16Le, "hello world\n");
+        assert_eq!(
+            detect(&ascii),
+            (Encoding::Utf16Le, EncodingSource::Detected, false)
+        );
+
+        // Plain ASCII has no NUL and stays UTF-8.
+        assert_eq!(
+            detect(b"hello world\n"),
+            (Encoding::Utf8, EncodingSource::Utf8Validated, false)
+        );
+    }
+
+    #[test]
+    fn binary_is_not_mistaken_for_utf16() {
+        // A PNG header plus NULs: neither byte parity is mostly zero.
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0xFF, 0xD8, 0x00, 0x01,
+            0x80, 0x02,
+        ];
+        assert!(!matches!(
+            detect(&png).0,
+            Encoding::Utf16Le | Encoding::Utf16Be
+        ));
+
+        // Parity-aligned NULs, but the decode is all control characters.
+        let control = [0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00];
+        assert!(!matches!(
+            detect(&control).0,
+            Encoding::Utf16Le | Encoding::Utf16Be
+        ));
+
+        // All zeros: both parities are zero, so it is not UTF-16 text.
+        assert!(!matches!(
+            detect(&[0u8; 32]).0,
+            Encoding::Utf16Le | Encoding::Utf16Be
+        ));
     }
 
     #[test]

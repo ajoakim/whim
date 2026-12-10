@@ -33,7 +33,7 @@ edited **without the whole file ever being loaded into memory**.
 | Open and view | CLI path, File > Open (Ctrl/Cmd+O), drag and drop, multi-file tabs; virtualized text and hex views; jump to line/offset; background line indexing; binary-file banner |
 | Editing | Insert/delete/replace anywhere; selection, cut/copy/paste with size caps; bounded undo/redo; IME composition; hex byte overwrite plus hex cut/copy/paste (paste inserts at the caret or replaces the selection) sharing the same undo history |
 | Save and recovery | Atomic rewrite saves, in-place same-length patching, Save As, free-space check, progress/cancel, clean permission errors; an append-only recovery journal with a startup Recover/Discard banner |
-| Encodings | BOM/UTF-8/chardetng detection, status-bar labels, UTF-16 LE/BE and legacy codecs, EOL detection and conversion, invalid-byte display and byte-preserving saves; Convert & Save is available |
+| Encodings | BOM, BOM-less UTF-16 (NUL pattern) and chardetng detection, status-bar labels, UTF-16 LE/BE and legacy codecs, EOL detection and conversion, invalid-byte display and byte-preserving saves; Convert & Save is available |
 | Tables | Read-only CSV/TSV previews, plus Parquet previews in the default build. Parquet is optional (`parquet-all` default; `parquet-snap` for constrained builds); table paging is not implemented |
 | Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
