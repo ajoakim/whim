@@ -4358,6 +4358,89 @@ mod tests {
         assert!(!b.has_bom, "UTF-16LE BOM is not a UTF-8 BOM");
     }
 
+    /// Text painted by the table preview for the current model, taken from a headless
+    /// render of the real widget.
+    fn painted_table_texts(doc: &Doc) -> Vec<String> {
+        fn collect(shape: &eframe::egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                eframe::egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                eframe::egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                let table = doc.table().expect("table model");
+                table::show(ui, table, 44, TableKind::Csv);
+            });
+            frame.textures_delta.clear();
+            texts.clear();
+            for clipped in &frame.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn a_reinterpret_rebuilds_the_csv_table_header_and_rows() {
+        let dir = TempDir::new();
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "id,prénom,漢字\r\n1,é,上\r\n2,ü,下\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = dir.file("data.csv", &bytes);
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert!(doc.showing_table(), "a CSV opens in the table preview");
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert_eq!(doc.table().unwrap().headers, ["id", "prénom", "漢字"]);
+        assert_eq!(doc.table().unwrap().rows[0], ["1", "é", "上"]);
+        let utf16_texts = painted_table_texts(&doc);
+        assert!(
+            utf16_texts.iter().any(|text| text == "prénom"),
+            "UTF-16 header must be painted: {utf16_texts:?}"
+        );
+
+        // Re-interpret the same bytes as UTF-8: the header row and every data row
+        // decode to something else, and the painted grid must follow them.
+        doc.reinterpret(Encoding::Utf8).unwrap();
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert_ne!(doc.table().unwrap().headers, ["id", "prénom", "漢字"]);
+        assert_ne!(doc.table().unwrap().rows[0], ["1", "é", "上"]);
+        let utf8_texts = painted_table_texts(&doc);
+        assert!(
+            !utf8_texts.iter().any(|text| text == "prénom"),
+            "the old header must not stay painted: {utf8_texts:?}"
+        );
+
+        // Back to UTF-16 LE: header and data rows must both come back.
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert_eq!(doc.table().unwrap().headers, ["id", "prénom", "漢字"]);
+        assert_eq!(doc.table().unwrap().rows[0], ["1", "é", "上"]);
+        assert_eq!(doc.table().unwrap().rows[1], ["2", "ü", "下"]);
+        let back_texts = painted_table_texts(&doc);
+        assert!(
+            back_texts.iter().any(|text| text == "prénom")
+                && back_texts.iter().any(|text| text == "上"),
+            "header and data rows must both re-decode: {back_texts:?}"
+        );
+    }
+
     #[test]
     fn reinterpret_refuses_while_save_in_flight() {
         let dir = TempDir::new();
