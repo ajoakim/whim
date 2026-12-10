@@ -11,7 +11,7 @@
 //! replacement text, never to the file size: replacing a 10-byte word in a 20 GB
 //! log stores only the matches.
 
-use crate::encoding::Encoding;
+use crate::encoding::{CodecStamp, Encoding};
 use crate::search::{self, CompiledQuery, ScanConfig, SearchMatch};
 use crate::source::{SourceError, TextSource};
 use crate::undo::UndoEntry;
@@ -125,9 +125,9 @@ impl From<SourceError> for ReplaceError {
 /// without joining the UI thread; no plan is applied by the worker itself.
 pub struct ReplaceJob {
     pub generation: u64,
-    /// Codec the plan's matches are found with. The receiver discards the plan
+    /// Codec the plan's matches are found with. The handler discards the plan
     /// when the document no longer shows this codec.
-    pub encoding: Encoding,
+    pub stamp: CodecStamp,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<ReplaceMsg>,
     handle: JoinHandle<()>,
@@ -418,7 +418,7 @@ pub fn spawn_replace_plan(
 
     ReplaceJob {
         generation,
-        encoding,
+        stamp: CodecStamp::of(encoding),
         cancel,
         rx,
         handle,

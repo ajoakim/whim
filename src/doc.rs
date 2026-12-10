@@ -4,7 +4,7 @@
 //! [`TextView`], and [`HexView`].
 
 use crate::copy::{CopyJob, CopyMsg};
-use crate::encoding::{ConvertTransform, Encoding, EncodingSource, decode_bytes};
+use crate::encoding::{CodecStamp, ConvertTransform, Encoding, EncodingSource, decode_bytes};
 use crate::filesource::{self, FileIdentity, FileSource, ProbeError};
 use crate::goto::{self, GotoTarget};
 use crate::journal::{
@@ -76,14 +76,14 @@ pub struct PendingJump {
 
 struct MarkdownCache {
     version: u64,
-    encoding: Encoding,
+    stamp: CodecStamp,
     len: u64,
     doc: MarkdownDoc,
 }
 
 struct TableCache {
     version: u64,
-    encoding: Encoding,
+    stamp: CodecStamp,
     len: u64,
     identity: Option<FileIdentity>,
     kind: TableKind,
@@ -92,7 +92,7 @@ struct TableCache {
 
 struct TableJob {
     version: u64,
-    encoding: Encoding,
+    stamp: CodecStamp,
     len: u64,
     identity: Option<FileIdentity>,
     kind: TableKind,
@@ -117,7 +117,7 @@ fn spawn_table_job(
         })?;
     Ok(TableJob {
         version,
-        encoding,
+        stamp: CodecStamp::of(encoding),
         len,
         identity,
         kind,
@@ -337,12 +337,7 @@ impl Doc {
         );
         let index_job = if len > 0 {
             opened.source.reopen_for_scan().ok().map(|scan_src| {
-                spawn_indexer(
-                    generation,
-                    Box::new(scan_src),
-                    notify,
-                    NewlineScan::for_encoding(opened.encoding),
-                )
+                spawn_indexer(generation, Box::new(scan_src), notify, opened.encoding)
             })
         } else {
             None
@@ -465,7 +460,7 @@ impl Doc {
         let version = self.buffer.version();
         let len = self.buffer.len();
         if self.markdown_cache.as_ref().is_some_and(|cache| {
-            cache.version == version && cache.encoding == self.encoding && cache.len == len
+            cache.version == version && self.accepts(cache.stamp) && cache.len == len
         }) {
             return Ok(());
         }
@@ -476,7 +471,7 @@ impl Doc {
         let doc = markdown::parse(text, len > markdown::RENDER_CAP as u64);
         self.markdown_cache = Some(MarkdownCache {
             version,
-            encoding: self.encoding,
+            stamp: CodecStamp::of(self.encoding),
             len,
             doc,
         });
@@ -645,7 +640,7 @@ impl Doc {
         let identity = self.accepted_identity;
         if self.table_cache.as_ref().is_some_and(|cache| {
             cache.version == version
-                && cache.encoding == self.encoding
+                && self.accepts(cache.stamp)
                 && cache.len == len
                 && cache.identity == identity
                 && cache.kind == kind
@@ -655,7 +650,7 @@ impl Doc {
         if kind == TableKind::Parquet {
             if self.table_job.as_ref().is_some_and(|job| {
                 job.version == version
-                    && job.encoding == self.encoding
+                    && self.accepts(job.stamp)
                     && job.len == len
                     && job.identity == identity
                     && job.kind == kind
@@ -680,7 +675,7 @@ impl Doc {
                 Err(error) => {
                     self.table_cache = Some(TableCache {
                         version,
-                        encoding: self.encoding,
+                        stamp: CodecStamp::of(self.encoding),
                         len,
                         identity,
                         kind,
@@ -701,7 +696,7 @@ impl Doc {
         let doc = table::parse_csv(&decoded, delimiter, len > table::CSV_PREFIX_BYTES as u64);
         self.table_cache = Some(TableCache {
             version,
-            encoding: self.encoding,
+            stamp: CodecStamp::of(self.encoding),
             len,
             identity,
             kind,
@@ -716,7 +711,9 @@ impl Doc {
 
     /// Codec that built the cached table model, or `None` before the first build.
     pub fn table_codec(&self) -> Option<Encoding> {
-        self.table_cache.as_ref().map(|cache| cache.encoding)
+        self.table_cache
+            .as_ref()
+            .map(|cache| cache.stamp.encoding())
     }
 
     pub fn table_loading(&self) -> bool {
@@ -732,14 +729,14 @@ impl Doc {
         match job.rx.try_recv() {
             Ok(doc) => {
                 if job.version == self.buffer.version()
-                    && job.encoding == self.encoding
+                    && self.accepts(job.stamp)
                     && job.len == self.buffer.len()
                     && job.identity == self.accepted_identity
                     && job.kind == self.table_kind().unwrap_or(job.kind)
                 {
                     self.table_cache = Some(TableCache {
                         version: job.version,
-                        encoding: job.encoding,
+                        stamp: job.stamp,
                         len: job.len,
                         identity: job.identity,
                         kind: job.kind,
@@ -755,7 +752,7 @@ impl Doc {
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.table_cache = Some(TableCache {
                     version: job.version,
-                    encoding: job.encoding,
+                    stamp: job.stamp,
                     len: job.len,
                     identity: job.identity,
                     kind: job.kind,
@@ -1474,9 +1471,9 @@ impl Doc {
         let head = read_clamped(&self.buffer, 0, open::HEAD_BYTES).unwrap_or_default();
         self.index = LineIndex::new(len, &head, scan);
         self.index_job = if len > 0 {
-            arc.reopen_for_scan()
-                .ok()
-                .map(|scan_src| spawn_indexer(self.generation, Box::new(scan_src), notify, scan))
+            arc.reopen_for_scan().ok().map(|scan_src| {
+                spawn_indexer(self.generation, Box::new(scan_src), notify, self.encoding)
+            })
         } else {
             None
         };
@@ -1753,7 +1750,7 @@ impl Doc {
                 self.generation,
                 Box::new(self.buffer.snapshot()),
                 notify,
-                scan,
+                to,
             ))
         } else {
             None
@@ -1784,7 +1781,7 @@ impl Doc {
             self.file_source
                 .as_ref()
                 .and_then(|fs| fs.reopen_for_scan().ok())
-                .map(|scan_src| spawn_indexer(self.generation, Box::new(scan_src), notify, scan))
+                .map(|scan_src| spawn_indexer(self.generation, Box::new(scan_src), notify, pc.to))
         } else {
             None
         };
@@ -1929,12 +1926,7 @@ impl Doc {
         );
         self.index_job = if opened.len > 0 {
             file_arc.reopen_for_scan().ok().map(|scan_src| {
-                spawn_indexer(
-                    generation,
-                    Box::new(scan_src),
-                    notify,
-                    NewlineScan::for_encoding(opened.encoding),
-                )
+                spawn_indexer(generation, Box::new(scan_src), notify, opened.encoding)
             })
         } else {
             None
@@ -1971,15 +1963,21 @@ impl Doc {
         self.generation = generation;
     }
 
+    /// The one stale-result rule: a worker records the codec the document had
+    /// when it started ([`CodecStamp`]), and its result is installed only while
+    /// the document still shows that codec. A re-interpret changes the codec
+    /// without changing the bytes or the buffer version.
+    fn accepts(&self, stamp: CodecStamp) -> bool {
+        stamp.is_current(self.encoding)
+    }
+
     /// Processes an [`IndexMsg`], ignoring messages from stale generations and
-    /// from a newline rule that no longer matches the codec on screen.
+    /// from a job started under another codec.
     /// Returns `Some(err_msg)` if indexing failed.
     pub fn handle_index_msg(&mut self, msg: IndexMsg) -> Option<String> {
-        // A job that outlived a re-interpret keeps the old rule and the same
-        // generation, so its counts are only safe to drop.
-        if msg.generation() != self.generation
-            || msg.scan() != NewlineScan::for_encoding(self.encoding)
-        {
+        // A job that outlived a re-interpret keeps the same generation, so its
+        // counts are only safe to drop.
+        if msg.generation() != self.generation || !self.accepts(msg.stamp()) {
             return None;
         }
         let mut failed = None;
@@ -2024,7 +2022,7 @@ impl Doc {
         if self
             .copy_job
             .as_ref()
-            .is_some_and(|job| job.encoding != self.encoding)
+            .is_some_and(|job| !self.accepts(job.stamp))
         {
             self.copy_job = None;
             return Some(Err(
@@ -2157,7 +2155,7 @@ impl Doc {
                 if self
                     .replace_job
                     .as_ref()
-                    .is_some_and(|job| job.encoding != self.encoding)
+                    .is_some_and(|job| !self.accepts(job.stamp))
                 {
                     self.finish_replace_job();
                     return Some(Err(
@@ -2316,7 +2314,7 @@ mod tests {
         let mut doc = Doc::new(opened, 5, Box::new(|| {}));
         doc.handle_index_msg(IndexMsg::Done {
             generation: 4,
-            scan: NewlineScan::Bytes,
+            stamp: CodecStamp::of(Encoding::Utf8),
             total_newlines: 99,
             cr_total: 0,
         });
@@ -2324,7 +2322,7 @@ mod tests {
 
         doc.handle_index_msg(IndexMsg::Done {
             generation: 5,
-            scan: NewlineScan::Bytes,
+            stamp: CodecStamp::of(Encoding::Utf8),
             total_newlines: 2,
             cr_total: 0,
         });
@@ -2333,8 +2331,8 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_scan_rule_cannot_install_line_counts() {
-        // A job that started before a re-interpret keeps the old newline rule, and
+    fn a_stale_codec_cannot_install_line_counts() {
+        // A job that started before a re-interpret keeps the old codec stamp, and
         // its generation still matches. Its counts must not install anyway.
         let dir = TempDir::new();
         let path = dir.file("lines.txt", b"a,b\r\nc,d\r\n");
@@ -2342,31 +2340,31 @@ mod tests {
         assert_eq!(doc.encoding, Encoding::Utf8);
         doc.reinterpret(Encoding::Utf16Le).unwrap();
 
-        // The bytes hold two LF bytes, so the byte rule says 3 lines. Under UTF-16
+        // The bytes hold two LF bytes, so a UTF-8 stamp says 3 lines. Under UTF-16
         // LE neither pair is U+000A, so the codec on screen says 1 line.
         doc.handle_index_msg(IndexMsg::Done {
             generation: 4,
-            scan: NewlineScan::Bytes,
+            stamp: CodecStamp::of(Encoding::Utf8),
             total_newlines: 2,
             cr_total: 2,
         });
         assert!(
             !doc.index.is_complete(),
-            "a message from the old rule must not install"
+            "a message from the old codec must not install"
         );
         assert_ne!(
             doc.index.total_lines().0,
             3,
-            "the old rule counted two newlines"
+            "the UTF-8 stamp counted two newlines"
         );
 
         doc.handle_index_msg(IndexMsg::Done {
             generation: 4,
-            scan: NewlineScan::Aligned2 { phase: 0 },
+            stamp: CodecStamp::of(Encoding::Utf16Le),
             total_newlines: 0,
             cr_total: 0,
         });
-        assert!(doc.index.is_complete(), "the rule on screen installs");
+        assert!(doc.index.is_complete(), "the codec on screen installs");
         assert_eq!(doc.index.total_lines(), (1, Exactness::Exact));
     }
 
@@ -2519,7 +2517,7 @@ mod tests {
         // Finish the index without waiting for the worker thread.
         doc.handle_index_msg(IndexMsg::Done {
             generation: 1,
-            scan: NewlineScan::Bytes,
+            stamp: CodecStamp::of(Encoding::Utf8),
             total_newlines: 2,
             cr_total: 0,
         });

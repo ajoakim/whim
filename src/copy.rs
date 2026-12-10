@@ -1,6 +1,6 @@
 //! Copy size tiers, hex text formatting, and cancellable copy worker (D-14, Q4, CORE-07).
 
-use crate::encoding::Encoding;
+use crate::encoding::{CodecStamp, Encoding};
 use crate::source::TextSource;
 use std::ops::Range;
 use std::sync::Arc;
@@ -107,9 +107,9 @@ impl CopyMsg {
 
 pub struct CopyJob {
     pub generation: u64,
-    /// Codec the copied text is decoded with. The receiver drops the text when
+    /// Codec the copied text is decoded with. The handler drops the text when
     /// the document no longer shows this codec.
-    pub encoding: Encoding,
+    pub stamp: CodecStamp,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<CopyMsg>,
     pub started: Instant,
@@ -322,7 +322,7 @@ pub fn spawn_copy(
 
     CopyJob {
         generation,
-        encoding,
+        stamp: CodecStamp::of(encoding),
         cancel,
         rx,
         started,

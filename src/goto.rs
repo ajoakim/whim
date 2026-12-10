@@ -208,7 +208,7 @@ mod tests {
             1,
             Box::new(MemSource::new(bytes.to_vec())),
             Box::new(|| {}),
-            crate::lineindex::NewlineScan::Bytes,
+            crate::encoding::Encoding::Utf8,
         );
         while let Ok(m) = job.rx.recv_timeout(Duration::from_secs(5)) {
             let done = matches!(m, IndexMsg::Done { .. });

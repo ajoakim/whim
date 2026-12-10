@@ -5875,7 +5875,7 @@ impl Drop for WhimApp {
 mod tests {
     use super::*;
     use crate::bench::StartupClock;
-    use crate::lineindex::{NewlineScan, spawn_indexer};
+    use crate::lineindex::spawn_indexer;
     use crate::open::open_blocking;
     use crate::source::{SourceError, TextSource};
     use crate::testutil::TempDir;
@@ -6580,7 +6580,7 @@ mod tests {
                 gate: std::sync::Mutex::new(Some(gate_rx)),
             }),
             Box::new(|| {}),
-            NewlineScan::Bytes,
+            Encoding::Utf8,
         );
         app.tabs[0].doc.as_mut().expect("tab doc").index_job = Some(job);
 

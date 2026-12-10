@@ -144,6 +144,31 @@ impl Encoding {
     }
 }
 
+/// The codec a background job was started under.
+///
+/// This is the one stale-result rule: every worker that turns bytes into text
+/// records the stamp of the document it read, and its handler installs the
+/// result only while `Doc::accepts` says the document still shows that codec. A
+/// re-interpret keeps the bytes, the buffer version and the job generation, so
+/// the stamp is the only thing that can tell an old result from a new one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodecStamp(Encoding);
+
+impl CodecStamp {
+    pub fn of(encoding: Encoding) -> Self {
+        Self(encoding)
+    }
+
+    pub fn encoding(self) -> Encoding {
+        self.0
+    }
+
+    /// True when a document that now shows `now` may install the result.
+    pub fn is_current(self, now: Encoding) -> bool {
+        self.0 == now
+    }
+}
+
 /// How confident [`detect`] is in its answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EncodingSource {
