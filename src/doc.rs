@@ -4622,6 +4622,53 @@ mod tests {
     }
 
     #[test]
+    fn a_table_parse_started_before_a_reinterpret_cannot_install_its_rows() {
+        // The Parquet preview parses on a worker. A parse that was still running
+        // when the user changes the codec must not install its old rows after it.
+        let dir = TempDir::new();
+        let path = dir.file("data.parquet", b"");
+        #[cfg(feature = "parquet")]
+        crate::table::write_test_parquet_fixture(&path);
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        assert!(doc.is_parquet(), "the preview parses on a worker");
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert!(doc.table_loading(), "the parse is in flight");
+
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        assert!(
+            !doc.table_loading(),
+            "the re-interpret detaches the parse that was in flight"
+        );
+        assert!(doc.table().is_none(), "and drops the old rows");
+
+        // A parse that outlived the re-interpret still finishes and sends its rows.
+        let stale = spawn_table_job(
+            doc.buffer.version(),
+            Encoding::Utf8,
+            doc.buffer.len(),
+            doc.accepted_identity,
+            TableKind::Parquet,
+            Arc::new(doc.buffer.snapshot()) as Arc<dyn TextSource>,
+            Box::new(|| {}),
+        )
+        .expect("stale parse");
+        doc.table_job = Some(stale);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if doc.poll_table_job() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!doc.table_loading(), "the stale parse finished");
+        assert!(
+            doc.table().is_none(),
+            "the old rows must not install: {:?}",
+            doc.table().map(|table| table.headers.clone())
+        );
+    }
+
+    #[test]
     fn reinterpret_refuses_while_save_in_flight() {
         let dir = TempDir::new();
         let path = dir.file("busy.txt", b"hello\n");
