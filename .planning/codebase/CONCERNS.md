@@ -1,45 +1,35 @@
 # Codebase Concerns
 
-**Analysis date:** 2026-12-07 (Plan 9 truth pass).
+**Analysis date:** 2026-12-10 (truth pass after the re-interpret guard work).
 
-**Current status:** the workspace builds and the test suite passes. `src/search.rs`, `src/replace.rs`, the Markdown renderer, table previews and the vendored Mermaid crate are committed. The remaining gaps are user-facing Phase 6 UI/tail work, syntax highlighting, Phase 8 distribution/integration, and several hardening and verification gaps listed below.
+**Current status:** the workspace builds and the test suite passes. Search, replace, tail mode, syntax highlighting, the Markdown renderer, table previews, the vendored Mermaid crate, single instance, file associations and session restore are committed and wired. The remaining gaps are manual GUI verification, macOS "Open with", a few preferences, and the hardening items listed below.
 
 There is no `memmap2` dependency. Storage is positional `FileSource` reads plus a bounded LRU chunk cache, with a B-tree piece table for edits.
 
 ## Missing or partial features
 
-**Phase 6 — search/replace UI and tail (high):**
-- The streaming search engine (`src/search.rs`) and one-undo replace transaction (`src/replace.rs`, `Doc::apply_replace_plan`) are implemented and tested, but no panel, F3/Shift+F3 navigation, Replace UI or tail mode is wired into `src/app.rs`.
-- Search-match marking (SRCH-06) and find-in-preview behavior are also absent.
-- Files: `src/app.rs`, `src/status.rs`, planned `src/view/searchpanel.rs`, `src/doc.rs` tail state.
-- Impact: 2,639 lines of search/replace engine are unreachable from the window; users cannot find/replace or follow growing logs.
-
-**ENC-02 / encoding preference (high):**
-- Selecting an encoding arms **Convert & Save** only; there is no in-place **Re-interpret as** action. A misdetected file must be rewritten to be read, contrary to the file-safety posture.
-- `Config.default_encoding` is written by the status menu but `open::open_blocking` never reads it, so the saved default has no effect on new opens.
+**Encoding preference (low):**
+- In-place **Re-interpret as** ships next to **Convert & Save**. Re-interpret changes the view only and keeps the file bytes. Convert & Save rewrites the bytes.
+- The configured default encoding is read by the open pipeline (`encoding::detect_with_default`, covered by `opening_tab_uses_configured_default_encoding`).
+- A per-file choice is stored for the exact path (`Config::encoding_override`, bounded at 64 entries) and applied after the open completes. Renaming or moving the file loses the choice.
 - Files: `src/app.rs` (encoding menu), `src/config.rs`, `src/open.rs`, `src/doc.rs`.
-- Impact: downloaded-file misdetection either rewrites the original or requires manual conversion; the preference UI is misleading.
-- Fix: add `Doc::reinterpret(Encoding)` (swap codec/EOL/index alignment/caches without writing bytes), split Re-interpret from Convert & Save, and pass `Config` into the open pipeline as a low-confidence fallback.
+- Diagnostics: View > Show codec marker names the codec of the painted rows in every build, and Help > Copy diagnostics copies codec, size, EOL and the first 32 bytes. `examples/replay.rs` prints the same evidence from a file path.
 
-**Syntax highlighting (medium):**
-- No viewport highlighter, large-file disablement or fenced-code highlighting exists. `src/syntax.rs` is a size probe only, behind a non-default `syntax` feature.
-- The measured probe is 14.60 MiB against the 15 MiB gate, leaving 0.40 MiB for the real Plan 4 integration.
-- Files: `src/syntax.rs`, `src/view/textview.rs`, `src/markdown.rs`.
-- Impact: the editor remains visually flat; Plan 4 must fit a tight budget or curate the syntax set.
+**Preferences (low):**
+- Theme, interface scale and an editor font size (text view only) ship under Settings. There is no recent-files menu (recent paths appear under Settings → Files).
+- Files: `src/app.rs` (Settings), `src/config.rs`, `src/fonts.rs`.
+- Impact: the hex and Markdown views do not follow the font size, and recents need two more clicks.
 
-**Phase 8 — distribution/default-app behavior (high):**
-- No Windows/Linux release artifacts, tags or releases; CI publishes only the macOS arm64 zip.
-- No single-instance forwarding, file associations, recent-files list, session restore, theme/font preferences or macOS Apple Events.
-- Files: `.github/workflows/ci.yml`, `src/main.rs`, planned `src/instance.rs`, `src/config.rs`.
-- Impact: Windows/Linux users must build from source; double-click/open-with and second-launch tab forwarding do not work.
+**macOS integration (high):**
+- Windows and Linux association registration ships (`src/assoc.rs`), and a second launch forwards paths to the running window (`src/instance.rs`).
+- macOS "Open with" does not work: Finder sends files as Apple Events, not argv.
+- Impact: macOS users must drag files onto the window or open them from a terminal.
+- Fix: add an Apple Event or `objc2` delegate hook, test it on a real Mac, and keep it out of the build until the test exists.
 
 ## Known bugs / fragile behavior
 
-**Journal replay applies out-of-range records at EOF:**
-- `Doc::replay_journal` calls the interactive `apply_edit` path, which defensively clamps offsets to the document length. A corrupt journal with `offset + old_len > base_len` can therefore apply at EOF instead of being rejected.
-- Files: `src/doc.rs` (`replay_journal`, `apply_edit`), `src/journal.rs`.
-- Impact: hostile/corrupt recovery data can produce surprising bytes instead of a quarantined session.
-- Fix: validate `offset.checked_add(old_len) <= base_len`, ordering and overflow before replay; reject the whole journal on mismatch and resurface it. Keep the clamp for interactive edits.
+**Journal replay validation (closed):**
+- `journal::validate_journal` rejects overflow and out-of-range `offset`/`old_len`, and `Doc::replay_journal_checked` validates the whole journal before the first edit. A hostile record leaves the buffer, undo and dirty state untouched and the journal is kept for inspection. Interactive `apply_edit` keeps its clamp on purpose.
 
 **"Keep editing" does not ingest appended bytes until Reload:**
 - When a file grows externally and the user chooses Keep editing, the buffer re-bases onto the new identity but bytes appended beyond the old length are not visible until Reload.
@@ -64,7 +54,7 @@ There is no `memmap2` dependency. Storage is positional `FileSource` reads plus 
 - Markdown is now implemented. Raw HTML is inert text, images are alt-text placeholders with no network/file fetch, and only bounded `http(s)`/`mailto` links are clickable; tests cover malicious fixtures. Preserve this posture when adding syntax highlighting or local images.
 
 **Recovery journal parsing/replay:**
-- `journal.rs` bounds path/payload lengths by `JOURNAL_CAP`, tolerates truncated tails, and skips corrupt headers without panicking. The replay offset validation gap above remains the main risk; add a fuzz target and validate before applying.
+- `journal.rs` bounds path/payload lengths by `JOURNAL_CAP`, tolerates truncated tails, and skips corrupt headers without panicking. Replay is validated before the first edit (see above); the `journal` fuzz target exercises the parser, so add replay-order cases when the format changes.
 
 **Predictable sibling temp names during save:**
 - `src/save.rs` uses `.whim-tmp-<pid>-<n>` with `create_new(true)`, refusing existing files/symlinks. Keep `create_new`; consider random suffixes for shared directories.
@@ -77,33 +67,35 @@ There is no `memmap2` dependency. Storage is positional `FileSource` reads plus 
 
 ## Performance / scaling
 
-- Phase 5 measured settled idle footprint at **70.4/72.3 MB**, marginally over the 70 MB budget; peak including startup is ~102 MB. The bare eframe/GL floor dominates. Re-measure at the next phase boundary.
-- Warm startup is **241.9 ms** (second run 259.1 ms), under the 300 ms Phase 1 gate but above the ~200 ms project target.
+- Phase 6 measured settled idle footprint at **70.1 MB**, 0.1 MB over the 70 MB budget; peak including startup is 96.9 MB. The bare eframe/GL floor dominates. Re-measure before packaging.
+- Warm startup is **292.5 ms**, under the 300 ms gate with 7.5 ms of headroom and above the ~200 ms project target.
 - Line-index memory is ~128 KiB per GiB (one `u64` per 64 KiB block); exact offsets are available only for the indexed prefix, with estimates before that.
 - The piece table's add buffer grows with inserted bytes; undo is capped at 64 MiB/1,000 entries. Copy is capped at 16 MiB immediate/256 MiB hard; journal at 64 MiB.
-- Baseline sizes: Linux default **12.59 MiB**, Windows **9.63 MiB**, Linux no-Parquet **9.92 MiB**, syntax probe **14.60 MiB**. The hard gate is 15 MiB.
+- Baseline sizes: Linux default with syntax **14.92 MiB** (85,680 B under the 15 MiB gate), Windows **10.27 MiB** at `opt-level = "s"`, Linux no-Parquet **9.92 MiB**. The hard gate is 15 MiB.
 
 ## Test coverage gaps
 
-- **GUI flows (high):** menus, tab strip, dialogs, drag/drop, shortcuts, encoding dropdowns, recovery banners and the upcoming search panel are not exercised by a headless UI harness; Phase 5 manual UAT was SKIP.
-- **Search/replace/tail UI (high):** engine tests exist, but navigation/replace/tail UI and cross-module integration wait on 06-03…06-06.
-- **Fuzzing (medium):** no `cargo-fuzz` targets for Mermaid, Parquet, config JSON or journal parsing; hostile fixtures are limited to unit cases.
+- **GUI flows (high):** menus, tab strip, dialogs, drag/drop, shortcuts, encoding dropdowns, recovery banners and the search panel are not exercised by a headless UI harness; Phase 5 and Phase 6 manual UAT was SKIP. `docs/uat-checklist.md` lists the manual checks, including the re-interpret case.
+- **Search/replace/tail UI (medium):** engine and panel tests exist, but the interactive paths (F3 wrap, Replace All progress, tail follow chip) are only covered by unit tests around their state, not by a headless window.
+- **Fuzzing (low):** `fuzz/fuzz_targets/{config,journal,mermaid,parquet}.rs` exist with checked-in corpora and run on pull requests and a nightly schedule. Add a target for any new parser.
 - **Save faults/real crash (medium):** see Known bugs; fault injection and a kill/relaunch test are missing.
 - **OS integration (medium):** no tests for single-instance forwarding, associations, Apple Events or Windows handle replacement in a real GUI.
 - **Performance (low):** only a few absolute thresholds, no per-commit first-page/jump/search/scroll baseline.
 
 ## Architecture / maintenance
 
-**Large controller modules:** `src/app.rs` 3,437 lines, `src/doc.rs` 3,812, `src/markdown.rs` 3,573, `src/view/textview.rs` 1,852, `src/search.rs` 1,990, `src/lineindex.rs` 1,197, `src/save.rs` 1,186, `src/piecetable.rs` 1,017, `src/table.rs` 1,052. Extract cohesive submodules only with behavior-preserving tests; the upcoming Phase 6 UI should not make `app.rs` less reviewable.
+**Large controller modules:** `src/app.rs` and the other large modules keep growing. Extract cohesive submodules only with behavior-preserving tests.
+
+**Background results use one codec rule:** every worker result (line index, copy, replace, Parquet) is wrapped in `Stamped<T>` (`src/encoding.rs`). The value is private, so `Doc::accept` is the only reader and a worker cannot hand over a bare result. The table and Markdown caches keep a `CodecStamp` beside the value and go through `Doc::accepts`. If the check is removed, the four guard tests in `src/doc.rs` and `src/lineindex.rs` fail. A new background job must wrap its result and read it through `Doc`. Re-interpret also cancels and clears search results for the tab.
 
 **Vendored Mermaid fork:** `vendor/egui-mermaid` is ~4,153 lines with four production `unwrap`/`expect` sites and no upstream pin, patch file or isolated CI job. Plan 10 owns `UPSTREAM.md`, an isolated job and per-diagram conformance tests. Do not rebase egui without a green app build and conformance suite.
 
 **Hand-written persistence:** `config.rs` (JSON) and `journal.rs` (binary frames) are intentionally dependency-light; keep versioned round-trip/corruption tests and add fuzz seeds before changing formats.
 
-**Planning artifacts now reconciled:** README, REQUIREMENTS, ROADMAP, STATE and the Phase 5/6/7/8 summaries were refreshed on 2026-12-07. The current implementation uses positional reads, not mmap; older phase plans and research documents retain historical wording and are not current design guidance.
+**Planning artifacts now reconciled:** README, ROADMAP, STATE and this file were refreshed on 2026-12-10 to match the shipped encoding interface, fuzz targets and Phase 8 slices. The current implementation uses positional reads, not mmap; older phase plans and research documents retain historical wording and are not current design guidance.
 
 ## Workspace hygiene
 
 - The earlier root `nul` artifact is gone.
 - `package.json`/`package-lock.json` remain as ignored local scratch files; `node_modules` is not part of the build. Do not commit them.
-- The seven icon assets are modified in the working tree from the earlier icon task and are not part of Plan 1/Plan 9.
+- The icon assets are committed; no asset is left modified in the working tree.

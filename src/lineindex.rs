@@ -4,7 +4,7 @@
 //! Inside the indexed prefix `line_of`/`offset_of` are exact; beyond it they estimate
 //! from the average line length seen so far.
 
-use crate::encoding::{CodecStamp, Encoding};
+use crate::encoding::{Encoding, Stamped};
 use crate::source::{EolKind, SourceError, TextSource, read_clamped};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,51 +57,45 @@ pub enum Exactness {
     Estimated,
 }
 
+/// The payload of one line-index message.
+///
+/// A handler can read it only through [`Stamped::into_value_if`] under the
+/// codec the scan started with, so line counts from another codec cannot be
+/// installed by accident.
 #[derive(Debug)]
-pub enum IndexMsg {
-    Batch {
-        generation: u64,
-        /// The codec these lines were counted with. The handler installs the
-        /// counts only while the document still shows it.
-        stamp: CodecStamp,
-        cum_tail: Vec<u64>,
-        covered: u64,
-    },
-    Done {
-        generation: u64,
-        stamp: CodecStamp,
-        total_newlines: u64,
-        cr_total: u64,
-    },
-    Failed {
-        generation: u64,
-        stamp: CodecStamp,
-        error: String,
-    },
-    Cancelled {
-        generation: u64,
-        stamp: CodecStamp,
-    },
+pub enum IndexData {
+    Batch { cum_tail: Vec<u64>, covered: u64 },
+    Done { total_newlines: u64, cr_total: u64 },
+    Failed { error: String },
+    Cancelled,
+}
+
+/// One message from the background indexer.
+///
+/// The payload, including the cancel signal, sits behind a [`Stamped`], so
+/// `Doc::accept` is the only reader. A worker cannot send a bare result.
+#[derive(Debug)]
+pub struct IndexMsg {
+    generation: u64,
+    data: Stamped<IndexData>,
 }
 
 impl IndexMsg {
-    pub fn generation(&self) -> u64 {
-        match *self {
-            Self::Batch { generation, .. }
-            | Self::Done { generation, .. }
-            | Self::Failed { generation, .. }
-            | Self::Cancelled { generation, .. } => generation,
+    pub fn new(generation: u64, encoding: Encoding, data: IndexData) -> Self {
+        Self {
+            generation,
+            data: Stamped::new(encoding, data),
         }
     }
 
-    /// The codec this message was counted with.
-    pub fn stamp(&self) -> CodecStamp {
-        match *self {
-            Self::Batch { stamp, .. }
-            | Self::Done { stamp, .. }
-            | Self::Failed { stamp, .. }
-            | Self::Cancelled { stamp, .. } => stamp,
-        }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Splits off the stamped payload. The value stays unreadable until the
+    /// receiver names the live codec in [`Stamped::into_value_if`].
+    pub fn into_parts(self) -> (u64, Stamped<IndexData>) {
+        (self.generation, self.data)
     }
 }
 
@@ -244,11 +238,9 @@ impl LineIndex {
         self.cum = new_cum;
     }
 
-    pub fn apply(&mut self, msg: &IndexMsg) {
-        match msg {
-            IndexMsg::Batch {
-                cum_tail, covered, ..
-            } => {
+    pub fn apply(&mut self, data: &IndexData) {
+        match data {
+            IndexData::Batch { cum_tail, covered } => {
                 let start_idx = self.offsets.len() as u64;
                 for (i, &c) in cum_tail.iter().enumerate() {
                     self.offsets
@@ -257,20 +249,19 @@ impl LineIndex {
                 }
                 self.covered = (*covered).min(self.len);
             }
-            IndexMsg::Done {
+            IndexData::Done {
                 total_newlines,
                 cr_total,
-                ..
             } => {
                 self.total_newlines = *total_newlines;
                 self.cr_total = *cr_total;
                 self.covered = self.len;
                 self.complete = true;
             }
-            IndexMsg::Cancelled { .. } => {
+            IndexData::Cancelled => {
                 self.cancelled = true;
             }
-            IndexMsg::Failed { .. } => {}
+            IndexData::Failed { .. } => {}
         }
     }
 
@@ -514,7 +505,6 @@ pub fn spawn_indexer(
     // The scan derives from the codec here, so the counting rule and the stamp
     // on every message cannot disagree.
     let scan = NewlineScan::for_encoding(encoding);
-    let stamp = CodecStamp::of(encoding);
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_w = Arc::clone(&cancel);
     let activity = Arc::new(AtomicU64::new(0));
@@ -526,12 +516,14 @@ pub fn spawn_indexer(
         let len = src.len();
         if len == 0 {
             if tx
-                .send(IndexMsg::Done {
+                .send(IndexMsg::new(
                     generation,
-                    stamp,
-                    total_newlines: 0,
-                    cr_total: 0,
-                })
+                    encoding,
+                    IndexData::Done {
+                        total_newlines: 0,
+                        cr_total: 0,
+                    },
+                ))
                 .is_ok()
             {
                 notify();
@@ -553,25 +545,27 @@ pub fn spawn_indexer(
 
         while pos < len {
             if cancel_w.load(Ordering::Relaxed) {
-                send_cancelled(&tx, generation, stamp, &notify);
+                send_cancelled(&tx, generation, encoding, &notify);
                 return;
             }
 
             // Yield to the foreground while the user is active. A single scan
             // read is allowed to finish, then the next read waits for quiet.
             if wait_for_quiet(&cancel_w, &activity_w, &mut seen_activity, &mut quiet_until) {
-                send_cancelled(&tx, generation, stamp, &notify);
+                send_cancelled(&tx, generation, encoding, &notify);
                 return;
             }
 
             let step = (len - pos).min(INDEX_READ as u64) as usize;
             if let Err(e) = src.read_range(pos, &mut buf[..step]) {
                 if tx
-                    .send(IndexMsg::Failed {
+                    .send(IndexMsg::new(
                         generation,
-                        stamp,
-                        error: e.to_string(),
-                    })
+                        encoding,
+                        IndexData::Failed {
+                            error: e.to_string(),
+                        },
+                    ))
                     .is_ok()
                 {
                     notify();
@@ -606,12 +600,11 @@ pub fn spawn_indexer(
             if !pending.is_empty() && last_sent.elapsed() >= BATCH_INTERVAL {
                 let cum_tail = std::mem::take(&mut pending);
                 if tx
-                    .send(IndexMsg::Batch {
+                    .send(IndexMsg::new(
                         generation,
-                        stamp,
-                        cum_tail,
-                        covered,
-                    })
+                        encoding,
+                        IndexData::Batch { cum_tail, covered },
+                    ))
                     .is_err()
                 {
                     return;
@@ -623,12 +616,14 @@ pub fn spawn_indexer(
 
         if !pending.is_empty() {
             if tx
-                .send(IndexMsg::Batch {
+                .send(IndexMsg::new(
                     generation,
-                    stamp,
-                    cum_tail: pending,
-                    covered,
-                })
+                    encoding,
+                    IndexData::Batch {
+                        cum_tail: pending,
+                        covered,
+                    },
+                ))
                 .is_err()
             {
                 return;
@@ -636,12 +631,14 @@ pub fn spawn_indexer(
             notify();
         }
         if tx
-            .send(IndexMsg::Done {
+            .send(IndexMsg::new(
                 generation,
-                stamp,
-                total_newlines: total_nl,
-                cr_total,
-            })
+                encoding,
+                IndexData::Done {
+                    total_newlines: total_nl,
+                    cr_total,
+                },
+            ))
             .is_ok()
         {
             notify();
@@ -660,10 +657,13 @@ pub fn spawn_indexer(
 fn send_cancelled(
     tx: &mpsc::Sender<IndexMsg>,
     generation: u64,
-    stamp: CodecStamp,
+    encoding: Encoding,
     notify: &(dyn Fn() + Send),
 ) {
-    if tx.send(IndexMsg::Cancelled { generation, stamp }).is_ok() {
+    if tx
+        .send(IndexMsg::new(generation, encoding, IndexData::Cancelled))
+        .is_ok()
+    {
         notify();
     }
 }
@@ -840,16 +840,27 @@ mod tests {
         }
     }
 
+    /// Reads a worker message under the codec it carries. Tests only: the app
+    /// reads through `Doc::accept`, under the live document codec.
+    fn msg_data(msg: IndexMsg) -> IndexData {
+        let (_, stamped) = msg.into_parts();
+        let encoding = stamped.stamp().encoding();
+        stamped
+            .into_value_if(encoding)
+            .expect("a message can be read under its own codec")
+    }
+
     fn drain(idx: &mut LineIndex, job: &IndexJob) -> usize {
         let mut msgs = 0;
         loop {
             let msg = job.rx.recv_timeout(Duration::from_secs(10)).unwrap();
             msgs += 1;
+            let data = msg_data(msg);
             let done = matches!(
-                msg,
-                IndexMsg::Done { .. } | IndexMsg::Failed { .. } | IndexMsg::Cancelled { .. }
+                data,
+                IndexData::Done { .. } | IndexData::Failed { .. } | IndexData::Cancelled
             );
-            idx.apply(&msg);
+            idx.apply(&data);
             if done {
                 break;
             }
@@ -912,9 +923,7 @@ mod tests {
 
         let c1 = memchr::memchr_iter(b'\n', &data[..65_536]).count() as u64;
         let c2 = c1 + memchr::memchr_iter(b'\n', &data[65_536..131_072]).count() as u64;
-        idx.apply(&IndexMsg::Batch {
-            generation: 1,
-            stamp: CodecStamp::of(Encoding::Utf8),
+        idx.apply(&IndexData::Batch {
             cum_tail: vec![c1, c2],
             covered: 131_072,
         });
@@ -944,9 +953,7 @@ mod tests {
         let src = MemSource::new(data.clone());
         let mut idx = LineIndex::new(data.len() as u64, &data[..65_536], NewlineScan::Bytes);
         let c1 = memchr::memchr_iter(b'\n', &data[..65_536]).count() as u64;
-        idx.apply(&IndexMsg::Batch {
-            generation: 1,
-            stamp: CodecStamp::of(Encoding::Utf8),
+        idx.apply(&IndexData::Batch {
             cum_tail: vec![c1],
             covered: 65_536,
         });
@@ -1015,11 +1022,13 @@ mod tests {
         let mut saw_cancel = false;
         while t0.elapsed() < Duration::from_secs(2) {
             match job.rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(IndexMsg::Cancelled { .. }) => {
-                    saw_cancel = true;
-                    break;
-                }
-                Ok(_) => continue,
+                Ok(msg) => match msg_data(msg) {
+                    IndexData::Cancelled => {
+                        saw_cancel = true;
+                        break;
+                    }
+                    _ => continue,
+                },
                 Err(_) => break,
             }
         }
@@ -1054,7 +1063,7 @@ mod tests {
 
         loop {
             let msg = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if matches!(msg, IndexMsg::Done { .. }) {
+            if matches!(msg_data(msg), IndexData::Done { .. }) {
                 break;
             }
         }
@@ -1084,7 +1093,7 @@ mod tests {
 
         loop {
             let msg = job.rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            if matches!(msg, IndexMsg::Cancelled { .. }) {
+            if matches!(msg_data(msg), IndexData::Cancelled) {
                 break;
             }
         }
@@ -1151,9 +1160,9 @@ mod tests {
         loop {
             let msg = job.rx.recv_timeout(Duration::from_secs(10)).unwrap();
             total_msgs += 1;
-            match msg {
-                IndexMsg::Batch { .. } => batches += 1,
-                IndexMsg::Done { .. } => {
+            match msg.into_parts().1.into_value_if(Encoding::Utf8) {
+                Some(IndexData::Batch { .. }) => batches += 1,
+                Some(IndexData::Done { .. }) => {
                     dones += 1;
                     break;
                 }
@@ -1185,7 +1194,10 @@ mod tests {
         let job = spawn_indexer(1, Box::new(src), Box::new(|| {}), Encoding::Utf8);
         let mut failed = false;
         while let Ok(msg) = job.rx.recv_timeout(Duration::from_secs(5)) {
-            if matches!(msg, IndexMsg::Failed { .. }) {
+            if matches!(
+                msg.into_parts().1.into_value_if(Encoding::Utf8),
+                Some(IndexData::Failed { .. })
+            ) {
                 failed = true;
                 break;
             }

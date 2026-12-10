@@ -11,7 +11,7 @@
 //! replacement text, never to the file size: replacing a 10-byte word in a 20 GB
 //! log stores only the matches.
 
-use crate::encoding::{CodecStamp, Encoding};
+use crate::encoding::{Encoding, Stamped};
 use crate::search::{self, CompiledQuery, ScanConfig, SearchMatch};
 use crate::source::{SourceError, TextSource};
 use crate::undo::UndoEntry;
@@ -123,11 +123,11 @@ impl From<SourceError> for ReplaceError {
 
 /// Handle to a running replace-plan worker. Dropping it requests cancellation
 /// without joining the UI thread; no plan is applied by the worker itself.
+///
+/// The codec travels inside the `Done` payload ([`Stamped`]), not on the job, so
+/// there is no separate stamp to forget to check.
 pub struct ReplaceJob {
     pub generation: u64,
-    /// Codec the plan's matches are found with. The handler discards the plan
-    /// when the document no longer shows this codec.
-    pub stamp: CodecStamp,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<ReplaceMsg>,
     handle: JoinHandle<()>,
@@ -169,7 +169,10 @@ pub enum ReplaceMsg {
     },
     Done {
         generation: u64,
-        plan: ReplacePlan,
+        /// Found with the codec the planner started under; read it through
+        /// [`Stamped::into_value_if`] so a re-interpret cannot apply offsets that
+        /// now mean different text.
+        plan: Stamped<ReplacePlan>,
     },
     Cancelled {
         generation: u64,
@@ -405,7 +408,10 @@ pub fn spawn_replace_plan(
 
         let message = match result {
             Ok(_) if worker_cancel.load(Ordering::Relaxed) => ReplaceMsg::Cancelled { generation },
-            Ok(plan) => ReplaceMsg::Done { generation, plan },
+            Ok(plan) => ReplaceMsg::Done {
+                generation,
+                plan: Stamped::new(encoding, plan),
+            },
             Err(ReplaceError::Cancelled) => ReplaceMsg::Cancelled { generation },
             Err(error) => ReplaceMsg::Error {
                 generation,
@@ -418,7 +424,6 @@ pub fn spawn_replace_plan(
 
     ReplaceJob {
         generation,
-        stamp: CodecStamp::of(encoding),
         cancel,
         rx,
         handle,

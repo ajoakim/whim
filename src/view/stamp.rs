@@ -1,5 +1,6 @@
-//! Debug-only marker that names the codec of the rows on screen, so a stale
-//! first line can be told from a wrong decode. Compiled out of release builds.
+//! Marker that names the codec of the rows on screen, so a stale first line can
+//! be told from a wrong decode. It compiles into every build but paints only
+//! while View > Show codec marker is on.
 
 use crate::encoding::Encoding;
 use crate::theme;
@@ -46,7 +47,10 @@ pub fn paint_row_codec(
     let pad = vec2(6.0, 3.0);
     let size = galley.size() + pad * 2.0;
     let bg = Rect::from_min_size(
-        pos2(rect.right() - size.x - INSET, rect.bottom() - size.y - INSET),
+        pos2(
+            rect.right() - size.x - INSET,
+            rect.bottom() - size.y - INSET,
+        ),
         size,
     );
     painter.rect_filled(bg, 3.0, egui::Color32::from_black_alpha(190));

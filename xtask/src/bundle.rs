@@ -32,9 +32,19 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
+/// Apple's version keys take up to three period-separated integers, so a
+/// pre-release suffix is not valid there. The full package version goes in
+/// `CFBundleGetInfoString` instead.
+fn plist_versions(version: &str) -> (String, String) {
+    let core = version.split('-').next().unwrap_or(version);
+    (core.to_owned(), format!("{BUNDLE_NAME} {version}"))
+}
+
 /// Renders `Contents/Info.plist` for the given package version.
 pub fn info_plist(version: &str) -> String {
-    let v = xml_escape(version);
+    let (core, full) = plist_versions(version);
+    let v = xml_escape(&core);
+    let full = xml_escape(&full);
     let id = xml_escape(BUNDLE_ID);
     let name = xml_escape(BUNDLE_NAME);
     let exe = xml_escape(EXECUTABLE);
@@ -61,6 +71,8 @@ pub fn info_plist(version: &str) -> String {
 	<string>{v}</string>
 	<key>CFBundleVersion</key>
 	<string>{v}</string>
+	<key>CFBundleGetInfoString</key>
+	<string>{full}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -260,6 +272,21 @@ mod tests {
         assert_eq!(p.matches("<string>0.1.0</string>").count(), 2);
         assert!(p.contains("<key>NSHighResolutionCapable</key>\n\t<true/>"));
         assert!(p.contains("<key>LSMinimumSystemVersion</key>\n\t<string>11.0</string>"));
+    }
+
+    #[test]
+    fn info_plist_keeps_the_prerelease_suffix_out_of_the_version_keys() {
+        let p = info_plist("0.1.0-rc.1");
+        assert_eq!(
+            p.matches("<string>0.1.0</string>").count(),
+            2,
+            "both Apple version keys carry the numeric core"
+        );
+        assert!(
+            p.contains("<key>CFBundleGetInfoString</key>\n\t<string>Whim 0.1.0-rc.1</string>"),
+            "the full version stays visible to the user"
+        );
+        assert!(!p.contains("<string>0.1.0-rc.1</string>"));
     }
 
     #[test]

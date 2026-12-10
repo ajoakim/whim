@@ -89,13 +89,7 @@ fn prev_lf_end(win: &[u8], win_start: u64, before: u64, enc: Encoding) -> Option
 }
 
 /// True when a line terminator ends inside `(from, to]`.
-fn has_break_end(
-    win: &[u8],
-    win_start: u64,
-    from: u64,
-    to: u64,
-    enc: Encoding,
-) -> bool {
+fn has_break_end(win: &[u8], win_start: u64, from: u64, to: u64, enc: Encoding) -> bool {
     let start = rel(win_start, from).unwrap_or(win.len());
     let end = rel(win_start, to).unwrap_or(win.len()).min(win.len());
     if start >= end {
@@ -274,11 +268,7 @@ fn segment_at_cap(
     })
 }
 
-pub fn segment_at(
-    src: &dyn TextSource,
-    start: u64,
-    enc: Encoding,
-) -> Result<Segment, SourceError> {
+pub fn segment_at(src: &dyn TextSource, start: u64, enc: Encoding) -> Result<Segment, SourceError> {
     segment_at_cap(src, start, CAP, enc)
 }
 
@@ -525,7 +515,9 @@ mod tests {
             pos = next_boundary(&src, pos, Encoding::Utf8).unwrap();
         }
         for _ in 0..1_000 {
-            pos = prev_segment_start(&src, pos, Encoding::Utf8).unwrap().unwrap();
+            pos = prev_segment_start(&src, pos, Encoding::Utf8)
+                .unwrap()
+                .unwrap();
         }
         assert_eq!(pos, 0);
         assert!(
@@ -542,7 +534,10 @@ mod tests {
 
         let src = MemSource::new(b"aa\nbb\ncc".to_vec());
         let b = boundaries(&src, CAP, Encoding::Utf8);
-        assert_eq!(last_segment_start(&src, Encoding::Utf8).unwrap(), b[b.len() - 2]);
+        assert_eq!(
+            last_segment_start(&src, Encoding::Utf8).unwrap(),
+            b[b.len() - 2]
+        );
     }
 
     #[test]

@@ -6,10 +6,11 @@
 //! save errors are returned so the UI can report them without failing. Writes
 //! go through a temp file and an atomic rename, and unknown keys are skipped, so
 //! neither a crash mid-write nor a config written by a newer Whim can silently
-//! reset every preference. The JSON shape is tiny (an optional encoding label,
-//! the appearance mode, the interface scale, the session toggle, the new-document
-//! defaults and two Markdown margin numbers), so it is parsed and written by
-//! hand — no serde dependency, keeping the binary footprint lean.
+//! reset every preference. The JSON shape is small (an optional encoding label,
+//! the appearance mode, the interface scale and editor font size, the session
+//! toggle, the new-document defaults, two Markdown margin numbers, recent paths,
+//! last-session tabs and per-file encoding choices), so it is parsed and written
+//! by hand — no serde dependency, keeping the binary footprint lean.
 
 use crate::encoding::Encoding;
 use crate::source::EolKind;
@@ -33,6 +34,12 @@ pub const MIN_UI_SCALE: u32 = 80;
 pub const MAX_UI_SCALE: u32 = 150;
 /// Session restore is bounded so a hostile config cannot cause thousands of opens.
 pub const MAX_SESSION_TABS: usize = 20;
+/// Editor font size is a point size. The bounds keep a hostile config usable.
+pub const DEFAULT_EDITOR_FONT_SIZE: u32 = 13;
+pub const MIN_EDITOR_FONT_SIZE: u32 = 8;
+pub const MAX_EDITOR_FONT_SIZE: u32 = 32;
+/// Per-file encoding choices are a convenience, so they are bounded and pruned.
+pub const MAX_ENCODING_OVERRIDES: usize = 64;
 
 /// One file-backed tab remembered across a clean exit. Paths only: never content.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -40,6 +47,14 @@ pub struct SessionTab {
     pub path: String,
     pub scroll: u64,
     pub caret: u64,
+}
+
+/// A codec the user picked for one path with "Re-interpret as".
+/// Stored as the stable encoding label so the file stays readable by hand.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct EncodingOverride {
+    pub path: String,
+    pub encoding: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +66,8 @@ pub struct Config {
     pub theme: ThemeMode,
     /// Interface scale as a percentage (see [`MIN_UI_SCALE`]).
     pub ui_scale: u32,
+    /// Point size of the editor text (see [`MIN_EDITOR_FONT_SIZE`]).
+    pub editor_font_size: u32,
     /// Wrap long lines in the text view.
     pub word_wrap: bool,
     /// Show the line-number gutter in the text view.
@@ -71,6 +88,8 @@ pub struct Config {
     pub recent_paths: Vec<String>,
     /// Last clean session's file-backed tabs, in tab order.
     pub session_tabs: Vec<SessionTab>,
+    /// Codecs chosen per path, newest first (see [`MAX_ENCODING_OVERRIDES`]).
+    pub encoding_overrides: Vec<EncodingOverride>,
 }
 
 impl Default for Config {
@@ -79,6 +98,7 @@ impl Default for Config {
             default_encoding: None,
             theme: ThemeMode::Dark,
             ui_scale: DEFAULT_UI_SCALE,
+            editor_font_size: DEFAULT_EDITOR_FONT_SIZE,
             word_wrap: true,
             line_numbers: true,
             syntax_highlight: true,
@@ -89,6 +109,7 @@ impl Default for Config {
             markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
             recent_paths: Vec::new(),
             session_tabs: Vec::new(),
+            encoding_overrides: Vec::new(),
         }
     }
 }
@@ -188,10 +209,23 @@ impl Config {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let overrides = self
+            .encoding_overrides
+            .iter()
+            .map(|entry| {
+                format!(
+                    "{{\"path\": {}, \"encoding\": {}}}",
+                    json_escape(&entry.path),
+                    json_escape(&entry.encoding)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"word_wrap\": {},\n  \"line_numbers\": {},\n  \"syntax_highlight\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}]\n}}\n",
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"editor_font_size\": {},\n  \"word_wrap\": {},\n  \"line_numbers\": {},\n  \"syntax_highlight\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}],\n  \"encoding_overrides\": [{}]\n}}\n",
             self.theme.label(),
             self.ui_scale,
+            self.editor_font_size,
             self.word_wrap,
             self.line_numbers,
             self.syntax_highlight,
@@ -201,7 +235,8 @@ impl Config {
             self.markdown_margin_h,
             self.markdown_margin_v,
             recent,
-            session
+            session,
+            overrides
         )
     }
 
@@ -242,6 +277,12 @@ impl Config {
                 "ui_scale" => {
                     let (value, after) = parse_u32(rest)?;
                     config.ui_scale = value.clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+                    rest = after;
+                }
+                "editor_font_size" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.editor_font_size =
+                        value.clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE);
                     rest = after;
                 }
                 "word_wrap" => {
@@ -296,6 +337,15 @@ impl Config {
                     config.session_tabs = values;
                     rest = after;
                 }
+                "encoding_overrides" => {
+                    let (mut values, after) = parse_encoding_overrides(rest)?;
+                    // An empty path cannot be matched to a file, so drop it here
+                    // instead of letting it take a bounded slot.
+                    values.retain(|entry| !entry.path.is_empty());
+                    values.truncate(MAX_ENCODING_OVERRIDES);
+                    config.encoding_overrides = values;
+                    rest = after;
+                }
                 _ => rest = skip_json_value(rest)?,
             }
             rest = rest.trim_start();
@@ -312,6 +362,36 @@ impl Config {
         self.default_encoding
             .as_deref()
             .and_then(Encoding::from_label)
+    }
+
+    /// The codec the user chose for `path`, if one is remembered.
+    /// An unknown stored label maps to `None`, like an unset entry.
+    pub fn encoding_override(&self, path: &Path) -> Option<Encoding> {
+        let text = path.to_str()?;
+        self.encoding_overrides
+            .iter()
+            .find(|entry| entry.path == text)
+            .and_then(|entry| Encoding::from_label(&entry.encoding))
+    }
+
+    /// Remembers the codec chosen for `path`, or forgets it when `encoding` is
+    /// `None`. The entry moves to the front and the list stays bounded.
+    pub fn set_encoding_override(&mut self, path: &Path, encoding: Option<Encoding>) {
+        let Some(text) = path.to_str() else {
+            return;
+        };
+        self.encoding_overrides.retain(|entry| entry.path != text);
+        let Some(encoding) = encoding else {
+            return;
+        };
+        self.encoding_overrides.insert(
+            0,
+            EncodingOverride {
+                path: text.to_owned(),
+                encoding: encoding.label().to_owned(),
+            },
+        );
+        self.encoding_overrides.truncate(MAX_ENCODING_OVERRIDES);
     }
 
     /// Records a successfully opened file, newest first and bounded.
@@ -339,6 +419,9 @@ impl Config {
             .retain(|entry| !entry.path.is_empty() && Path::new(&entry.path).is_file());
         self.recent_paths.truncate(self.recent_limit as usize);
         self.session_tabs.truncate(MAX_SESSION_TABS);
+        self.encoding_overrides
+            .retain(|entry| !entry.path.is_empty() && Path::new(&entry.path).is_file());
+        self.encoding_overrides.truncate(MAX_ENCODING_OVERRIDES);
     }
 }
 
@@ -536,6 +619,52 @@ fn parse_session_array(mut rest: &str) -> Option<(Vec<SessionTab>, &str)> {
                 "caret" => {
                     let (value, after) = parse_u64(rest)?;
                     entry.caret = value;
+                    rest = after;
+                }
+                _ => rest = skip_json_value(rest)?,
+            }
+            rest = rest.trim_start();
+            if let Some(after) = rest.strip_prefix(',') {
+                rest = after.trim_start();
+            } else if !rest.starts_with('}') {
+                return None;
+            }
+        }
+        out.push(entry);
+        rest = rest.trim_start();
+    }
+}
+
+/// Parses the bounded per-file encoding array. Fields may appear in any order
+/// and unknown keys are skipped, so a newer Whim's extra fields are tolerated.
+fn parse_encoding_overrides(mut rest: &str) -> Option<(Vec<EncodingOverride>, &str)> {
+    rest = rest.trim_start().strip_prefix('[')?.trim_start();
+    let mut out = Vec::new();
+    loop {
+        if let Some(after) = rest.strip_prefix(']') {
+            return Some((out, after));
+        }
+        if !out.is_empty() {
+            rest = rest.trim_start().strip_prefix(',')?.trim_start();
+        }
+        rest = rest.strip_prefix('{')?.trim_start();
+        let mut entry = EncodingOverride::default();
+        loop {
+            if let Some(after) = rest.strip_prefix('}') {
+                rest = after;
+                break;
+            }
+            let (key, after) = parse_json_string(rest)?;
+            rest = after.trim_start().strip_prefix(':')?.trim_start();
+            match key.as_str() {
+                "path" => {
+                    let (value, after) = parse_json_string(rest)?;
+                    entry.path = value;
+                    rest = after;
+                }
+                "encoding" => {
+                    let (value, after) = parse_json_string(rest)?;
+                    entry.encoding = value;
                     rest = after;
                 }
                 _ => rest = skip_json_value(rest)?,
@@ -952,5 +1081,132 @@ mod tests {
         assert!(Config::parse("").is_none());
         assert!(Config::parse("{\"default_encoding\":\"unterminated}").is_none());
         assert!(Config::parse("{\"default_encoding\":null,\"markdown_margin_h\":oops}").is_none());
+    }
+
+    #[test]
+    fn editor_font_size_roundtrips_and_clamps() {
+        let cfg = Config {
+            editor_font_size: 20,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+        assert_eq!(Config::default().editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
+
+        let high = Config::parse("{\"editor_font_size\":999}").unwrap();
+        assert_eq!(high.editor_font_size, MAX_EDITOR_FONT_SIZE);
+        let low = Config::parse("{\"editor_font_size\":1}").unwrap();
+        assert_eq!(low.editor_font_size, MIN_EDITOR_FONT_SIZE);
+        assert!(Config::parse("{\"editor_font_size\":7.5}").is_none());
+
+        // A config written before the key existed keeps the shipped size.
+        let old = Config::parse("{\"theme\":\"light\"}").unwrap();
+        assert_eq!(old.editor_font_size, DEFAULT_EDITOR_FONT_SIZE);
+    }
+
+    #[test]
+    fn encoding_override_roundtrips_and_finds_by_path() {
+        let dir = TempDir::new();
+        let a = dir.file("a.csv", b"a");
+        let mut cfg = Config::default();
+        cfg.set_encoding_override(&a, Some(Encoding::Utf16Le));
+        assert_eq!(cfg.encoding_override(&a), Some(Encoding::Utf16Le));
+        assert_eq!(
+            cfg.encoding_override(Path::new("missing.csv")),
+            None,
+            "an unremembered path has no override"
+        );
+
+        cfg.save_to(dir.path()).expect("save test config");
+        let loaded = Config::load_from(dir.path());
+        assert_eq!(loaded.encoding_override(&a), Some(Encoding::Utf16Le));
+        assert_eq!(loaded.encoding_overrides[0].encoding, "UTF-16 LE");
+    }
+
+    #[test]
+    fn setting_an_override_moves_it_to_the_front_and_none_removes_it() {
+        let dir = TempDir::new();
+        let a = dir.file("a.csv", b"a");
+        let b = dir.file("b.csv", b"b");
+        let mut cfg = Config::default();
+        cfg.set_encoding_override(&a, Some(Encoding::Utf16Le));
+        cfg.set_encoding_override(&b, Some(Encoding::ShiftJis));
+        assert_eq!(cfg.encoding_overrides[0].path, b.to_str().unwrap());
+        assert_eq!(cfg.encoding_overrides[1].path, a.to_str().unwrap());
+
+        // Setting the same path again replaces the entry, newest first.
+        cfg.set_encoding_override(&a, Some(Encoding::Utf8));
+        assert_eq!(cfg.encoding_overrides.len(), 2);
+        assert_eq!(cfg.encoding_override(&a), Some(Encoding::Utf8));
+
+        cfg.set_encoding_override(&a, None);
+        assert_eq!(cfg.encoding_override(&a), None);
+        assert_eq!(cfg.encoding_overrides.len(), 1);
+    }
+
+    #[test]
+    fn encoding_overrides_are_bounded_and_pruned() {
+        let dir = TempDir::new();
+        let mut cfg = Config::default();
+        let paths: Vec<PathBuf> = (0..MAX_ENCODING_OVERRIDES + 5)
+            .map(|i| dir.file(&format!("f{i}.txt"), b"x"))
+            .collect();
+        for path in &paths {
+            cfg.set_encoding_override(path, Some(Encoding::Utf8));
+        }
+        assert_eq!(cfg.encoding_overrides.len(), MAX_ENCODING_OVERRIDES);
+        assert_eq!(
+            cfg.encoding_overrides[0].path,
+            paths[MAX_ENCODING_OVERRIDES + 4].to_str().unwrap()
+        );
+        assert_eq!(
+            cfg.encoding_override(&paths[0]),
+            None,
+            "the oldest entry fell off the end"
+        );
+
+        cfg.encoding_overrides.push(EncodingOverride {
+            path: "definitely/missing.csv".to_owned(),
+            encoding: "UTF-8".to_owned(),
+        });
+        cfg.prune_missing();
+        assert!(
+            cfg.encoding_overrides
+                .iter()
+                .all(|entry| Path::new(&entry.path).is_file()),
+            "a vanished file no longer holds a slot"
+        );
+    }
+
+    #[test]
+    fn encoding_overrides_tolerate_old_and_hostile_shapes() {
+        // An old config has no such key: the list starts empty.
+        let old = Config::parse("{\"theme\":\"light\"}").unwrap();
+        assert!(old.encoding_overrides.is_empty());
+
+        // Unknown keys inside an entry are skipped, order does not matter.
+        let parsed = Config::parse(
+            "{\"encoding_overrides\":[{\"encoding\":\"Shift-JIS\",\"future\":true,\"path\":\"a.txt\"}]}",
+        )
+        .expect("newer entry fields parse");
+        assert_eq!(parsed.encoding_overrides.len(), 1);
+        assert_eq!(parsed.encoding_overrides[0].path, "a.txt");
+        assert_eq!(
+            parsed.encoding_override(Path::new("a.txt")),
+            Some(Encoding::ShiftJis)
+        );
+
+        // An empty path is dropped; an unknown label simply matches nothing.
+        let parsed = Config::parse(
+            "{\"encoding_overrides\":[{\"path\":\"\",\"encoding\":\"UTF-8\"},\
+              {\"path\":\"b.txt\",\"encoding\":\"Klingon\"}]}",
+        )
+        .expect("odd entries parse");
+        assert_eq!(parsed.encoding_overrides.len(), 1);
+        assert_eq!(parsed.encoding_override(Path::new("b.txt")), None);
+
+        // Broken JSON still rejects the whole config instead of guessing.
+        assert!(Config::parse("{\"encoding_overrides\":[{\"path\":}]}").is_none());
+        assert!(Config::parse("{\"encoding_overrides\":[1]}").is_none());
+        assert!(Config::parse("{\"encoding_overrides\":\"a.txt\"}").is_none());
     }
 }

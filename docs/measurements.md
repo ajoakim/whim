@@ -250,3 +250,23 @@ Measured on Windows 11 (Ryzen 9 5950X, Intel Arc B580), glow, default features, 
 - `opt-level = "z"` is not smaller than `"s"` here (10.40 versus 10.27 MiB) and its median is over the 300 ms gate, so it is rejected on both counts.
 - Linux was not re-measured in this pass. Docker did not answer on the local machine, and the WSL Ubuntu 22.04 distro has no Rust toolchain or GL development packages; installing them and a Rust toolchain would need more free space on `C:` than the machine has. Scaling the Windows cut to the 15,642,960 B Linux default projects about 13.1 MB (12.5 MiB), roughly 2.5 MiB of headroom, but that is an estimate. The `syntax-size` CI job builds the default feature set on Ubuntu 22.04 and hard-gates it at 15 MiB, so the next CI run records the real number.
 - Runtime was not re-measured. The 2026-12-07 core-promise baseline (first paint 46.66 ms, goto 0.09 ms, 5,764,386 matches/s, scroll p95 1.21 ms) was taken at level 3, and the CI budgets (2000 ms, 100 ms, 1000 matches/s, p95 100 ms) leave one to three orders of magnitude of margin, so the profile change is not expected to approach them.
+
+## Diagnostics and preferences pass (2026-12-10)
+
+Windows 11 (Ryzen 9 5950X, Intel Arc B580), glow, default features, release build, after the encoding diagnostics, per-file encoding memory and editor font size changes. Size is `cargo xtask check-size`; runtime is `cargo xtask measure --runs 5 --idle-secs 3` on a 20 GiB sparse file.
+
+| Metric | Value |
+|--------|-------|
+| Stripped size | 10,778,112 B (10.28 MiB) |
+| Startup median (5 runs) | 277.8 ms |
+| Startup first run | 264.7 ms |
+| In-app startup median | 264.0 ms |
+| Idle working set (settled) | 70.1 MB |
+| Idle peak (incl. startup) | 97.3 MB |
+| Idle private bytes | 67.0 MB |
+| Idle CPU | 0.00 % |
+
+- Size grew by 8,704 B (0.008 MiB) over the 2026-12-09 pass and stays 4.72 MiB under the 15 MiB gate.
+- A first 3-run sample reported a 454.4 ms median. That sample followed the fresh release link, and its in-app median was 273.0 ms, the same as earlier passes, so the gap is process launch and not app work. The 5-run sample is the one recorded here.
+- Idle 70.1 MB is 0.1 MB over the 70 MB target, the same marginal result as Phase 6; peak and private bytes are flat.
+- Linux was not re-measured. The CI `syntax-size` job remains the hard 15 MiB gate there.

@@ -116,6 +116,7 @@ Plans:
 **Goal**: User can work with many files in tabs in any common encoding and line-ending style, and the app stays safe when files change on disk
 **Depends on**: Phase 4
 **Requirements**: ENC-01, ENC-02, ENC-03, ENC-04, ENC-05, ENC-06, OPEN-01, SAVE-06, SAVE-07
+**ENC-02 status (2026-12-10)**: both forms ship. Convert & Save rewrites the file bytes; **Re-interpret as** changes the open view and leaves the bytes alone. The configured default encoding is read by the open pipeline. A per-file encoding choice is not stored, so a reopen detects the file again.
 **Success Criteria** (what must be TRUE):
   1. User sees detected encoding and line-ending style in the status bar, and can switch either, or convert and save in another encoding or EOL style
   2. User can view, index, jump and edit UTF-8, UTF-16 LE/BE and single-byte files of any size, and Shift-JIS, GBK, Big5 and EUC files, with jumps becoming exact once the background index covers the region

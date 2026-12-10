@@ -1,6 +1,6 @@
 //! Copy size tiers, hex text formatting, and cancellable copy worker (D-14, Q4, CORE-07).
 
-use crate::encoding::{CodecStamp, Encoding};
+use crate::encoding::{Encoding, Stamped};
 use crate::source::TextSource;
 use std::ops::Range;
 use std::sync::Arc;
@@ -83,7 +83,10 @@ pub enum CopyMsg {
     },
     Done {
         generation: u64,
-        text: String,
+        /// Decoded with the codec the copy started under; a handler must read it
+        /// through [`Stamped::into_value_if`] so a re-interpret cannot leak text
+        /// from the wrong codec.
+        text: Stamped<String>,
     },
     Failed {
         generation: u64,
@@ -105,11 +108,12 @@ impl CopyMsg {
     }
 }
 
+/// Handle to a running copy worker.
+///
+/// The codec travels inside the `Done` payload ([`Stamped`]), not on the job, so
+/// there is no separate stamp to forget to check.
 pub struct CopyJob {
     pub generation: u64,
-    /// Codec the copied text is decoded with. The handler drops the text when
-    /// the document no longer shows this codec.
-    pub stamp: CodecStamp,
     pub cancel: Arc<AtomicBool>,
     pub rx: Receiver<CopyMsg>,
     pub started: Instant,
@@ -176,7 +180,7 @@ pub fn spawn_copy(
             if tx
                 .send(CopyMsg::Done {
                     generation,
-                    text: String::new(),
+                    text: Stamped::new(encoding, String::new()),
                 })
                 .is_ok()
             {
@@ -250,7 +254,13 @@ pub fn spawn_copy(
                     let (cow, _used, _had_errors) = encoding.encoding_rs().decode(&raw);
                     cow.into_owned()
                 };
-                if tx.send(CopyMsg::Done { generation, text }).is_ok() {
+                if tx
+                    .send(CopyMsg::Done {
+                        generation,
+                        text: Stamped::new(encoding, text),
+                    })
+                    .is_ok()
+                {
                     notify();
                 }
             }
@@ -310,7 +320,7 @@ pub fn spawn_copy(
                 if tx
                     .send(CopyMsg::Done {
                         generation,
-                        text: out,
+                        text: Stamped::new(encoding, out),
                     })
                     .is_ok()
                 {
@@ -322,7 +332,6 @@ pub fn spawn_copy(
 
     CopyJob {
         generation,
-        stamp: CodecStamp::of(encoding),
         cancel,
         rx,
         started,
@@ -429,6 +438,7 @@ mod tests {
             match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                 CopyMsg::Progress { .. } => continue,
                 CopyMsg::Done { text, .. } => {
+                    let text = text.into_value_if(Encoding::Utf8).expect("copy stamp");
                     assert_eq!(text.as_bytes(), data.as_slice());
                     break;
                 }
@@ -450,7 +460,9 @@ mod tests {
             Encoding::Utf8,
         );
         match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            CopyMsg::Done { text, .. } => assert_eq!(text, expected),
+            CopyMsg::Done { text, .. } => {
+                assert_eq!(text.into_value_if(Encoding::Utf8), Some(expected))
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -471,7 +483,12 @@ mod tests {
             Encoding::ShiftJis,
         );
         match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            CopyMsg::Done { text, .. } => assert_eq!(text, sample),
+            CopyMsg::Done { text, .. } => {
+                assert_eq!(
+                    text.into_value_if(Encoding::ShiftJis).as_deref(),
+                    Some(sample)
+                )
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -491,7 +508,9 @@ mod tests {
             Encoding::Utf16Le,
         );
         match job.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            CopyMsg::Done { text, .. } => assert_eq!(text, "日"),
+            CopyMsg::Done { text, .. } => {
+                assert_eq!(text.into_value_if(Encoding::Utf16Le).as_deref(), Some("日"))
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -513,7 +532,7 @@ mod tests {
             match job.rx.recv_timeout(Duration::from_secs(10)).unwrap() {
                 CopyMsg::Progress { .. } => continue,
                 CopyMsg::Done { text, .. } => {
-                    assert_eq!(text, expected);
+                    assert_eq!(text.into_value_if(Encoding::Utf8), Some(expected));
                     break;
                 }
                 other => panic!("unexpected {other:?}"),

@@ -4,14 +4,16 @@
 //! [`TextView`], and [`HexView`].
 
 use crate::copy::{CopyJob, CopyMsg};
-use crate::encoding::{CodecStamp, ConvertTransform, Encoding, EncodingSource, decode_bytes};
+use crate::encoding::{
+    CodecStamp, ConvertTransform, Encoding, EncodingSource, Stamped, decode_bytes,
+};
 use crate::filesource::{self, FileIdentity, FileSource, ProbeError};
 use crate::goto::{self, GotoTarget};
 use crate::journal::{
     JournalRecord, JournalReplayError, RecoveryJournal, recovery_dir, validate_journal,
 };
 use crate::lineindex::{
-    Exactness, IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer,
+    Exactness, IndexData, IndexJob, IndexMsg, LineIndex, NewlineScan, count_newlines, spawn_indexer,
 };
 use crate::markdown::{self, MarkdownDoc};
 use crate::open::{self, Opened};
@@ -96,7 +98,7 @@ struct TableJob {
     len: u64,
     identity: Option<FileIdentity>,
     kind: TableKind,
-    rx: Receiver<TableDoc>,
+    rx: Receiver<Stamped<TableDoc>>,
 }
 
 fn spawn_table_job(
@@ -112,7 +114,7 @@ fn spawn_table_job(
     std::thread::Builder::new()
         .name("whim-parquet-preview".to_owned())
         .spawn(move || {
-            let _ = tx.send(table::parse_parquet_source(source));
+            let _ = tx.send(Stamped::new(encoding, table::parse_parquet_source(source)));
             notify();
         })?;
     Ok(TableJob {
@@ -727,16 +729,17 @@ impl Doc {
             return false;
         };
         match job.rx.try_recv() {
-            Ok(doc) => {
+            Ok(stamped) => {
+                let stamp = stamped.stamp();
                 if job.version == self.buffer.version()
-                    && self.accepts(job.stamp)
                     && job.len == self.buffer.len()
                     && job.identity == self.accepted_identity
                     && job.kind == self.table_kind().unwrap_or(job.kind)
+                    && let Some(doc) = self.accept(stamped)
                 {
                     self.table_cache = Some(TableCache {
                         version: job.version,
-                        stamp: job.stamp,
+                        stamp,
                         len: job.len,
                         identity: job.identity,
                         kind: job.kind,
@@ -1718,6 +1721,7 @@ impl Doc {
         self.convert_target = None;
         self.pending_jump = None;
         self.text_view.invalidate_layout();
+        self.text_view.invalidate_codec();
         // A failed read freezes the view on its last good rows (the app sets
         // `frozen` when `show` reports an error). A re-interpret is a new decode
         // of the same bytes, not a new file, so let the view try again, exactly
@@ -1786,6 +1790,7 @@ impl Doc {
             None
         };
         self.text_view.invalidate_layout();
+        self.text_view.invalidate_codec();
     }
 
     // ---- Crash recovery journal (SAVE-09, D-09..D-12) ----
@@ -1963,10 +1968,16 @@ impl Doc {
         self.generation = generation;
     }
 
-    /// The one stale-result rule: a worker records the codec the document had
-    /// when it started ([`CodecStamp`]), and its result is installed only while
-    /// the document still shows that codec. A re-interpret changes the codec
-    /// without changing the bytes or the buffer version.
+    /// The one stale-result rule for worker results: a worker wraps what it
+    /// produced in [`Stamped`] under the codec it started with, and the value
+    /// can only be read while the document still shows that codec. A re-interpret
+    /// changes the codec without changing the bytes or the buffer version.
+    fn accept<T>(&self, stamped: Stamped<T>) -> Option<T> {
+        stamped.into_value_if(self.encoding)
+    }
+
+    /// The same rule for a value already stored in a cache, which keeps its
+    /// stamp beside it instead of inside a payload.
     fn accepts(&self, stamp: CodecStamp) -> bool {
         stamp.is_current(self.encoding)
     }
@@ -1976,19 +1987,22 @@ impl Doc {
     /// Returns `Some(err_msg)` if indexing failed.
     pub fn handle_index_msg(&mut self, msg: IndexMsg) -> Option<String> {
         // A job that outlived a re-interpret keeps the same generation, so its
-        // counts are only safe to drop.
-        if msg.generation() != self.generation || !self.accepts(msg.stamp()) {
+        // counts are only safe to drop. The payload sits behind its stamp, and
+        // `accept` is the only reader, so the codec check cannot be skipped.
+        let (generation, data) = msg.into_parts();
+        if generation != self.generation {
             return None;
         }
+        let data = self.accept(data)?;
         let mut failed = None;
         let finished = matches!(
-            msg,
-            IndexMsg::Done { .. } | IndexMsg::Failed { .. } | IndexMsg::Cancelled { .. }
+            data,
+            IndexData::Done { .. } | IndexData::Failed { .. } | IndexData::Cancelled
         );
-        if let IndexMsg::Failed { ref error, .. } = msg {
+        if let IndexData::Failed { error } = &data {
             failed = Some(error.clone());
         }
-        self.index.apply(&msg);
+        self.index.apply(&data);
         if finished {
             self.index_job = None;
             // The indexer counts raw `\n`/`\r` bytes; for UTF-16 documents that
@@ -2017,23 +2031,18 @@ impl Doc {
         if msg.generation() != active_gen {
             return None;
         }
-        // The text was decoded with the codec the copy started under. A re-interpret
-        // since then makes it the wrong text, so it must not reach the clipboard.
-        if self
-            .copy_job
-            .as_ref()
-            .is_some_and(|job| !self.accepts(job.stamp))
-        {
-            self.copy_job = None;
-            return Some(Err(
-                "Encoding changed during Copy; nothing was copied".to_owned()
-            ));
-        }
         match msg {
             CopyMsg::Progress { .. } => None,
             CopyMsg::Done { text, .. } => {
                 self.copy_job = None;
-                Some(Ok(text))
+                // The text was decoded with the codec the copy started under. A
+                // re-interpret since then makes it the wrong text, so it must not
+                // reach the clipboard.
+                Some(
+                    self.accept(text).ok_or_else(|| {
+                        "Encoding changed during Copy; nothing was copied".to_owned()
+                    }),
+                )
             }
             CopyMsg::Failed { error, .. } => {
                 self.copy_job = None;
@@ -2152,16 +2161,12 @@ impl Doc {
                 // The matches were found with the codec the planner started under,
                 // and a re-interpret keeps the buffer version, so only the codec
                 // can tell that every offset now means different text.
-                if self
-                    .replace_job
-                    .as_ref()
-                    .is_some_and(|job| !self.accepts(job.stamp))
-                {
+                let Some(plan) = self.accept(plan) else {
                     self.finish_replace_job();
                     return Some(Err(
                         "Encoding changed during Replace All; results discarded".to_owned(),
                     ));
-                }
+                };
                 let start_version = self.replace_start_version.take();
                 self.finish_replace_job();
                 if start_version != Some(self.buffer.version()) {
@@ -2312,20 +2317,24 @@ mod tests {
         let path = dir.file("a.txt", b"one\ntwo\n");
         let opened = open_blocking(&path).unwrap();
         let mut doc = Doc::new(opened, 5, Box::new(|| {}));
-        doc.handle_index_msg(IndexMsg::Done {
-            generation: 4,
-            stamp: CodecStamp::of(Encoding::Utf8),
-            total_newlines: 99,
-            cr_total: 0,
-        });
+        doc.handle_index_msg(IndexMsg::new(
+            4,
+            Encoding::Utf8,
+            IndexData::Done {
+                total_newlines: 99,
+                cr_total: 0,
+            },
+        ));
         assert!(!doc.index.is_complete());
 
-        doc.handle_index_msg(IndexMsg::Done {
-            generation: 5,
-            stamp: CodecStamp::of(Encoding::Utf8),
-            total_newlines: 2,
-            cr_total: 0,
-        });
+        doc.handle_index_msg(IndexMsg::new(
+            5,
+            Encoding::Utf8,
+            IndexData::Done {
+                total_newlines: 2,
+                cr_total: 0,
+            },
+        ));
         assert!(doc.index.is_complete());
         assert!(doc.index_job.is_none());
     }
@@ -2342,12 +2351,14 @@ mod tests {
 
         // The bytes hold two LF bytes, so a UTF-8 stamp says 3 lines. Under UTF-16
         // LE neither pair is U+000A, so the codec on screen says 1 line.
-        doc.handle_index_msg(IndexMsg::Done {
-            generation: 4,
-            stamp: CodecStamp::of(Encoding::Utf8),
-            total_newlines: 2,
-            cr_total: 2,
-        });
+        doc.handle_index_msg(IndexMsg::new(
+            4,
+            Encoding::Utf8,
+            IndexData::Done {
+                total_newlines: 2,
+                cr_total: 2,
+            },
+        ));
         assert!(
             !doc.index.is_complete(),
             "a message from the old codec must not install"
@@ -2358,12 +2369,14 @@ mod tests {
             "the UTF-8 stamp counted two newlines"
         );
 
-        doc.handle_index_msg(IndexMsg::Done {
-            generation: 4,
-            stamp: CodecStamp::of(Encoding::Utf16Le),
-            total_newlines: 0,
-            cr_total: 0,
-        });
+        doc.handle_index_msg(IndexMsg::new(
+            4,
+            Encoding::Utf16Le,
+            IndexData::Done {
+                total_newlines: 0,
+                cr_total: 0,
+            },
+        ));
         assert!(doc.index.is_complete(), "the codec on screen installs");
         assert_eq!(doc.index.total_lines(), (1, Exactness::Exact));
     }
@@ -2515,12 +2528,14 @@ mod tests {
         let opened = open_blocking(&path).unwrap();
         let mut doc = Doc::new(opened, 1, Box::new(|| {}));
         // Finish the index without waiting for the worker thread.
-        doc.handle_index_msg(IndexMsg::Done {
-            generation: 1,
-            stamp: CodecStamp::of(Encoding::Utf8),
-            total_newlines: 2,
-            cr_total: 0,
-        });
+        doc.handle_index_msg(IndexMsg::new(
+            1,
+            Encoding::Utf8,
+            IndexData::Done {
+                total_newlines: 2,
+                cr_total: 0,
+            },
+        ));
 
         doc.sel = Selection::caret(0);
         assert_eq!(doc.caret_position(), (1, Exactness::Exact, 1));
@@ -4105,7 +4120,10 @@ mod tests {
 
         let result = doc.handle_replace_msg(ReplaceMsg::Done {
             generation,
-            plan: replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]),
+            plan: Stamped::new(
+                doc.encoding,
+                replace_plan(vec![(0..3, b"bar"), (4..7, b"bar")]),
+            ),
         });
 
         assert!(matches!(result, Some(Err(ref message)) if message.contains("Read-only")));
@@ -4138,7 +4156,7 @@ mod tests {
         let before = read_clamped(&doc.buffer, 0, doc.len() as usize).unwrap();
         let result = doc.handle_replace_msg(ReplaceMsg::Done {
             generation,
-            plan: replace_plan(vec![(0..3, b"bar")]),
+            plan: Stamped::new(doc.encoding, replace_plan(vec![(0..3, b"bar")])),
         });
         assert!(matches!(result, Some(Err(ref message)) if message.contains("changed")));
         assert_eq!(
@@ -4230,7 +4248,7 @@ mod tests {
         doc.cancel_replace_all();
         let result = doc.handle_replace_msg(ReplaceMsg::Done {
             generation,
-            plan: replace_plan(vec![(0..3, b"bar")]),
+            plan: Stamped::new(doc.encoding, replace_plan(vec![(0..3, b"bar")])),
         });
         assert!(result.is_none());
         assert_eq!(read_clamped(&doc.buffer, 0, 3).unwrap(), b"foo");
@@ -4424,7 +4442,7 @@ mod tests {
         doc.tail = true;
         let result = doc.handle_replace_msg(ReplaceMsg::Done {
             generation,
-            plan: replace_plan(vec![(0..3, b"bar")]),
+            plan: Stamped::new(doc.encoding, replace_plan(vec![(0..3, b"bar")])),
         });
         assert!(matches!(result, Some(Err(ref message)) if message.contains("tail")));
         assert_eq!(read_clamped(&doc.buffer, 0, 3).unwrap(), b"foo");
@@ -4664,6 +4682,31 @@ mod tests {
         // The debug codec marker is not a document row.
         texts.retain(|text| !text.starts_with("codec: "));
         texts
+    }
+
+    #[test]
+    fn a_reinterpret_rebuilds_the_markdown_cache_for_the_new_codec() {
+        // The cache holds decoded text, so a re-interpret must drop it: reusing
+        // the old model would paint the old codec's characters.
+        let dir = TempDir::new();
+        let path = dir.file("notes.md", "# caf\u{e9}\n\nplain\n".as_bytes());
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf8);
+        doc.ensure_markdown().expect("first render");
+        let old = doc.markdown().cloned().expect("cache");
+
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        assert!(doc.markdown().is_none(), "the old model is dropped");
+
+        doc.ensure_markdown().expect("re-render");
+        let bytes = read_clamped(&doc.buffer, 0, markdown::RENDER_CAP).unwrap();
+        let expected = markdown::parse(&decode_bytes(&bytes, Encoding::Utf16Le), false);
+        assert_eq!(
+            doc.markdown(),
+            Some(&expected),
+            "the model is the new decode"
+        );
+        assert_ne!(doc.markdown(), Some(&old), "and not the old decode");
     }
 
     #[test]

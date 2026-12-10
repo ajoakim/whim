@@ -170,6 +170,45 @@ impl CodecStamp {
     }
 }
 
+/// A worker result that carries the codec stamp of the job that made it.
+///
+/// This is the compile-time half of the one stale-result rule. The value is
+/// private, so a handler cannot read it without naming the codec that is
+/// current now: [`Stamped::into_value_if`] returns the value only while that
+/// codec still matches, and `None` when a re-interpret happened in between.
+/// Background workers build it from the codec they were started with, so a new
+/// worker cannot hand a bare result to the document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamped<T> {
+    stamp: CodecStamp,
+    value: T,
+}
+
+impl<T> Stamped<T> {
+    /// Wraps a result with the codec its worker ran under. Crate-only: the
+    /// worker functions are the only place a result and its stamp are joined.
+    pub(crate) fn new(encoding: Encoding, value: T) -> Self {
+        Self {
+            stamp: CodecStamp::of(encoding),
+            value,
+        }
+    }
+
+    /// The codec the result was made with. Safe to read: it reveals no content.
+    pub fn stamp(&self) -> CodecStamp {
+        self.stamp
+    }
+
+    /// The result, only while the document still shows `now`.
+    ///
+    /// A re-interpret keeps the bytes, the buffer version and the job
+    /// generation, so this check is the only thing that can tell an old result
+    /// from a new one.
+    pub fn into_value_if(self, now: Encoding) -> Option<T> {
+        self.stamp.is_current(now).then_some(self.value)
+    }
+}
+
 /// How confident [`detect`] is in its answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EncodingSource {
@@ -727,6 +766,20 @@ mod tests {
         assert_eq!(
             detect(b""),
             (Encoding::Latin1, EncodingSource::Default, false)
+        );
+    }
+
+    #[test]
+    fn a_stamped_result_can_only_be_read_under_its_own_codec() {
+        let stamped = Stamped::new(Encoding::Utf8, "caf\u{e9}");
+        assert_eq!(stamped.stamp().encoding(), Encoding::Utf8);
+        assert_eq!(stamped.into_value_if(Encoding::Utf8), Some("caf\u{e9}"));
+
+        let stale = Stamped::new(Encoding::Utf8, "caf\u{e9}");
+        assert_eq!(
+            stale.into_value_if(Encoding::Utf16Le),
+            None,
+            "a result from another codec cannot be read"
         );
     }
 

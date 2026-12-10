@@ -194,7 +194,7 @@ pub fn hint(hex_mode: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineindex::{IndexMsg, spawn_indexer};
+    use crate::lineindex::spawn_indexer;
     use crate::source::MemSource;
     use std::time::Duration;
 
@@ -211,8 +211,12 @@ mod tests {
             crate::encoding::Encoding::Utf8,
         );
         while let Ok(m) = job.rx.recv_timeout(Duration::from_secs(5)) {
-            let done = matches!(m, IndexMsg::Done { .. });
-            idx.apply(&m);
+            let (_, stamped) = m.into_parts();
+            let Some(data) = stamped.into_value_if(crate::encoding::Encoding::Utf8) else {
+                continue;
+            };
+            let done = matches!(data, crate::lineindex::IndexData::Done { .. });
+            idx.apply(&data);
             if done {
                 break;
             }

@@ -20,7 +20,6 @@ use crate::text::{self, Decoded, decode_segment_with};
 use crate::theme;
 use crate::view::scrollbar::{self, Axis, HBAR_H, VBAR_W};
 use crate::view::snap;
-#[cfg(debug_assertions)]
 use crate::view::stamp;
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Align2, FontId, Galley, Key, Rect, RichText, Sense, Stroke, pos2, vec2};
@@ -375,9 +374,12 @@ pub struct TextView {
     /// Codec of the document shown last frame; the line-break rule depends on it
     /// (UTF-16 lines end with a two-byte code unit).
     enc: Encoding,
-    /// Codec that built `last_good`, named by the debug codec marker.
-    #[cfg(debug_assertions)]
+    /// Codec that built `last_good`, named by the codec marker.
     built_enc: Option<Encoding>,
+    /// Monospace size for text rows (Settings > Editor > Font size).
+    pub font_size: f32,
+    /// Paint the codec marker (View > Show codec marker). Off by default.
+    pub codec_marker: bool,
     language: Option<String>,
     search_marks: Vec<SearchMatch>,
     active_search: Option<usize>,
@@ -418,8 +420,9 @@ impl TextView {
             focus_requested: false,
             visible_rows: 1,
             enc: Encoding::Utf8,
-            #[cfg(debug_assertions)]
             built_enc: None,
+            font_size: theme::MONO_SIZE,
+            codec_marker: false,
             language: None,
             search_marks: Vec::new(),
             active_search: None,
@@ -441,10 +444,7 @@ impl TextView {
         self.cache.clear();
         self.cache_order.clear();
         self.last_good.clear();
-        #[cfg(debug_assertions)]
-        {
-            self.built_enc = None;
-        }
+        self.built_enc = None;
         self.theme_mode = None;
         self.last_good_content_w = 0.0;
         self.deco = highlight::Decorations::default();
@@ -558,6 +558,32 @@ impl TextView {
         self.cache_order.clear();
     }
 
+    /// Drops parser and decoration state after the document codec changes.
+    ///
+    /// Syntax checkpoints are keyed by logical line number, and the decorations
+    /// are byte ranges. Both belong to the old decoding, so a re-interpret must
+    /// not paint them over the new one. `last_good` stays: a frozen view paints
+    /// only that buffer, and clearing it would blank the document.
+    pub fn invalidate_codec(&mut self) {
+        self.reset_syntax();
+        self.deco = highlight::Decorations::default();
+    }
+
+    /// Sets the editor font size and rebuilds the cached rows around it.
+    pub fn set_font_size(&mut self, size: f32) {
+        if (self.font_size - size).abs() < f32::EPSILON {
+            return;
+        }
+        self.font_size = size;
+        self.invalidate_layout();
+        self.invalidate_theme();
+    }
+
+    /// Codec that built the rows on screen; `None` before the first frame.
+    pub fn built_codec(&self) -> Option<Encoding> {
+        self.built_enc
+    }
+
     /// Drops layouts and parser/theme state after an appearance change. Galleys
     /// bake their colors, so keeping them would leave dark syntax colors in a
     /// light editor (or vice versa).
@@ -574,7 +600,7 @@ impl TextView {
     /// the active palette instead of keeping colors from the previous theme.
     fn recolor_frozen(&mut self, ui: &egui::Ui, content_w: f32, mode: theme::ThemeMode) {
         let wrap = self.wrap;
-        let font = FontId::monospace(theme::MONO_SIZE);
+        let font = FontId::monospace(self.font_size);
         let mut built: HashMap<u64, Arc<Galley>> = HashMap::new();
         for row in &mut self.last_good {
             if let Some(galley) = built.get(&row.seg.start) {
@@ -780,7 +806,7 @@ impl TextView {
         }
 
         let decoded = Arc::new(decode_seg_from_source(src, &seg, enc)?);
-        let font = FontId::monospace(theme::MONO_SIZE);
+        let font = FontId::monospace(self.font_size);
         if !decoded.text.is_ascii()
             && let Some(msg) = self.fonts.check(ui.ctx(), &font, &decoded.text)
         {
@@ -1035,7 +1061,7 @@ impl TextView {
         painter.rect_filled(rect, 0.0, theme::dominant());
 
         let ppp = ui.pixels_per_point();
-        let font = FontId::monospace(theme::MONO_SIZE);
+        let font = FontId::monospace(self.font_size);
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
 
         if self.wrap {
@@ -1134,8 +1160,7 @@ impl TextView {
         } else {
             rect.bottom()
         };
-        // The debug marker keeps clear of both scrollbars.
-        #[cfg(debug_assertions)]
+        // The marker keeps clear of both scrollbars.
         let marker_rect = Rect::from_min_max(rect.min, pos2(rect.right() - VBAR_W, vbar_bottom));
         let vtrack = Rect::from_min_max(
             pos2(rect.right() - VBAR_W, rect.top()),
@@ -1178,8 +1203,9 @@ impl TextView {
                 false,
                 ui,
             );
-            #[cfg(debug_assertions)]
-            stamp::paint_row_codec(ui, marker_rect, self.built_enc, cx.encoding, true);
+            if self.codec_marker {
+                stamp::paint_row_codec(ui, marker_rect, self.built_enc, cx.encoding, true);
+            }
             return TextViewOutput {
                 response,
                 error: None,
@@ -1303,10 +1329,7 @@ impl TextView {
 
         if read_err.is_none() {
             self.last_good = built;
-            #[cfg(debug_assertions)]
-            {
-                self.built_enc = Some(cx.encoding);
-            }
+            self.built_enc = Some(cx.encoding);
             self.theme_mode = Some(theme::mode());
             self.last_good_content_w = content_w;
             self.at_bottom = if len == 0 {
@@ -1385,8 +1408,15 @@ impl TextView {
             focused,
             ui,
         );
-        #[cfg(debug_assertions)]
-        stamp::paint_row_codec(ui, marker_rect, self.built_enc, cx.encoding, read_err.is_some());
+        if self.codec_marker {
+            stamp::paint_row_codec(
+                ui,
+                marker_rect,
+                self.built_enc,
+                cx.encoding,
+                read_err.is_some(),
+            );
+        }
         // The scrollbar shows the rows painted whole. The row decoded below the
         // fold only smooths scrolling, so it must not enlarge the thumb.
         if read_err.is_none() {
@@ -1606,7 +1636,7 @@ impl RowLayouter for EguiLayouter<'_> {
         if let Some(hit) = self.view.cache.get(&seg.start) {
             return hit.rows.clone();
         }
-        let font = FontId::monospace(theme::MONO_SIZE);
+        let font = FontId::monospace(self.view.font_size);
         if !decoded.text.is_ascii()
             && let Some(msg) = self.view.fonts.check(self.ui.ctx(), &font, &decoded.text)
         {
@@ -2070,7 +2100,7 @@ fn bracket_visible(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lineindex::{IndexMsg, spawn_indexer};
+    use crate::lineindex::spawn_indexer;
     use crate::source::MemSource;
     use crate::testutil::{XorShift, fixtures};
     use std::time::Duration;
@@ -2131,8 +2161,12 @@ mod tests {
             crate::encoding::Encoding::Utf8,
         );
         while let Ok(m) = job.rx.recv_timeout(Duration::from_secs(5)) {
-            let done = matches!(m, IndexMsg::Done { .. });
-            idx.apply(&m);
+            let (_, stamped) = m.into_parts();
+            let Some(data) = stamped.into_value_if(crate::encoding::Encoding::Utf8) else {
+                continue;
+            };
+            let done = matches!(data, crate::lineindex::IndexData::Done { .. });
+            idx.apply(&data);
             if done {
                 break;
             }
@@ -2385,10 +2419,7 @@ mod tests {
         // cuts the CJK unit U+4E0A (`0A 4E` in LE) and shifts every later row, so
         // only the first line decoded correctly. Every row must decode here.
         let text = "id,name\r\n1,上上上,x\r\n2,漢字,y\r\n3,z,w\r\n";
-        let data: Vec<u8> = text
-            .encode_utf16()
-            .flat_map(|u| u.to_le_bytes())
-            .collect();
+        let data: Vec<u8> = text.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let idx = complete_index(&data);
         let src = MemSource::new(data);
         let mut view = TextView::new();

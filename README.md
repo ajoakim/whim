@@ -6,11 +6,11 @@ built-in Markdown view and a hex view.
 The core promise: any file, from a 2 KB config to a 20 GB log, opens instantly and can be viewed and
 edited **without the whole file ever being loaded into memory**.
 
-> **Status: v0.1.0 release candidate, drafted but not published.** Phases 1–6 are complete on
+> **Status: v0.1.0-rc.1 release candidate, drafted but not published.** Phases 1–6 are complete on
 > automated evidence, Phase 7 (syntax highlighting) and Phase 8 are partial (see
 > [Known gaps](#known-gaps)). The manual GUI sign-off for the encoding/tabs (Phase 5) and
 > search/replace (Phase 6) flows is still pending. The tag workflow builds Windows, Linux and macOS
-> v0.1.0 assets as a draft release. A plain local `cargo build --release` matches the release:
+> v0.1.0-rc.1 assets as a draft release. A plain local `cargo build --release` matches the release:
 > every feature, highlighting included, is on by default.
 > See [What works today](#what-works-today) and [Known gaps](#known-gaps).
 
@@ -33,13 +33,14 @@ edited **without the whole file ever being loaded into memory**.
 | Open and view | CLI path, File > Open (Ctrl/Cmd+O), drag and drop, multi-file tabs; virtualized text and hex views; jump to line/offset; background line indexing; binary-file banner |
 | Editing | Insert/delete/replace anywhere; selection, cut/copy/paste with size caps; bounded undo/redo; IME composition; hex byte overwrite plus hex cut/copy/paste (paste inserts at the caret or replaces the selection) sharing the same undo history |
 | Save and recovery | Atomic rewrite saves, in-place same-length patching, Save As, free-space check, progress/cancel, clean permission errors; an append-only recovery journal with a startup Recover/Discard banner |
-| Encodings | BOM, BOM-less UTF-16 (NUL pattern) and chardetng detection, status-bar labels, UTF-16 LE/BE and legacy codecs, EOL detection and conversion, invalid-byte display and byte-preserving saves; Convert & Save is available |
+| Encodings | BOM, BOM-less UTF-16 (NUL pattern) and chardetng detection, status-bar labels, UTF-16 LE/BE and legacy codecs, EOL detection and conversion, invalid-byte display and byte-preserving saves; **Re-interpret as** changes the view and leaves the file bytes alone, and Convert & Save rewrites them. A per-file choice is remembered across a reopen |
+| Diagnostics | View > Show codec marker names the codec of the rows on screen; Help > Copy diagnostics copies the codec, size, EOL and first bytes of the active file. Both work in release builds |
 | Tables | Read-only CSV/TSV previews, plus Parquet previews in the default build. Parquet is optional (`parquet-all` default; `parquet-snap` for constrained builds); table paging is not implemented |
 | Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
 | Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is on by default; `--no-default-features` drops it for a smaller build |
-| Distribution | The `v0.1.0` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
+| Distribution | The `v0.1.0-rc.1` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
 
 ## Measured footprint
 
@@ -49,8 +50,8 @@ Sizes are stripped release binaries; MB/MiB = 1,048,576 bytes. Full method and p
 | Metric | Latest result | Budget / note |
 |--------|---------------|---------------|
 | Linux release binary | **12.5 MiB projected** (14.92 MiB at `opt-level = 3`) | built with `syntax`; 15 MiB hard gate; the CI `syntax-size` job records the new figure |
-| Windows release binary | **10.27 MiB** (10,769,408 B) | built with `syntax` at `opt-level = "s"`; 15 MiB hard gate, 4.73 MiB headroom |
-| Warm startup median | **292.5 ms** | Phase 6 local measurement; 300 ms gate, ~200 ms project target |
+| Windows release binary | **10.29 MiB** (10,787,328 B) | built with `syntax` at `opt-level = "s"`; 15 MiB hard gate, 4.71 MiB headroom |
+| Warm startup median | **277.8 ms** | 2026-12-10 local measurement, 5 runs; 300 ms gate, ~200 ms project target |
 | Idle footprint | **70.1 MB** settled working set | 70 MB budget; 0.1 MB over in the Phase 6 run |
 | Idle CPU | **0.00 %** | < 1 % |
 
@@ -65,14 +66,15 @@ re-measured Windows only, so the Linux figure is projected until the CI `syntax-
 
 - Custom `.sublime-syntax` definitions are not supported yet, and highlighting is off for very
   large files or very long lines by design.
-- Byte-preserving **Re-interpret as** encoding switching. Convert & Save rewrites the file; the
-  saved default encoding is written but is not yet read by the open pipeline.
-- Editor font-size preferences (theme and interface scale are under Settings), and a recent-files
-  menu (recent paths are listed under Settings → Files but not in a menu yet).
+- A per-file encoding choice is remembered for the exact path. Renaming or moving the file forgets
+  it, and detection runs again. Convert & Save still rewrites the bytes.
+- Editor font size applies to the text view only, not the hex or Markdown views. There is no
+  recent-files menu yet (recent paths are listed under Settings → Files).
 - macOS "Open with": Finder passes files as Apple Events, which the app does not handle yet. Windows
   and Linux associations work.
 - Manual GUI sign-off for the Phase 5 (encoding/tabs) and Phase 6 (search/replace/tail) flows, and a
-  real-process crash-recovery kill/relaunch drill. Fuzzing covers the Mermaid, Parquet, journal and
+  real-process crash-recovery kill/relaunch drill. The checks are listed in
+  [docs/uat-checklist.md](docs/uat-checklist.md). Fuzzing covers the Mermaid, Parquet, journal and
   config parsers; save-fault injection is still missing.
 - No code signing or notarization, so SmartScreen and Gatekeeper warn on first launch.
 
@@ -106,17 +108,17 @@ You can also use File > Open (Ctrl/Cmd+O) or drag a file onto the window. Multip
 
 ## Releases
 
-The `v0.1.0` tag drafts three assets (none are published yet):
+The `v0.1.0-rc.1` tag drafts three assets (none are published yet):
 
 | Platform | Asset |
 |----------|-------|
-| Windows x64 | `whim-v0.1.0-windows-x64.zip` |
-| Linux x64 | `whim-v0.1.0-linux-x64.tar.gz` |
-| macOS arm64 | `whim-v0.1.0-macos-arm64.zip` |
+| Windows x64 | `whim-v0.1.0-rc.1-windows-x64.zip` |
+| Linux x64 | `whim-v0.1.0-rc.1-linux-x64.tar.gz` |
+| macOS arm64 | `whim-v0.1.0-rc.1-macos-arm64.zip` |
 
 `SHA256SUMS` covers all three, and the notes live in
-[docs/release-notes/v0.1.0.md](docs/release-notes/v0.1.0.md). The macOS asset unzips to `Whim.app`
-(double-click in Finder or run `ditto -x -k whim-v0.1.0-macos-arm64.zip .`).
+[docs/release-notes/v0.1.0-rc.1.md](docs/release-notes/v0.1.0-rc.1.md). The macOS asset unzips to
+`Whim.app` (double-click in Finder or run `ditto -x -k whim-v0.1.0-rc.1-macos-arm64.zip .`).
 
 ## macOS
 
@@ -127,7 +129,7 @@ The `v0.1.0` tag drafts three assets (none are published yet):
 - Any version (Terminal): `xattr -dr com.apple.quarantine /path/to/Whim.app`
 
 macOS "Open with" (Apple Events) is not implemented yet; open files from the terminal or drag them
-onto the window. The v0.1.0 assets are drafted but not published.
+onto the window. The v0.1.0-rc.1 assets are drafted but not published.
 
 ## Development tools
 
@@ -160,8 +162,8 @@ variants; results are tracked in [docs/measurements.md](docs/measurements.md).
 7. **Syntax highlighting & Markdown view** — complete and included in the release builds: viewport
    highlighting, Markdown fences and search marking; custom syntax definitions pending.
 8. **OS integration, preferences & release** — CLI, single instance, Windows/Linux associations,
-   session restore and the tag release workflow shipped; font size, the recent-files menu, macOS
-   associations and publishing pending.
+   session restore, editor font size and the tag release workflow shipped; the recent-files menu,
+   macOS associations and publishing pending.
 
 ## License
 

@@ -75,6 +75,8 @@ enum PendingClipboardOp {
 struct PendingOpen {
     path: PathBuf,
     generation: u64,
+    /// A saved per-file encoding choice, applied once the doc is installed.
+    forced_encoding: Option<Encoding>,
     rx: Receiver<OpenResult>,
 }
 
@@ -311,6 +313,8 @@ struct ReloadPrompt {
 struct PendingReload {
     tab: u64,
     generation: u64,
+    /// A saved per-file encoding choice, applied once the reload lands.
+    forced_encoding: Option<Encoding>,
     rx: Receiver<OpenResult>,
 }
 
@@ -357,6 +361,7 @@ impl SettingsSection {
 struct SettingsDraft {
     theme: theme::ThemeMode,
     ui_scale: u32,
+    editor_font_size: u32,
     word_wrap: bool,
     line_numbers: bool,
     syntax_highlight: bool,
@@ -373,6 +378,7 @@ impl SettingsDraft {
         Self {
             theme: config.theme,
             ui_scale: config.ui_scale,
+            editor_font_size: config.editor_font_size,
             word_wrap: config.word_wrap,
             line_numbers: config.line_numbers,
             syntax_highlight: config.syntax_highlight,
@@ -391,6 +397,7 @@ impl SettingsDraft {
         *self = Self {
             theme: theme::ThemeMode::default(),
             ui_scale: crate::config::DEFAULT_UI_SCALE,
+            editor_font_size: crate::config::DEFAULT_EDITOR_FONT_SIZE,
             word_wrap: true,
             line_numbers: true,
             syntax_highlight: true,
@@ -481,6 +488,10 @@ pub struct WhimApp {
     /// expires. The UI keeps its current size until the user pauses.
     scale_pending: Option<(u32, Instant)>,
     show_about: bool,
+    /// App icon uploaded for the About window on first use.
+    about_icon: Option<egui::TextureHandle>,
+    /// View > Show codec marker: name the codec of every painted row.
+    diag_codec: bool,
     /// Encoding dropdown open (status-bar encoding label clicked, ENC-02).
     encoding_menu_open: bool,
     /// Line-ending dropdown open (status-bar EOL label clicked, ENC-03).
@@ -602,6 +613,8 @@ impl WhimApp {
             ui_scale_dirty: true,
             scale_pending: None,
             show_about: false,
+            about_icon: None,
+            diag_codec: false,
             encoding_menu_open: false,
             eol_menu_open: false,
             was_focused: false,
@@ -840,6 +853,80 @@ impl WhimApp {
     fn apply_editor_prefs(doc: &mut Doc, config: &Config) {
         doc.text_view.wrap = config.word_wrap && doc.len() <= LARGE_WRAP_LIMIT;
         doc.text_view.line_numbers = config.line_numbers;
+        doc.text_view.set_font_size(config.editor_font_size as f32);
+    }
+
+    /// The About icon, uploaded once per process on first use.
+    fn about_icon_texture(&mut self, ctx: &egui::Context) -> egui::TextureHandle {
+        self.about_icon
+            .get_or_insert_with(|| {
+                let icon = crate::icon::window_icon();
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                ctx.load_texture("whim-about", image, egui::TextureOptions::LINEAR)
+            })
+            .clone()
+    }
+
+    /// The About card: app icon, version, release stage, build facts, license.
+    /// Every fact comes from the build, so it cannot drift from the binary the
+    /// user runs. Split from `update` so a headless test can lay it out.
+    fn about_window(&mut self, ctx: &egui::Context) {
+        let icon = self.about_icon_texture(ctx);
+        let mut open = true;
+        let mut close = false;
+        let mut copied = false;
+        egui::Window::new("About Whim")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .max_width(440.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| about_card(ui, &icon, &mut copied, &mut close));
+        if copied {
+            ctx.copy_text(about_copy_text());
+            self.status.show("Version copied", None);
+        }
+        self.show_about = open && !close;
+    }
+
+    /// One paste-ready report for an encoding or rendering problem (Help >
+    /// Copy diagnostics). It names the codec of the bytes and of the rows on
+    /// screen, so a stale line can be told from a wrong decode without a debug
+    /// build.
+    fn diagnostics_text(&self) -> String {
+        let mut out = format!(
+            "Whim {}\n{}\n",
+            env!("CARGO_PKG_VERSION"),
+            build_signature()
+        );
+        let Some(doc) = self.active_doc() else {
+            out.push_str("file: none\n");
+            return out;
+        };
+        out.push_str(&format!("file: {} ({} bytes)\n", doc.name, doc.len()));
+        out.push_str(&format!(
+            "codec: {} (bom: {}, eol: {})\n",
+            doc.encoding.label(),
+            if doc.has_bom { "yes" } else { "no" },
+            status::eol_label(doc.eol)
+        ));
+        out.push_str(&format!(
+            "view: {:?}, binary: {}, frozen: {}\n",
+            doc.mode, doc.binary, doc.frozen
+        ));
+        if let Some(table) = doc.table_codec() {
+            out.push_str(&format!("table rows built with: {}\n", table.label()));
+        }
+        if let Some(built) = doc.text_view.built_codec() {
+            out.push_str(&format!("text rows built with: {}\n", built.label()));
+        }
+        let head = crate::source::read_clamped(&doc.buffer, 0, 32).unwrap_or_default();
+        let hex: Vec<String> = head.iter().map(|b| format!("{b:02X}")).collect();
+        out.push_str(&format!("first bytes: {}\n", hex.join(" ")));
+        out
     }
 
     /// Applies the editor preferences to every open document.
@@ -899,6 +986,11 @@ impl WhimApp {
         if draft.syntax_highlight != self.config.syntax_highlight {
             self.config.syntax_highlight = draft.syntax_highlight;
             changed = true;
+        }
+        if draft.editor_font_size != self.config.editor_font_size {
+            self.config.editor_font_size = draft.editor_font_size;
+            changed = true;
+            editor_changed = true;
         }
         if editor_changed {
             self.apply_editor_prefs_all();
@@ -2095,8 +2187,11 @@ impl WhimApp {
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let ctx_c = ctx.clone();
+        // A saved per-file choice comes first; detection still runs and is
+        // replaced once the doc is installed (see `drain_tab_open`).
+        let forced_encoding = self.config.encoding_override(&path);
         let open_options = open::OpenOptions {
-            default_encoding: self.config.default_encoding(),
+            default_encoding: forced_encoding.or_else(|| self.config.default_encoding()),
         };
         let idx = (self.active + 1).min(self.tabs.len());
         let id = self.next_tab_id;
@@ -2109,6 +2204,7 @@ impl WhimApp {
                 pending_open: Some(PendingOpen {
                     path: path.clone(),
                     generation,
+                    forced_encoding,
                     rx: open::spawn_open_with(
                         generation,
                         path,
@@ -2467,12 +2563,14 @@ impl WhimApp {
         self.open_gen = self.open_gen.wrapping_add(1);
         let generation = self.open_gen;
         let ctx_c = ctx.clone();
+        let forced_encoding = self.config.encoding_override(&path);
         let open_options = open::OpenOptions {
-            default_encoding: self.config.default_encoding(),
+            default_encoding: forced_encoding.or_else(|| self.config.default_encoding()),
         };
         self.pending_reload = Some(PendingReload {
             tab: tab_id,
             generation,
+            forced_encoding,
             rx: open::spawn_open_with(
                 generation,
                 path,
@@ -3103,7 +3201,8 @@ impl WhimApp {
         if let Some(pending) = &self.pending_reload
             && let Ok((generation, _path, result)) = pending.rx.try_recv()
         {
-            let (tab, reload_gen) = (pending.tab, pending.generation);
+            let (tab, reload_gen, forced_encoding) =
+                (pending.tab, pending.generation, pending.forced_encoding);
             self.pending_reload = None;
             if generation == reload_gen
                 && let Some(idx) = self.tab_index(tab)
@@ -3117,6 +3216,14 @@ impl WhimApp {
                                 reload_gen,
                                 Box::new(move || ctx_r.request_repaint()),
                             );
+                            if let Some(enc) = forced_encoding
+                                && doc.encoding != enc
+                                && let Err(error) = doc.reinterpret(enc)
+                            {
+                                self.status.show_error(format!(
+                                    "Could not apply the saved encoding: {error}"
+                                ));
+                            }
                         }
                         self.tabs[idx].markdown_table_states.clear();
                         if idx == self.active {
@@ -3393,6 +3500,15 @@ impl WhimApp {
                     Box::new(move || ctx_c.request_repaint()),
                 );
                 Self::apply_editor_prefs(&mut doc, &self.config);
+                // The saved per-file choice wins over detection. Re-interpreting
+                // here also clears every cache built from the detected codec.
+                if let Some(enc) = pending.forced_encoding
+                    && doc.encoding != enc
+                    && let Err(error) = doc.reinterpret(enc)
+                {
+                    self.status
+                        .show_error(format!("Could not apply the saved encoding: {error}"));
+                }
                 if doc.wrap_auto_disabled && idx == self.active {
                     self.status
                         .show("Word wrap off for large files", Some(NOTICE_TTL));
@@ -3635,7 +3751,21 @@ fn settings_body(
             hint(ui, "Files over 64 MB always open unwrapped.");
             ui.add_space(6.0);
             ui.checkbox(&mut draft.line_numbers, "Show line numbers");
-            ui.add_space(6.0);
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Font");
+            hint(ui, "Size of the text rows in the editor view.");
+            ui.add(
+                egui::Slider::new(
+                    &mut draft.editor_font_size,
+                    crate::config::MIN_EDITOR_FONT_SIZE..=crate::config::MAX_EDITOR_FONT_SIZE,
+                )
+                .suffix(" pt"),
+            );
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
             let syntax_available = cfg!(feature = "syntax");
             ui.add_enabled(
                 syntax_available,
@@ -4671,6 +4801,16 @@ impl eframe::App for WhimApp {
                             ui.close();
                         }
                         ui.separator();
+                        let marker_lbl = checked_label(self.diag_codec, "Show codec marker");
+                        if ui
+                            .add(egui::Button::new(marker_lbl))
+                            .on_hover_text("Names the codec of the painted rows; used to diagnose wrong text")
+                            .clicked()
+                        {
+                            self.diag_codec = !self.diag_codec;
+                            ui.close();
+                        }
+                        ui.separator();
                         ui.menu_button("Theme", |ui| {
                             let current = theme::mode();
                             if ui
@@ -4713,6 +4853,18 @@ impl eframe::App for WhimApp {
                     ui.menu_button("Help", |ui| {
                         if ui.button("About Whim").clicked() {
                             self.show_about = true;
+                            ui.close();
+                        }
+                        if ui
+                            .button("Copy diagnostics")
+                            .on_hover_text(
+                                "Copy the codec, size and first bytes of the active file",
+                            )
+                            .clicked()
+                        {
+                            let text = self.diagnostics_text();
+                            ui.ctx().copy_text(text);
+                            self.status.show("Diagnostics copied", None);
                             ui.close();
                         }
                     });
@@ -5208,9 +5360,15 @@ impl eframe::App for WhimApp {
 
         if self.encoding_menu_open {
             let can_reinterpret = self.active_doc().is_some_and(|doc| !doc.save_in_progress());
+            let override_active = self
+                .active_doc()
+                .and_then(|doc| doc.path.as_ref())
+                .and_then(|path| self.config.encoding_override(path))
+                .is_some();
             let mut reinterpret: Option<Encoding> = None;
             let mut convert: Option<Encoding> = None;
             let mut def: Option<Encoding> = None;
+            let mut forget = false;
             egui::Window::new("encoding_menu")
                 .collapsible(false)
                 .resizable(false)
@@ -5261,7 +5419,25 @@ impl eframe::App for WhimApp {
                     {
                         def = Some(cur_enc);
                     }
+                    if override_active {
+                        ui.separator();
+                        if ui
+                            .button("Use automatic detection for this file")
+                            .on_hover_text("Forget the saved choice for this path and detect again")
+                            .clicked()
+                        {
+                            forget = true;
+                        }
+                    }
                 });
+            if forget {
+                self.encoding_menu_open = false;
+                if let Some(path) = self.active_doc().and_then(|doc| doc.path.clone()) {
+                    self.config.set_encoding_override(&path, None);
+                    self.persist_config();
+                }
+                self.request_reload(&ctx, self.active);
+            }
             if let Some(enc) = reinterpret {
                 self.encoding_menu_open = false;
                 if self.commit_table_edit(self.active) {
@@ -5280,7 +5456,15 @@ impl eframe::App for WhimApp {
                         // The encoding label already shows the new codec, so no
                         // message replaces the status bar. Clear any older one so
                         // the labels come back at once.
-                        Some(Ok(())) => self.status.clear(),
+                        Some(Ok(())) => {
+                            self.status.clear();
+                            // Remember the choice for this path: automatic
+                            // detection would pick the same wrong codec on reopen.
+                            if let Some(path) = self.active_doc().and_then(|doc| doc.path.clone()) {
+                                self.config.set_encoding_override(&path, Some(enc));
+                                self.persist_config();
+                            }
+                        }
                         Some(Err(e)) => self
                             .status
                             .show_error(format!("Could not re-interpret: {e}")),
@@ -5392,6 +5576,7 @@ impl eframe::App for WhimApp {
         // Read before the document borrow: the paint path needs it while the
         // active doc is mutably borrowed.
         let syntax_highlight = self.config.syntax_highlight;
+        let diag_codec = self.diag_codec;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -5414,14 +5599,15 @@ impl eframe::App for WhimApp {
                                         active_tab_id.unwrap_or(doc.generation),
                                         kind,
                                     );
-                                    #[cfg(debug_assertions)]
-                                    crate::view::stamp::paint_row_codec(
-                                        ui,
-                                        ui.max_rect().shrink2(egui::vec2(12.0, 12.0)),
-                                        doc.table_codec(),
-                                        doc.encoding,
-                                        false,
-                                    );
+                                    if diag_codec {
+                                        crate::view::stamp::paint_row_codec(
+                                            ui,
+                                            ui.max_rect().shrink2(egui::vec2(12.0, 12.0)),
+                                            doc.table_codec(),
+                                            doc.encoding,
+                                            false,
+                                        );
+                                    }
                                 } else if doc.table_loading()
                                     && let Some(kind) = doc.table_kind()
                                 {
@@ -5453,6 +5639,7 @@ impl eframe::App for WhimApp {
                                     None
                                 };
                                 doc.text_view.set_language_hint(language.as_deref());
+                                doc.text_view.codec_marker = diag_codec;
                                 if let Some((key, marks, active)) = &search_snapshot {
                                     doc.text_view.set_search_marks_keyed(
                                         *key,
@@ -5820,21 +6007,86 @@ impl eframe::App for WhimApp {
 
         // About dialog.
         if self.show_about {
-            let mut open = true;
-            egui::Window::new("About Whim")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .show(&ctx, |ui| {
-                    ui.label(format!(
-                        "Whim {} \u{2014} toolkit: egui 0.37 ({})",
-                        env!("CARGO_PKG_VERSION"),
-                        BACKEND
-                    ));
-                });
-            self.show_about = open;
+            self.about_window(&ctx);
         }
     }
+}
+
+/// Toolkit, renderer and platform: one line for About and the diagnostics copy.
+fn build_signature() -> String {
+    format!(
+        "egui 0.37 \u{00b7} {} renderer \u{00b7} {} {}",
+        BACKEND,
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    )
+}
+
+/// The About card body, separate from the window so a test can lay it out.
+fn about_card(ui: &mut egui::Ui, icon: &egui::TextureHandle, copied: &mut bool, close: &mut bool) {
+    ui.set_min_width(380.0);
+    ui.horizontal(|ui| {
+        ui.add(egui::Image::new((icon.id(), vec2(72.0, 72.0))).corner_radius(12));
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.label(RichText::new("Whim").size(26.0).strong());
+            ui.label(
+                RichText::new(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .color(theme::muted()),
+            );
+        });
+    });
+    ui.add_space(10.0);
+    ui.label(
+        "A fast editor for files of any size. Text, hex, Markdown and tables, without loading \
+         the whole file into memory.",
+    );
+    if let Some(stage) = stage_label(env!("CARGO_PKG_VERSION")) {
+        ui.add_space(6.0);
+        ui.label(RichText::new(stage).size(12.0).color(theme::accent()));
+    }
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(about_details())
+            .size(11.0)
+            .color(theme::muted()),
+    );
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        if ui
+            .button("Copy version")
+            .on_hover_text("Copy the version and build line for a bug report")
+            .clicked()
+        {
+            *copied = true;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Close").clicked() {
+                *close = true;
+            }
+        });
+    });
+}
+
+/// Build facts shown in the About window: toolkit, renderer, platform, license.
+fn about_details() -> String {
+    format!("{}\nMIT OR Apache-2.0", build_signature())
+}
+
+/// One paste-ready line set for a bug report (About > Copy version).
+fn about_copy_text() -> String {
+    format!("Whim {}\n{}\n", env!("CARGO_PKG_VERSION"), about_details())
+}
+
+/// Names the release stage carried by `version`, or `None` for a final release.
+fn stage_label(version: &str) -> Option<String> {
+    let pre = version.split_once('-')?.1;
+    Some(match pre.strip_prefix("rc.") {
+        Some(number) => format!("Release candidate {number}"),
+        None => format!("Pre-release ({pre})"),
+    })
 }
 
 /// A menu entry whose checked marker comes from the monospace font.
@@ -5884,6 +6136,66 @@ mod tests {
 
     fn test_app() -> WhimApp {
         WhimApp::bare(StartupClock::new(Instant::now(), false), false)
+    }
+
+    #[test]
+    fn the_about_card_lays_out_and_paints() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        let icon = app.about_icon_texture(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut copied = false;
+        let mut close = false;
+        let mut width = 0.0;
+        let mut output = ctx.run_ui(input, |ui| {
+            about_card(ui, &icon, &mut copied, &mut close);
+            width = ui.min_rect().width();
+        });
+        assert!(width >= 380.0, "the card keeps its minimum width");
+        assert!(!output.shapes.is_empty(), "the card paints something");
+        assert!(!copied && !close, "no button reacts without input");
+        // This test has no painter to take the icon upload.
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_about_icon_uploads_once_and_is_reused() {
+        let ctx = egui::Context::default();
+        let mut app = test_app();
+        let first = app.about_icon_texture(&ctx);
+        let second = app.about_icon_texture(&ctx);
+        assert_eq!(
+            first.id(),
+            second.id(),
+            "the About icon is uploaded once, not per frame"
+        );
+    }
+
+    #[test]
+    fn about_details_name_the_build_and_stage() {
+        let details = about_details();
+        assert!(details.contains(BACKEND), "renderer is named");
+        assert!(details.contains(std::env::consts::OS), "platform is named");
+        assert!(details.contains("MIT OR Apache-2.0"), "license is named");
+        assert!(
+            about_copy_text().contains(env!("CARGO_PKG_VERSION")),
+            "the copied report carries the version"
+        );
+        assert_eq!(
+            stage_label("0.1.0-rc.1").as_deref(),
+            Some("Release candidate 1")
+        );
+        assert_eq!(stage_label("0.1.0").as_deref(), None);
+        assert_eq!(
+            stage_label("2.0.0-beta.3").as_deref(),
+            Some("Pre-release (beta.3)")
+        );
     }
 
     fn doc_bytes(doc: &Doc) -> Vec<u8> {
@@ -7929,6 +8241,60 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_encoding_choice_wins_over_detection_on_reopen() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        // Valid UTF-8: without the saved choice, detection would pick UTF-8.
+        let path = dir.file("note.csv", b"name,note\nalice,hello\n");
+        app.config
+            .set_encoding_override(&path, Some(Encoding::Utf16Le));
+        let idx = app.add_opening_tab(&ctx, path);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.drain_tab_open(&ctx, idx);
+            if app.tabs[idx].doc.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let doc = app.tabs[idx].doc.as_ref().expect("open completes");
+        assert_eq!(
+            doc.encoding,
+            Encoding::Utf16Le,
+            "the saved choice replaces detection"
+        );
+    }
+
+    #[test]
+    fn editor_font_size_reaches_the_text_view() {
+        let mut app = test_app();
+        app.config.editor_font_size = 20;
+        app.add_tab();
+        let dir = TempDir::new();
+        let path = dir.file("a.txt", b"a\n");
+        let opened = open_blocking(&path).expect("open fixture");
+        app.tabs[0].doc = Some(Doc::new(opened, 1, Box::new(|| {})));
+        app.apply_editor_prefs_all();
+        let doc = app.tabs[0].doc.as_ref().expect("doc");
+        assert_eq!(doc.text_view.font_size, 20.0);
+    }
+
+    #[test]
+    fn diagnostics_name_the_codec_and_the_first_bytes() {
+        let mut app = test_app();
+        app.add_tab();
+        let dir = TempDir::new();
+        let path = dir.file("a.csv", b"id,name\r\n1,x\r\n");
+        let opened = open_blocking(&path).expect("open fixture");
+        app.tabs[0].doc = Some(Doc::new(opened, 1, Box::new(|| {})));
+        let text = app.diagnostics_text();
+        assert!(text.contains("codec: UTF-8"), "{text}");
+        assert!(text.contains("eol: CRLF"), "{text}");
+        assert!(text.contains("first bytes: 69 64 2C"), "{text}");
+    }
+
+    #[test]
     fn stale_open_generation_is_dropped() {
         let mut app = test_app();
         let dir = TempDir::new();
@@ -7940,6 +8306,7 @@ mod tests {
             pending_open: Some(PendingOpen {
                 path: path.clone(),
                 generation: 7,
+                forced_encoding: None,
                 rx,
             }),
             markdown_table_states: markdown::TableUiStates::default(),
@@ -7964,6 +8331,7 @@ mod tests {
         app.tabs[0].pending_open = Some(PendingOpen {
             path: path.clone(),
             generation: 7,
+            forced_encoding: None,
             rx: rx2,
         });
         let opened = open_blocking(&path).unwrap();
@@ -8209,6 +8577,7 @@ mod tests {
         app.pending_reload = Some(PendingReload {
             tab: 7,
             generation: 1,
+            forced_encoding: None,
             rx: rx2,
         });
         app.save_conflict = Some(SaveConflictPending { tab: 7, rx: rx3 });
