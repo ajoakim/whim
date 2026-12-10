@@ -5414,6 +5414,14 @@ impl eframe::App for WhimApp {
                                         active_tab_id.unwrap_or(doc.generation),
                                         kind,
                                     );
+                                    #[cfg(debug_assertions)]
+                                    crate::view::stamp::paint_row_codec(
+                                        ui,
+                                        ui.max_rect().shrink2(egui::vec2(12.0, 12.0)),
+                                        doc.table_codec(),
+                                        doc.encoding,
+                                        false,
+                                    );
                                 } else if doc.table_loading()
                                     && let Some(kind) = doc.table_kind()
                                 {

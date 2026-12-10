@@ -714,6 +714,11 @@ impl Doc {
         self.table_cache.as_ref().map(|cache| &cache.doc)
     }
 
+    /// Codec that built the cached table model, or `None` before the first build.
+    pub fn table_codec(&self) -> Option<Encoding> {
+        self.table_cache.as_ref().map(|cache| cache.encoding)
+    }
+
     pub fn table_loading(&self) -> bool {
         self.table_job.is_some()
     }
@@ -4486,6 +4491,8 @@ mod tests {
             for clipped in &frame.shapes {
                 collect(&clipped.shape, &mut texts);
             }
+            // The debug codec marker is not a document row.
+            texts.retain(|text| !text.starts_with("codec: "));
         }
         texts
     }

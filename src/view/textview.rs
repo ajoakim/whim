@@ -20,6 +20,8 @@ use crate::text::{self, Decoded, decode_segment_with};
 use crate::theme;
 use crate::view::scrollbar::{self, Axis, HBAR_H, VBAR_W};
 use crate::view::snap;
+#[cfg(debug_assertions)]
+use crate::view::stamp;
 use eframe::egui::text::{LayoutJob, TextFormat, TextWrapping};
 use eframe::egui::{self, Align2, FontId, Galley, Key, Rect, RichText, Sense, Stroke, pos2, vec2};
 use std::collections::HashMap;
@@ -373,6 +375,9 @@ pub struct TextView {
     /// Codec of the document shown last frame; the line-break rule depends on it
     /// (UTF-16 lines end with a two-byte code unit).
     enc: Encoding,
+    /// Codec that built `last_good`, named by the debug codec marker.
+    #[cfg(debug_assertions)]
+    built_enc: Option<Encoding>,
     language: Option<String>,
     search_marks: Vec<SearchMatch>,
     active_search: Option<usize>,
@@ -413,6 +418,8 @@ impl TextView {
             focus_requested: false,
             visible_rows: 1,
             enc: Encoding::Utf8,
+            #[cfg(debug_assertions)]
+            built_enc: None,
             language: None,
             search_marks: Vec::new(),
             active_search: None,
@@ -434,6 +441,10 @@ impl TextView {
         self.cache.clear();
         self.cache_order.clear();
         self.last_good.clear();
+        #[cfg(debug_assertions)]
+        {
+            self.built_enc = None;
+        }
         self.theme_mode = None;
         self.last_good_content_w = 0.0;
         self.deco = highlight::Decorations::default();
@@ -1123,6 +1134,9 @@ impl TextView {
         } else {
             rect.bottom()
         };
+        // The debug marker keeps clear of both scrollbars.
+        #[cfg(debug_assertions)]
+        let marker_rect = Rect::from_min_max(rect.min, pos2(rect.right() - VBAR_W, vbar_bottom));
         let vtrack = Rect::from_min_max(
             pos2(rect.right() - VBAR_W, rect.top()),
             pos2(rect.right(), vbar_bottom),
@@ -1164,6 +1178,8 @@ impl TextView {
                 false,
                 ui,
             );
+            #[cfg(debug_assertions)]
+            stamp::paint_row_codec(ui, marker_rect, self.built_enc, cx.encoding, true);
             return TextViewOutput {
                 response,
                 error: None,
@@ -1287,6 +1303,10 @@ impl TextView {
 
         if read_err.is_none() {
             self.last_good = built;
+            #[cfg(debug_assertions)]
+            {
+                self.built_enc = Some(cx.encoding);
+            }
             self.theme_mode = Some(theme::mode());
             self.last_good_content_w = content_w;
             self.at_bottom = if len == 0 {
@@ -1365,6 +1385,8 @@ impl TextView {
             focused,
             ui,
         );
+        #[cfg(debug_assertions)]
+        stamp::paint_row_codec(ui, marker_rect, self.built_enc, cx.encoding, read_err.is_some());
         // The scrollbar shows the rows painted whole. The row decoded below the
         // fold only smooths scrolling, so it must not enlarge the thumb.
         if read_err.is_none() {
@@ -2417,6 +2439,8 @@ mod tests {
         for clipped in shapes {
             visit(&clipped.shape, &mut out);
         }
+        // The debug codec marker is not a document row.
+        out.retain(|text| !text.starts_with("codec: "));
         out
     }
 
