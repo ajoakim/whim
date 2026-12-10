@@ -1716,6 +1716,12 @@ impl Doc {
         self.convert_target = None;
         self.pending_jump = None;
         self.text_view.invalidate_layout();
+        // A failed read freezes the view on its last good rows (the app sets
+        // `frozen` when `show` reports an error). A re-interpret is a new decode
+        // of the same bytes, not a new file, so let the view try again, exactly
+        // like `reset_for_reload`. Without this the old text stays on screen
+        // until the file is reopened.
+        self.frozen = false;
 
         self.encoding = to;
         self.encoding_source = EncodingSource::Manual;
@@ -4439,6 +4445,96 @@ mod tests {
                 && back_texts.iter().any(|text| text == "上"),
             "header and data rows must both re-decode: {back_texts:?}"
         );
+    }
+
+    /// Text painted by the text view for the whole document, from a headless render.
+    /// Paints two frames so a cache left by the first frame also shows up.
+    fn painted_text_rows(doc: &mut Doc) -> Vec<String> {
+        fn collect(shape: &eframe::egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                eframe::egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+                eframe::egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ctx = eframe::egui::Context::default();
+        let input = eframe::egui::RawInput {
+            screen_rect: Some(eframe::egui::Rect::from_min_size(
+                eframe::egui::Pos2::ZERO,
+                eframe::egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut frame = ctx.run_ui(input.clone(), |ui| {
+                let cx = crate::view::textview::TextViewCtx {
+                    source: &doc.buffer,
+                    index: &doc.index,
+                    frozen: doc.frozen,
+                    keys_blocked: true,
+                    encoding: doc.encoding,
+                };
+                let _ = doc.text_view.show(ui, &cx, &mut doc.sel);
+            });
+            frame.textures_delta.clear();
+            texts.clear();
+            for clipped in &frame.shapes {
+                collect(&clipped.shape, &mut texts);
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn a_reinterpret_clears_the_freeze_from_a_read_error() {
+        // A read error freezes the view on the rows it painted last, and a
+        // re-interpret must lift that freeze: the bytes did not change, so the
+        // new decode has to be painted without reopening the file.
+        let dir = TempDir::new();
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in "id;name;note\r\n1;é;上上上\r\n2;ü;漢字\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        let path = dir.file("java.csv", &bytes);
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+
+        // The user's file opened under the wrong codec.
+        doc.reinterpret(Encoding::Utf8).unwrap();
+        let old_rows = painted_text_rows(&mut doc);
+        assert!(!old_rows.is_empty(), "the wrong codec paints something");
+
+        // A read error froze the view (this is what the app does after `show`
+        // reports an error).
+        doc.frozen = true;
+        assert_eq!(
+            painted_text_rows(&mut doc),
+            old_rows,
+            "a frozen view keeps the rows it painted last"
+        );
+
+        // The fix: a re-interpret clears the freeze, like a reload does.
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        assert!(!doc.frozen, "a re-interpret lifts the freeze");
+
+        // Two full frames, both painted from the new codec.
+        for frame in 0..2 {
+            let texts = painted_text_rows(&mut doc);
+            for expected in ["id;name;note", "1;é;上上上", "2;ü;漢字"] {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|text| text.trim_start_matches('\u{feff}') == expected),
+                    "frame {frame} must paint {expected:?} after the re-interpret: {texts:?}"
+                );
+            }
+            assert_ne!(texts, old_rows, "frame {frame} must not paint the old text");
+        }
     }
 
     #[test]
