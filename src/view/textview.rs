@@ -130,8 +130,8 @@ pub(crate) fn row_start_of(
         return Ok(0);
     }
     let clamped = off.min(len.saturating_sub(1));
-    let seg_s = scroll::segment_start(src, clamped)?;
-    let seg = scroll::segment_at(src, seg_s)?;
+    let seg_s = scroll::segment_start(src, clamped, enc)?;
+    let seg = scroll::segment_at(src, seg_s, enc)?;
     let dec = decode_seg_from_source(src, &seg, enc)?;
     let rows = lay.rows(&seg, &dec);
     let idx = row_index_for_byte(&seg, &dec, &rows, clamped);
@@ -152,7 +152,7 @@ pub(crate) fn step_rows(
     }
 
     let clamped = anchor.min(len - 1);
-    let mut seg = scroll::segment_at(src, scroll::segment_start(src, clamped)?)?;
+    let mut seg = scroll::segment_at(src, scroll::segment_start(src, clamped, enc)?, enc)?;
     let mut dec = decode_seg_from_source(src, &seg, enc)?;
     let mut rows = lay.rows(&seg, &dec);
     let mut row_idx = row_index_for_byte(&seg, &dec, &rows, clamped);
@@ -170,7 +170,7 @@ pub(crate) fn step_rows(
                 row_idx = rows.len() - 1;
                 break;
             }
-            seg = scroll::segment_at(src, seg.end)?;
+            seg = scroll::segment_at(src, seg.end, enc)?;
             dec = decode_seg_from_source(src, &seg, enc)?;
             rows = lay.rows(&seg, &dec);
             row_idx = 0;
@@ -184,11 +184,11 @@ pub(crate) fn step_rows(
                 break;
             }
             rem -= row_idx as u64;
-            let Some(prev_s) = scroll::prev_segment_start(src, seg.start)? else {
+            let Some(prev_s) = scroll::prev_segment_start(src, seg.start, enc)? else {
                 row_idx = 0;
                 break;
             };
-            seg = scroll::segment_at(src, prev_s)?;
+            seg = scroll::segment_at(src, prev_s, enc)?;
             dec = decode_seg_from_source(src, &seg, enc)?;
             rows = lay.rows(&seg, &dec);
             row_idx = rows.len() - 1;
@@ -210,8 +210,8 @@ pub(crate) fn anchor_for_end(
     if len == 0 {
         return Ok(0);
     }
-    let last_seg_s = scroll::last_segment_start(src)?;
-    let seg = scroll::segment_at(src, last_seg_s)?;
+    let last_seg_s = scroll::last_segment_start(src, enc)?;
+    let seg = scroll::segment_at(src, last_seg_s, enc)?;
     let dec = decode_seg_from_source(src, &seg, enc)?;
     let rows = lay.rows(&seg, &dec);
     let last_row_off = row_byte(&seg, &dec, rows[rows.len() - 1]);
@@ -370,6 +370,9 @@ pub struct TextView {
     ime: ImeProbe,
     focus_requested: bool,
     visible_rows: usize,
+    /// Codec of the document shown last frame; the line-break rule depends on it
+    /// (UTF-16 lines end with a two-byte code unit).
+    enc: Encoding,
     language: Option<String>,
     search_marks: Vec<SearchMatch>,
     active_search: Option<usize>,
@@ -409,6 +412,7 @@ impl TextView {
             ime: ImeProbe::new(),
             focus_requested: false,
             visible_rows: 1,
+            enc: Encoding::Utf8,
             language: None,
             search_marks: Vec::new(),
             active_search: None,
@@ -600,7 +604,7 @@ impl TextView {
         self.anchor = if len == 0 {
             0
         } else {
-            scroll::segment_start(src, off.min(len - 1))?
+            scroll::segment_start(src, off.min(len - 1), self.enc)?
         };
         self.sub_px = 0.0;
         Ok(())
@@ -620,14 +624,14 @@ impl TextView {
         }
         let target = off.min(len.saturating_sub(1));
         if target < self.anchor {
-            self.anchor = scroll::segment_start(src, target)?;
+            self.anchor = scroll::segment_start(src, target, self.enc)?;
             self.sub_px = 0.0;
             return Ok(());
         }
         if let Some(last) = self.last_good.last()
             && off > last.seg.end
         {
-            self.anchor = scroll::segment_start(src, target)?;
+            self.anchor = scroll::segment_start(src, target, self.enc)?;
             self.sub_px = 0.0;
         }
         Ok(())
@@ -736,8 +740,8 @@ impl TextView {
         if len == 0 {
             return Ok(0..0);
         }
-        let s = scroll::segment_start(src, off.min(len - 1))?;
-        let e = scroll::next_boundary(src, s)?;
+        let s = scroll::segment_start(src, off.min(len - 1), self.enc)?;
+        let e = scroll::next_boundary(src, s, self.enc)?;
         Ok(s..e)
     }
 
@@ -934,7 +938,7 @@ impl TextView {
             }
         }
         if home_line && len > 0 {
-            let seg_s = scroll::segment_start(src, sel.head.min(len - 1))?;
+            let seg_s = scroll::segment_start(src, sel.head.min(len - 1), enc)?;
             if shift_held {
                 sel.extend_to(seg_s);
             } else {
@@ -945,8 +949,8 @@ impl TextView {
             }
         }
         if end_line && len > 0 {
-            let seg_s = scroll::segment_start(src, sel.head.min(len - 1))?;
-            let seg_e = scroll::next_boundary(src, seg_s)?;
+            let seg_s = scroll::segment_start(src, sel.head.min(len - 1), enc)?;
+            let seg_e = scroll::next_boundary(src, seg_s, enc)?;
             if shift_held {
                 sel.extend_to(seg_e);
             } else {
@@ -1028,6 +1032,7 @@ impl TextView {
         }
 
         let len = cx.source.len();
+        self.enc = cx.encoding;
         if len == 0 && !cx.frozen {
             self.anchor = 0;
             self.last_good.clear();
@@ -1287,7 +1292,7 @@ impl TextView {
             self.at_bottom = if len == 0 {
                 true
             } else {
-                match scroll::last_segment_start(cx.source) {
+                match scroll::last_segment_start(cx.source, cx.encoding) {
                     Ok(last) => self
                         .last_good
                         .iter()
@@ -1502,11 +1507,11 @@ impl TextView {
         }
 
         let anchor = self.anchor.min(len - 1);
-        let first_seg_s = scroll::segment_start(cx.source, anchor)?;
+        let first_seg_s = scroll::segment_start(cx.source, anchor, cx.encoding)?;
         let (first_line0, _) = cx.index.line_of(cx.source, first_seg_s)?;
         let mut line1 = first_line0.saturating_add(1);
 
-        let mut seg = scroll::segment_at(cx.source, first_seg_s)?;
+        let mut seg = scroll::segment_at(cx.source, first_seg_s, cx.encoding)?;
         let mut para = self.get_or_layout(
             ui,
             cx.source,
@@ -1549,7 +1554,7 @@ impl TextView {
                 if seg.newline_end {
                     line1 = line1.saturating_add(1);
                 }
-                seg = scroll::segment_at(cx.source, seg.end)?;
+                seg = scroll::segment_at(cx.source, seg.end, cx.encoding)?;
                 para = self.get_or_layout(
                     ui,
                     cx.source,
@@ -2194,7 +2199,7 @@ mod tests {
         let src = MemSource::new(data);
         let mut lay = MonoLayouter { wrap_at: Some(7) };
 
-        let mut seg = scroll::segment_at(&src, 0).unwrap();
+        let mut seg = scroll::segment_at(&src, 0, Encoding::Utf8).unwrap();
         let mut marks = Vec::new();
         let mut line1 = 1u64;
         loop {
@@ -2209,7 +2214,7 @@ mod tests {
             if seg.newline_end {
                 line1 += 1;
             }
-            seg = scroll::segment_at(&src, seg.end).unwrap();
+            seg = scroll::segment_at(&src, seg.end, Encoding::Utf8).unwrap();
         }
         assert_eq!(marks[0], GutterMark::Number(1, Exactness::Exact));
         assert_eq!(marks[1], GutterMark::Number(2, Exactness::Exact));
@@ -2313,6 +2318,87 @@ mod tests {
             painted,
             "frozen views must keep content when the theme changes"
         );
+    }
+
+    #[test]
+    fn an_encoding_change_rebuilds_the_first_row() {
+        // Re-interpreting a document must repaint every row with the new codec,
+        // including the one at the top of the viewport.
+        let data = b"caf\xc3\xa9 alpha\nbeta\n".to_vec();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut render = |view: &mut TextView, enc: Encoding| {
+            let mut full = ctx.run_ui(input.clone(), |ui| {
+                let cx = TextViewCtx {
+                    source: &src,
+                    index: &idx,
+                    frozen: false,
+                    keys_blocked: true,
+                    encoding: enc,
+                };
+                let _ = view.show(ui, &cx, &mut sel);
+            });
+            full.textures_delta.clear();
+        };
+
+        render(&mut view, Encoding::Utf8);
+        let utf8 = view.last_good.first().expect("row").galley.job.text.clone();
+        assert_eq!(utf8, "caf\u{e9} alpha");
+
+        render(&mut view, Encoding::Utf16Le);
+        let utf16 = view.last_good.first().expect("row").galley.job.text.clone();
+        assert_ne!(utf16, utf8, "the first row must be decoded again");
+    }
+
+    #[test]
+    fn every_row_of_a_utf16_document_decodes() {
+        // UTF-16 lines end with a two-byte code unit. A byte-level split on `0x0A`
+        // cuts the CJK unit U+4E0A (`0A 4E` in LE) and shifts every later row, so
+        // only the first line decoded correctly. Every row must decode here.
+        let text = "id,name\r\n1,上上上,x\r\n2,漢字,y\r\n3,z,w\r\n";
+        let data: Vec<u8> = text
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        let idx = complete_index(&data);
+        let src = MemSource::new(data);
+        let mut view = TextView::new();
+        let mut sel = Selection::caret(0);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut full = ctx.run_ui(input.clone(), |ui| {
+            let cx = TextViewCtx {
+                source: &src,
+                index: &idx,
+                frozen: false,
+                keys_blocked: true,
+                encoding: Encoding::Utf16Le,
+            };
+            let _ = view.show(ui, &cx, &mut sel);
+        });
+        full.textures_delta.clear();
+        let rows: Vec<String> = view
+            .last_good
+            .iter()
+            .map(|row| {
+                row.galley
+                    .job
+                    .text
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(rows, vec!["id,name", "1,上上上,x", "2,漢字,y", "3,z,w"]);
     }
 
     #[test]

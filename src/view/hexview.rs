@@ -2,6 +2,7 @@
 //! cell-arithmetic hit testing, selection painting and byte-preserving switch (HEX-01, HEX-03, D-09).
 
 use crate::copy::{CopyKind, hex_text};
+use crate::encoding::Encoding;
 use crate::scroll;
 use crate::selection::Selection;
 use crate::source::{SourceError, TextSource, read_clamped};
@@ -351,7 +352,8 @@ impl HexView {
         if len == 0 {
             return Ok(0);
         }
-        scroll::segment_start(src, self.anchor.min(len - 1))
+        // The hex view shows raw bytes, so one-byte terminators are the right rule.
+        scroll::segment_start(src, self.anchor.min(len - 1), Encoding::Utf8)
     }
 
     /// Jumps to `off` aligned down to the current row boundary; returns the snapped offset.
