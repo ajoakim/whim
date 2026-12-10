@@ -108,15 +108,19 @@ You can also use File > Open (Ctrl/Cmd+O) or drag a file onto the window. Multip
 
 ## Releases
 
-The `v0.1.0-rc.1` tag drafts three assets (none are published yet):
+The `v0.1.0-rc.1` tag drafts six assets (none are published yet):
 
-| Platform | Asset |
-|----------|-------|
-| Windows x64 | `whim-v0.1.0-rc.1-windows-x64.zip` |
-| Linux x64 | `whim-v0.1.0-rc.1-linux-x64.tar.gz` |
-| macOS arm64 | `whim-v0.1.0-rc.1-macos-arm64.zip` |
+| Platform | CPU | Asset |
+|----------|-----|-------|
+| Windows | Intel/AMD x64 | `whim-v0.1.0-rc.1-windows-x64.zip` |
+| Windows | ARM64 | `whim-v0.1.0-rc.1-windows-arm64.zip` |
+| Linux | Intel/AMD x64 | `whim-v0.1.0-rc.1-linux-x64.tar.gz` |
+| Linux | ARM64 | `whim-v0.1.0-rc.1-linux-arm64.tar.gz` |
+| macOS | Intel x64 | `whim-v0.1.0-rc.1-macos-x64.zip` |
+| macOS | Apple Silicon | `whim-v0.1.0-rc.1-macos-arm64.zip` |
 
-`SHA256SUMS` covers all three, and the notes live in
+There is no 32-bit package. Whim needs a 64-bit address space for its file offsets, and
+`src/lib.rs` refuses a 32-bit target. `SHA256SUMS` covers all six, and the notes live in
 [docs/release-notes/v0.1.0-rc.1.md](docs/release-notes/v0.1.0-rc.1.md). The macOS asset unzips to
 `Whim.app` (double-click in Finder or run `ditto -x -k whim-v0.1.0-rc.1-macos-arm64.zip .`).
 

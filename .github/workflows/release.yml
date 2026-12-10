@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to build (for example v0.1.0)"
+        description: "Existing tag to build (for example v0.1.0-rc.1)"
         required: true
         type: string
 
@@ -19,10 +19,47 @@ env:
     libgl1-mesa-dri libglx-mesa0 libegl1 libxkbcommon-x11-0 libx11-dev
     libxcursor-dev libxrandr-dev libxi-dev libxkbcommon-dev libwayland-dev
 
+# One job per target. Every job builds `--features syntax` with the default
+# Parquet codecs, packages the result under `dist/`, and uploads one artifact.
+# The draft job checks that all six assets exist, then creates the draft release.
+#
+# There is no 32-bit package: `src/lib.rs` refuses a non-64-bit target on purpose
+# (u64 file offsets are cast to usize). 32-bit needs a code change first.
 jobs:
-  windows:
-    name: windows-x64
-    runs-on: windows-latest
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            cross: false
+          - name: windows-arm64
+            # Native Arm64 runner: no cross MSVC toolset needed.
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            cross: false
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            cross: false
+          - name: linux-arm64
+            # `cross` links against an older glibc, so the binary also runs on
+            # Debian 12 / Raspberry Pi OS, unlike one built on Ubuntu 24.04.
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            cross: true
+          - name: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            cross: false
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            cross: false
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -33,51 +70,56 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: 1.99.0
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.name }}
+      - name: Linux deps (native)
+        if: runner.os == 'Linux' && !matrix.cross
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
+      - name: Install cross
+        if: matrix.cross
+        run: cargo install cross --locked
       - name: Build
-        run: cargo build --release --locked --features syntax
-      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cross build --release --locked --features syntax --target "${{ matrix.target }}"
+          else
+            cargo build --release --locked --features syntax --target "${{ matrix.target }}"
+          fi
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $name = "whim-$env:RELEASE_TAG-windows-x64"
+          $name = "whim-$env:RELEASE_TAG-${{ matrix.name }}"
+          $bin = "target/${{ matrix.target }}/release/whim.exe"
+          if (!(Test-Path $bin)) { throw "missing $bin" }
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
-          Copy-Item target/release/whim.exe "dist/$name/"
+          Copy-Item $bin "dist/$name/"
           foreach ($f in @("LICENSE-APACHE", "LICENSE-MIT")) {
             if (!(Test-Path $f)) { throw "missing $f" }
             Copy-Item $f "dist/$name/"
           }
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
           if (!(Test-Path "dist/$name.zip")) { throw "zip was not created" }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-windows
-          path: dist/*.zip
-          if-no-files-found: error
-
-  linux:
-    name: linux-x64
-    runs-on: ubuntu-22.04
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.99.0
-      - name: Linux deps
-        run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
-      - name: Build
-        run: cargo build --release --locked --features syntax
-      - name: Package
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
-          name="whim-${RELEASE_TAG}-linux-x64"
+          name="whim-${RELEASE_TAG}-${{ matrix.name }}"
+          bin="target/${{ matrix.target }}/release/whim"
+          test -x "$bin" || { echo "missing $bin" >&2; exit 1; }
+          case "${{ matrix.target }}" in
+            *aarch64*) want="ARM aarch64" ;;
+            *) want="x86-64" ;;
+          esac
+          file "$bin" | grep -q "$want" || { file "$bin"; echo "wrong arch" >&2; exit 1; }
           mkdir -p "dist/$name"
-          install -m 0755 target/release/whim "dist/$name/whim"
+          install -m 0755 "$bin" "dist/$name/whim"
           install -m 0644 assets/whim.desktop "dist/$name/whim.desktop"
           install -m 0644 assets/icons/whim-256.png "dist/$name/whim-256.png"
           install -m 0644 assets/icons/whim-512.png "dist/$name/whim-512.png"
@@ -85,48 +127,33 @@ jobs:
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           test -s "dist/$name.tar.gz"
           tar -tzf "dist/$name.tar.gz" | grep -qx "$name/whim"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: release-linux
-          path: dist/*.tar.gz
-          if-no-files-found: error
-
-  macos:
-    name: macos-arm64
-    runs-on: macos-latest
-    env:
-      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
-        with:
-          toolchain: 1.99.0
-      - name: Build
-        run: cargo build --release --locked --features syntax
-      - name: Bundle
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          cargo xtask bundle-macos --bin target/release/whim --out target/bundle
-          plutil -lint target/bundle/Whim.app/Contents/Info.plist
-          codesign --force --deep --sign - target/bundle/Whim.app
-          codesign --verify --deep --strict --verbose=2 target/bundle/Whim.app
+          out="target/bundle-${{ matrix.name }}"
+          app="$out/Whim.app"
+          cargo xtask bundle-macos --bin "target/${{ matrix.target }}/release/whim" --out "$out"
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          arch="${{ matrix.target == 'x86_64-apple-darwin' && 'x86_64' || 'arm64' }}"
+          file "$app/Contents/MacOS/whim" | grep -q "$arch" \
+            || { file "$app/Contents/MacOS/whim"; echo "wrong arch" >&2; exit 1; }
           mkdir -p dist
-          ditto -c -k --sequesterRsrc --keepParent \
-            target/bundle/Whim.app "dist/whim-${RELEASE_TAG}-macos-arm64.zip"
-          test -s "dist/whim-${RELEASE_TAG}-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$app" \
+            "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
+          test -s "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos
-          path: dist/*.zip
+          name: release-${{ matrix.name }}
+          path: dist/*
           if-no-files-found: error
 
   draft:
     name: draft release
-    needs: [windows, linux, macos]
+    needs: [build]
     runs-on: ubuntu-22.04
     environment: release
     steps:
@@ -137,6 +164,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: dist
+          pattern: release-*
           merge-multiple: true
       - name: Verify every asset and checksums
         shell: bash
@@ -144,9 +172,17 @@ jobs:
           set -euo pipefail
           tag="${{ github.event.inputs.tag || github.ref_name }}"
           find dist -maxdepth 1 -type f -printf '%f\n' | sort
-          test -f "dist/whim-${tag}-windows-x64.zip"
-          test -f "dist/whim-${tag}-linux-x64.tar.gz"
-          test -f "dist/whim-${tag}-macos-arm64.zip"
+          assets=(
+            "whim-${tag}-windows-x64.zip"
+            "whim-${tag}-windows-arm64.zip"
+            "whim-${tag}-linux-x64.tar.gz"
+            "whim-${tag}-linux-arm64.tar.gz"
+            "whim-${tag}-macos-x64.zip"
+            "whim-${tag}-macos-arm64.zip"
+          )
+          for asset in "${assets[@]}"; do
+            test -f "dist/$asset" || { echo "missing dist/$asset" >&2; exit 1; }
+          done
           (cd dist && sha256sum ./* > SHA256SUMS)
           test -s dist/SHA256SUMS
       - name: Create draft release
