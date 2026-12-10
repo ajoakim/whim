@@ -4455,6 +4455,17 @@ mod tests {
     /// Text painted by the text view for the whole document, from a headless render.
     /// Paints two frames so a cache left by the first frame also shows up.
     fn painted_text_rows(doc: &mut Doc) -> Vec<String> {
+        let ctx = eframe::egui::Context::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = one_text_frame(&ctx, doc);
+        }
+        texts
+    }
+
+    /// Text painted by one frame of the text view, from a headless render. Reuse
+    /// `ctx` to paint real consecutive frames.
+    fn one_text_frame(ctx: &eframe::egui::Context, doc: &mut Doc) -> Vec<String> {
         fn collect(shape: &eframe::egui::Shape, out: &mut Vec<String>) {
             match shape {
                 eframe::egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
@@ -4466,7 +4477,6 @@ mod tests {
                 _ => {}
             }
         }
-        let ctx = eframe::egui::Context::default();
         let input = eframe::egui::RawInput {
             screen_rect: Some(eframe::egui::Rect::from_min_size(
                 eframe::egui::Pos2::ZERO,
@@ -4474,26 +4484,23 @@ mod tests {
             )),
             ..Default::default()
         };
+        let mut frame = ctx.run_ui(input, |ui| {
+            let cx = crate::view::textview::TextViewCtx {
+                source: &doc.buffer,
+                index: &doc.index,
+                frozen: doc.frozen,
+                keys_blocked: true,
+                encoding: doc.encoding,
+            };
+            let _ = doc.text_view.show(ui, &cx, &mut doc.sel);
+        });
+        frame.textures_delta.clear();
         let mut texts = Vec::new();
-        for _ in 0..2 {
-            let mut frame = ctx.run_ui(input.clone(), |ui| {
-                let cx = crate::view::textview::TextViewCtx {
-                    source: &doc.buffer,
-                    index: &doc.index,
-                    frozen: doc.frozen,
-                    keys_blocked: true,
-                    encoding: doc.encoding,
-                };
-                let _ = doc.text_view.show(ui, &cx, &mut doc.sel);
-            });
-            frame.textures_delta.clear();
-            texts.clear();
-            for clipped in &frame.shapes {
-                collect(&clipped.shape, &mut texts);
-            }
-            // The debug codec marker is not a document row.
-            texts.retain(|text| !text.starts_with("codec: "));
+        for clipped in &frame.shapes {
+            collect(&clipped.shape, &mut texts);
         }
+        // The debug codec marker is not a document row.
+        texts.retain(|text| !text.starts_with("codec: "));
         texts
     }
 
@@ -4542,6 +4549,76 @@ mod tests {
             }
             assert_ne!(texts, old_rows, "frame {frame} must not paint the old text");
         }
+    }
+
+    #[test]
+    fn a_utf8_bom_csv_reinterpreted_as_utf16_le_drops_the_old_rows() {
+        // The user's file: an accented CSV with a UTF-8 BOM, opened as UTF-8 and
+        // then re-interpreted as UTF-16 LE. Both views must show the new decode,
+        // and the first row must not keep the old text.
+        let dir = TempDir::new();
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes
+            .extend_from_slice("id,prénom,ville\r\n1,José,Montréal\r\n2,Åsa,Zürich\r\n".as_bytes());
+        let path = dir.file("accents.csv", &bytes);
+        let mut doc = Doc::new(open_blocking(&path).unwrap(), 1, Box::new(|| {}));
+        assert_eq!(doc.encoding, Encoding::Utf8);
+        assert!(doc.showing_table(), "a CSV opens in the table preview");
+        doc.ensure_table(Box::new(|| {})).unwrap();
+
+        let ctx = eframe::egui::Context::default();
+        let old_rows = one_text_frame(&ctx, &mut doc);
+        let old_table = painted_table_texts(&doc);
+        assert!(
+            old_rows
+                .iter()
+                .any(|text| text.trim_start_matches('\u{feff}') == "id,prénom,ville"),
+            "the UTF-8 header row must be painted first: {old_rows:?}"
+        );
+        assert!(
+            old_table.iter().any(|text| text == "prénom"),
+            "the UTF-8 table header must be painted: {old_table:?}"
+        );
+
+        doc.reinterpret(Encoding::Utf16Le).unwrap();
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        assert!(!doc.frozen, "a re-interpret must not leave a frozen view");
+
+        // Oracle: what these exact bytes say in UTF-16 LE, with no BOM.
+        let (decoded, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes);
+        let expected: Vec<String> = decoded
+            .split('\n')
+            .map(|line| line.trim_end_matches('\r').to_owned())
+            .filter(|line| !line.is_empty())
+            .collect();
+
+        // Frame by frame in one context: the user sees the first frame.
+        for frame in 0..2 {
+            let rows = one_text_frame(&ctx, &mut doc);
+            for line in &expected {
+                assert!(
+                    rows.iter().any(|text| text == line),
+                    "frame {frame} must paint {line:?} from the UTF-16 LE view: {rows:?}"
+                );
+            }
+            assert!(
+                !rows
+                    .iter()
+                    .any(|text| text.trim_start_matches('\u{feff}') == "id,prénom,ville"),
+                "frame {frame} still paints the old UTF-8 first row: {rows:?}"
+            );
+        }
+
+        let table = painted_table_texts(&doc);
+        assert!(
+            !table.iter().any(|text| text == "prénom"),
+            "the table preview still paints the old UTF-8 header: {table:?}"
+        );
+        let first_cell = expected[0].split(',').next().unwrap_or_default();
+        assert!(
+            table.iter().any(|text| text == first_cell),
+            "the table header must come from the UTF-16 LE view: {table:?}"
+        );
     }
 
     #[test]
