@@ -515,6 +515,8 @@ pub struct WhimApp {
     restore_pending: HashMap<u64, (u64, u64)>,
     /// Disk state of the File > Recent Files rows, checked on a worker thread.
     recent_probe: RecentProbe,
+    /// Disk state of the Settings → Files rows, checked on a worker thread.
+    settings_probe: RecentProbe,
     /// Tests and bench runs must not write the real user config/session.
     persist_session: bool,
 }
@@ -627,6 +629,7 @@ impl WhimApp {
             incoming: None,
             restore_pending: HashMap::new(),
             recent_probe: RecentProbe::default(),
+            settings_probe: RecentProbe::default(),
             persist_session: false,
         }
     }
@@ -1075,6 +1078,7 @@ impl WhimApp {
                                     section,
                                     &mut draft,
                                     &self.config.recent_paths,
+                                    &mut self.settings_probe,
                                     &mut actions,
                                 );
                             });
@@ -1156,6 +1160,9 @@ impl WhimApp {
             }
             return;
         }
+        // The window is gone: the Files list checks the disk again when it
+        // next shows.
+        self.settings_probe.close();
         // Closing commits a scale the user was still adjusting.
         if let Some((scale, _)) = self.scale_pending.take() {
             self.apply_ui_scale(ctx, scale);
@@ -3738,8 +3745,12 @@ fn settings_body(
     section: SettingsSection,
     draft: &mut SettingsDraft,
     recents: &[String],
+    probe: &mut RecentProbe,
     actions: &mut SettingsActions,
 ) {
+    // Fed on every frame the body draws: Files is the only section that lists
+    // the recent files, so a switch away from it closes the edge too.
+    probe.frame(ui.ctx(), recents, section == SettingsSection::Files);
     match section {
         SettingsSection::General => {
             ui.heading("Theme");
@@ -3879,7 +3890,7 @@ fn settings_body(
                         for recent in recents {
                             let path = std::path::Path::new(recent);
                             let name = open::display_name(path);
-                            let exists = path.is_file();
+                            let exists = probe.exists(recent);
                             if ui
                                 .add_enabled(exists, egui::Button::new(name).frame(false))
                                 .on_hover_text(path.display().to_string())
@@ -3954,11 +3965,11 @@ fn settings_body(
     }
 }
 
-/// Disk state of File > Recent Files. One `is_file` call can take seconds when
-/// a recent path sits on an offline network drive, so the check runs on a
-/// worker thread. The menu never waits on a slow path. The rows use the last
-/// answer. A path with no answer yet stays enabled, and an opening of it
-/// reports its own error.
+/// Disk state of a recent-files list. File > Recent Files and Settings → Files
+/// each keep one. One `is_file` call can take seconds when a recent path sits
+/// on an offline network drive, so the check runs on a worker thread. The list
+/// never waits on a slow path. The rows use the last answer. A path with no
+/// answer yet stays enabled, and an opening of it reports its own error.
 #[derive(Default)]
 struct RecentProbe {
     /// One `(path, alive)` pair per path of the last answer, in the order
@@ -3966,20 +3977,26 @@ struct RecentProbe {
     rows: Vec<(String, bool)>,
     /// The check in flight, if any.
     pending: Option<Receiver<Vec<(String, bool)>>>,
-    /// The submenu was open on the last frame.
+    /// The list was on screen on the last frame.
     open: bool,
 }
 
 impl RecentProbe {
-    /// Feeds one frame of the submenu. `open` is false on every frame the
-    /// submenu is not drawn, so a close shows up as an edge.
+    /// Feeds one frame of the list. `open` is false on every frame the list is
+    /// not drawn, so a close shows up as an edge.
     fn frame(&mut self, ctx: &egui::Context, recents: &[String], open: bool) {
         self.poll();
         if open && !self.open {
-            // The submenu just opened: check the disk again, off the UI thread.
+            // The list just appeared: check the disk again, off the UI thread.
             self.start(ctx, recents);
         }
         self.open = open;
+    }
+
+    /// Marks the list as gone from the screen, so the next time it appears
+    /// checks the disk again. For a list that stops drawing as a whole.
+    fn close(&mut self) {
+        self.open = false;
     }
 
     /// True when `path` was on disk at the last check, or is not checked yet.
@@ -6670,9 +6687,10 @@ mod tests {
             ..Default::default()
         };
         let mut actions = SettingsActions::default();
+        let mut probe = RecentProbe::default();
         let output = ctx.run_ui(input, |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                settings_body(ui, section, draft, recents, &mut actions);
+                settings_body(ui, section, draft, recents, &mut probe, &mut actions);
             });
         });
         let painted = strip_painted(&output)
@@ -6731,6 +6749,69 @@ mod tests {
             markdown.iter().any(|text| text == "Horizontal margin"),
             "{markdown:?}"
         );
+    }
+
+    /// Draws the Settings → Files section once, so the probe sees a frame.
+    fn draw_settings_files(
+        ctx: &egui::Context,
+        draft: &mut SettingsDraft,
+        recents: &[String],
+        probe: &mut RecentProbe,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(700.0, 520.0),
+            )),
+            ..Default::default()
+        };
+        let mut actions = SettingsActions::default();
+        let output = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                settings_body(
+                    ui,
+                    SettingsSection::Files,
+                    draft,
+                    recents,
+                    probe,
+                    &mut actions,
+                );
+            });
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn settings_recent_rows_use_the_worker_check() {
+        let dir = TempDir::new();
+        let live = dir.file("live.txt", b"x");
+        let gone = dir.path().join("gone.txt");
+        let recents = vec![
+            live.to_str().unwrap().to_owned(),
+            gone.to_str().unwrap().to_owned(),
+        ];
+        let ctx = egui::Context::default();
+        let mut draft = SettingsDraft::from_config(&Config::default());
+        let mut probe = RecentProbe::default();
+        // The first draw starts the check; later draws only take its answer.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while (probe.pending.is_some() || probe.rows.is_empty()) && Instant::now() < deadline {
+            draw_settings_files(&ctx, &mut draft, &recents, &mut probe);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(probe.pending.is_none(), "the check reports back");
+        assert!(!probe.exists(&recents[1]), "a missing file greys out");
+        assert!(probe.exists(&recents[0]), "an existing file stays enabled");
+
+        // A file that goes away while the section stays up does not re-check.
+        std::fs::remove_file(&live).unwrap();
+        draw_settings_files(&ctx, &mut draft, &recents, &mut probe);
+        assert!(probe.exists(&recents[0]), "an open list keeps its answer");
+
+        // Closing the window is a close edge: the next opening checks again.
+        probe.close();
+        draw_settings_files(&ctx, &mut draft, &recents, &mut probe);
+        assert!(probe.pending.is_some(), "a reopening starts a new check");
     }
 
     #[test]
