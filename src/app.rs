@@ -488,6 +488,8 @@ pub struct WhimApp {
     /// expires. The UI keeps its current size until the user pauses.
     scale_pending: Option<(u32, Instant)>,
     show_about: bool,
+    /// Help > Keyboard Shortcuts window is open.
+    show_shortcuts: bool,
     /// App icon uploaded for the About window on first use.
     about_icon: Option<egui::TextureHandle>,
     /// View > Show codec marker: name the codec of every painted row.
@@ -617,6 +619,7 @@ impl WhimApp {
             ui_scale_dirty: true,
             scale_pending: None,
             show_about: false,
+            show_shortcuts: false,
             about_icon: None,
             diag_codec: false,
             encoding_menu_open: false,
@@ -896,6 +899,22 @@ impl WhimApp {
             self.status.show("Version copied", None);
         }
         self.show_about = open && !close;
+    }
+
+    /// Help > Keyboard Shortcuts: the keys the app listens for, grouped like
+    /// the menus. Split from `update` so a headless test can lay it out.
+    fn shortcuts_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut close = false;
+        let groups = Shortcuts::new().groups(ctx);
+        egui::Window::new("Keyboard Shortcuts")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .max_width(460.0)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| shortcuts_card(ui, &groups, &mut close));
+        self.show_shortcuts = open && !close;
     }
 
     /// One paste-ready report for an encoding or rendering problem (Help >
@@ -4139,7 +4158,7 @@ impl WhimApp {
         if !self.copy_dialog.shown() {
             return false;
         }
-        if !ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if !ctx.input_mut(|i| i.consume_shortcut(&Shortcuts::escape())) {
             return false;
         }
         self.copy_dialog.open = false;
@@ -4160,6 +4179,10 @@ impl WhimApp {
         }
         if self.show_settings {
             self.set_settings_open(ctx, false);
+            return true;
+        }
+        if self.show_shortcuts {
+            self.show_shortcuts = false;
             return true;
         }
         if self.show_about {
@@ -4368,87 +4391,63 @@ impl eframe::App for WhimApp {
         // before the tab strip lays out this frame.
         let mut recent_after_ui: Option<PathBuf> = None;
 
-        // Global shortcuts.
-        let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
-        let new_tab_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::T);
-        let close_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::W);
-        // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs on every platform. Ctrl (not
-        // Command) because Cmd+Tab is the macOS app switcher.
-        let next_tab_sc = KeyboardShortcut::new(Modifiers::CTRL, Key::Tab);
-        let prev_tab_sc = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab);
-        let quit_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Q);
-        let open_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::O);
-        let save_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::S);
-        let save_as_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
-        let undo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Z);
-        let redo_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Y);
-        let redo_shift_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
-        let cut_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::X);
-        let copy_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::C);
-        let paste_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::V);
-        let select_all_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
-        let goto_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::G);
-        let find_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::F);
-        let replace_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::H);
-        // Ctrl+H now opens Replace; hex view moves to Ctrl+Shift+H.
-        let hex_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::H);
-        let wrap_sc = KeyboardShortcut::new(Modifiers::ALT, Key::Z);
-        let markdown_sc = KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, Key::M);
-        let settings_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::Comma);
+        // Global shortcuts, defined once in `Shortcuts` so the Help window
+        // lists exactly the keys this loop listens for.
+        let sc = Shortcuts::new();
 
-        if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&settings_sc)) {
+        if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&sc.settings)) {
             self.set_settings_open(&ctx, true);
         }
         // Settings is modal: commands behind it are disabled until it closes.
         if !self.show_settings {
-            if ui.input_mut(|i| i.consume_shortcut(&quit_sc)) && self.commit_all_table_edits() {
+            if ui.input_mut(|i| i.consume_shortcut(&sc.quit)) && self.commit_all_table_edits() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            if ui.input_mut(|i| i.consume_shortcut(&new_sc)) {
+            if ui.input_mut(|i| i.consume_shortcut(&sc.new)) {
                 self.new_tab();
             }
-            if ui.input_mut(|i| i.consume_shortcut(&new_tab_sc)) {
+            if ui.input_mut(|i| i.consume_shortcut(&sc.new_tab)) {
                 // Ctrl+T (05-02, OPEN-01): new Untitled tab after the active one.
                 self.add_tab();
             }
             if !self.tabs.is_empty() {
                 let count = self.tabs.len();
                 let target = ui.input_mut(|i| {
-                    tab_cycle_target(i, self.active, count, &next_tab_sc, &prev_tab_sc)
+                    tab_cycle_target(i, self.active, count, &sc.next_tab, &sc.prev_tab)
                 });
                 if let Some(target) = target {
                     self.activate(target);
                 }
             }
-            if ui.input_mut(|i| i.consume_shortcut(&close_sc)) {
+            if ui.input_mut(|i| i.consume_shortcut(&sc.close)) {
                 // Ctrl+W (05-02): close the active tab through the prompt flow.
                 // Deferred until after the central panel, like saves.
                 close_after_ui = Some(self.active);
             }
-            if ui.input_mut(|i| i.consume_shortcut(&open_sc)) && self.pending_dialog.is_none() {
+            if ui.input_mut(|i| i.consume_shortcut(&sc.open)) && self.pending_dialog.is_none() {
                 self.pending_dialog = Some(open_dialog_worker(ctx.clone(), self.last_dir.clone()));
             }
             if self.active_doc().is_some() {
-                if ui.input_mut(|i| i.consume_shortcut(&hex_sc))
+                if ui.input_mut(|i| i.consume_shortcut(&sc.hex))
                     && let Some(doc) = self.active_doc_mut()
                 {
                     doc.toggle_mode();
-                } else if ui.input_mut(|i| i.consume_shortcut(&replace_sc)) {
+                } else if ui.input_mut(|i| i.consume_shortcut(&sc.replace)) {
                     self.open_search(true);
-                } else if ui.input_mut(|i| i.consume_shortcut(&find_sc)) {
+                } else if ui.input_mut(|i| i.consume_shortcut(&sc.find)) {
                     self.open_search(false);
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&save_sc)) {
+                if ui.input_mut(|i| i.consume_shortcut(&sc.save)) {
                     save_after_ui = true;
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&save_as_sc)) {
+                if ui.input_mut(|i| i.consume_shortcut(&sc.save_as)) {
                     save_as_after_ui = true;
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&goto_sc)) {
+                if ui.input_mut(|i| i.consume_shortcut(&sc.goto)) {
                     self.goto_visible = true;
                     self.goto_just_opened = true;
                 }
-                if ui.input_mut(|i| i.consume_shortcut(&wrap_sc))
+                if ui.input_mut(|i| i.consume_shortcut(&sc.wrap))
                     && let Some(doc) = self.active_doc_mut()
                     && !doc.showing_rendered()
                 {
@@ -4459,7 +4458,7 @@ impl eframe::App for WhimApp {
                         ctx.request_repaint_after(NOTICE_TTL);
                     }
                 }
-                if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&markdown_sc)) {
+                if !self.copy_dialog.shown() && ui.input_mut(|i| i.consume_shortcut(&sc.markdown)) {
                     self.toggle_markdown_active();
                 }
                 if !self.goto_visible
@@ -4481,7 +4480,7 @@ impl eframe::App for WhimApp {
                             .is_some_and(|doc| doc.tail || doc.read_only);
                     if can_undo_document
                         && ui.input_mut(|i| {
-                            i.consume_shortcut(&redo_shift_sc) || i.consume_shortcut(&redo_sc)
+                            i.consume_shortcut(&sc.redo_shift) || i.consume_shortcut(&sc.redo)
                         })
                         && self.commit_table_edit(self.active)
                         && let Some(doc) = self.active_doc_mut()
@@ -4492,7 +4491,7 @@ impl eframe::App for WhimApp {
                             .ensure_caret_visible(&doc.buffer, doc.sel.head);
                     }
                     if can_undo_document
-                        && ui.input_mut(|i| i.consume_shortcut(&undo_sc))
+                        && ui.input_mut(|i| i.consume_shortcut(&sc.undo))
                         && self.commit_table_edit(self.active)
                         && let Some(doc) = self.active_doc_mut()
                         && doc.undo()
@@ -4503,14 +4502,14 @@ impl eframe::App for WhimApp {
                     }
                     if !table_view
                         && !markdown_view
-                        && ui.input_mut(|i| i.consume_shortcut(&copy_sc))
+                        && ui.input_mut(|i| i.consume_shortcut(&sc.copy))
                     {
                         self.trigger_copy(&ctx);
                     }
                     if !table_view
                         && !markdown_view
                         && !self.active_doc().is_some_and(|doc| doc.tail)
-                        && ui.input_mut(|i| i.consume_shortcut(&cut_sc))
+                        && ui.input_mut(|i| i.consume_shortcut(&sc.cut))
                     {
                         self.trigger_cut(&ctx);
                     }
@@ -4521,7 +4520,7 @@ impl eframe::App for WhimApp {
                         && self
                             .active_doc()
                             .is_some_and(|doc| doc.mode == ViewMode::Hex)
-                        && ui.input_mut(|i| i.consume_shortcut(&paste_sc))
+                        && ui.input_mut(|i| i.consume_shortcut(&sc.paste))
                     {
                         self.paste_from_clipboard(&ctx);
                     }
@@ -4533,9 +4532,9 @@ impl eframe::App for WhimApp {
         // field; the global path only handles Enter when no widget is focused, so
         // the editor's normal newline is never swallowed.
         let search_open = self.active_tab().is_some_and(|tab| tab.search.open);
-        if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::F3)) {
+        if ui.input_mut(|i| i.consume_shortcut(&sc.find_prev)) {
             self.f3_nav(&ctx, false);
-        } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F3)) {
+        } else if ui.input_mut(|i| i.consume_shortcut(&sc.find_next)) {
             self.f3_nav(&ctx, true);
         } else if search_open && ctx.memory(|memory| memory.focused().is_none()) {
             if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
@@ -4555,26 +4554,26 @@ impl eframe::App for WhimApp {
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         }
 
-        let new_text = ctx.format_shortcut(&new_sc);
-        let new_tab_text = ctx.format_shortcut(&new_tab_sc);
-        let open_text = ctx.format_shortcut(&open_sc);
-        let save_text = ctx.format_shortcut(&save_sc);
-        let save_as_text = ctx.format_shortcut(&save_as_sc);
-        let quit_text = ctx.format_shortcut(&quit_sc);
-        let close_text = ctx.format_shortcut(&close_sc);
-        let undo_text = ctx.format_shortcut(&undo_sc);
-        let redo_text = ctx.format_shortcut(&redo_sc);
-        let cut_text_sc = ctx.format_shortcut(&cut_sc);
-        let copy_text_sc = ctx.format_shortcut(&copy_sc);
-        let paste_text_sc = ctx.format_shortcut(&paste_sc);
-        let select_all_text = ctx.format_shortcut(&select_all_sc);
-        let goto_text = ctx.format_shortcut(&goto_sc);
-        let find_text = ctx.format_shortcut(&find_sc);
-        let replace_text = ctx.format_shortcut(&replace_sc);
-        let hex_text = ctx.format_shortcut(&hex_sc);
-        let wrap_text = ctx.format_shortcut(&wrap_sc);
-        let markdown_text = ctx.format_shortcut(&markdown_sc);
-        let settings_text = ctx.format_shortcut(&settings_sc);
+        let new_text = ctx.format_shortcut(&sc.new);
+        let new_tab_text = ctx.format_shortcut(&sc.new_tab);
+        let open_text = ctx.format_shortcut(&sc.open);
+        let save_text = ctx.format_shortcut(&sc.save);
+        let save_as_text = ctx.format_shortcut(&sc.save_as);
+        let quit_text = ctx.format_shortcut(&sc.quit);
+        let close_text = ctx.format_shortcut(&sc.close);
+        let undo_text = ctx.format_shortcut(&sc.undo);
+        let redo_text = ctx.format_shortcut(&sc.redo);
+        let cut_text_sc = ctx.format_shortcut(&sc.cut);
+        let copy_text_sc = ctx.format_shortcut(&sc.copy);
+        let paste_text_sc = ctx.format_shortcut(&sc.paste);
+        let select_all_text = ctx.format_shortcut(&sc.select_all);
+        let goto_text = ctx.format_shortcut(&sc.goto);
+        let find_text = ctx.format_shortcut(&sc.find);
+        let replace_text = ctx.format_shortcut(&sc.replace);
+        let hex_text = ctx.format_shortcut(&sc.hex);
+        let wrap_text = ctx.format_shortcut(&sc.wrap);
+        let markdown_text = ctx.format_shortcut(&sc.markdown);
+        let settings_text = ctx.format_shortcut(&sc.settings);
 
         // Menu bar (24 pt).
         egui::Panel::top("menu")
@@ -4799,10 +4798,7 @@ impl eframe::App for WhimApp {
                             self.paste_from_clipboard(&ctx);
                             ui.close();
                         }
-                        let delete_text = ctx.format_shortcut(&KeyboardShortcut::new(
-                            Modifiers::NONE,
-                            Key::Delete,
-                        ));
+                        let delete_text = ctx.format_shortcut(&sc.delete);
                         let can_delete = self.active_doc().is_some_and(|doc| {
                             let editable = !doc.showing_rendered()
                                 && !doc.frozen
@@ -5017,6 +5013,11 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.menu_button("Help", |ui| {
+                        if ui.button("Keyboard Shortcuts").clicked() {
+                            self.show_shortcuts = true;
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.button("About Whim").clicked() {
                             self.show_about = true;
                             ui.close();
@@ -5876,12 +5877,10 @@ impl eframe::App for WhimApp {
         // Standard editor context menu. It reuses the same clipboard, selection
         // and undo paths as the shortcuts and the Edit menu.
         if let Some(response) = editor_response {
-            let cut_text = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::X));
-            let copy_text = ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::C));
-            let paste_text =
-                ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::V));
-            let select_all_text =
-                ctx.format_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, Key::A));
+            let cut_text = ctx.format_shortcut(&sc.cut);
+            let copy_text = ctx.format_shortcut(&sc.copy);
+            let paste_text = ctx.format_shortcut(&sc.paste);
+            let select_all_text = ctx.format_shortcut(&sc.select_all);
             response.context_menu(|ui| {
                 let (can_copy, can_cut, can_paste, can_select_all) = self.clipboard_actions();
                 if ui
@@ -6179,6 +6178,11 @@ impl eframe::App for WhimApp {
         if self.show_about {
             self.about_window(&ctx);
         }
+
+        // Keyboard shortcuts reference.
+        if self.show_shortcuts {
+            self.shortcuts_window(&ctx);
+        }
     }
 }
 
@@ -6259,6 +6263,207 @@ fn stage_label(version: &str) -> Option<String> {
     })
 }
 
+/// One row of the Keyboard Shortcuts window: what the keys do, then the keys.
+type ShortcutRow = (&'static str, String);
+
+/// Every key binding the app listens for, defined once.
+///
+/// The global shortcut loop and the Help > Keyboard Shortcuts list both read
+/// these values, so a changed key shows up in the window without a second edit.
+struct Shortcuts {
+    new: KeyboardShortcut,
+    new_tab: KeyboardShortcut,
+    close: KeyboardShortcut,
+    next_tab: KeyboardShortcut,
+    prev_tab: KeyboardShortcut,
+    quit: KeyboardShortcut,
+    open: KeyboardShortcut,
+    save: KeyboardShortcut,
+    save_as: KeyboardShortcut,
+    undo: KeyboardShortcut,
+    redo: KeyboardShortcut,
+    redo_shift: KeyboardShortcut,
+    cut: KeyboardShortcut,
+    copy: KeyboardShortcut,
+    paste: KeyboardShortcut,
+    delete: KeyboardShortcut,
+    select_all: KeyboardShortcut,
+    goto: KeyboardShortcut,
+    find: KeyboardShortcut,
+    replace: KeyboardShortcut,
+    hex: KeyboardShortcut,
+    wrap: KeyboardShortcut,
+    markdown: KeyboardShortcut,
+    settings: KeyboardShortcut,
+    find_next: KeyboardShortcut,
+    find_prev: KeyboardShortcut,
+    escape: KeyboardShortcut,
+}
+
+impl Shortcuts {
+    fn new() -> Self {
+        let key = |modifiers: Modifiers, key: Key| KeyboardShortcut::new(modifiers, key);
+        Self {
+            new: key(Modifiers::COMMAND, Key::N),
+            new_tab: key(Modifiers::COMMAND, Key::T),
+            close: key(Modifiers::COMMAND, Key::W),
+            // Ctrl+Tab / Ctrl+Shift+Tab cycle tabs on every platform. Ctrl (not
+            // Command) because Cmd+Tab is the macOS app switcher.
+            next_tab: key(Modifiers::CTRL, Key::Tab),
+            prev_tab: key(Modifiers::CTRL | Modifiers::SHIFT, Key::Tab),
+            quit: key(Modifiers::COMMAND, Key::Q),
+            open: key(Modifiers::COMMAND, Key::O),
+            save: key(Modifiers::COMMAND, Key::S),
+            save_as: key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
+            undo: key(Modifiers::COMMAND, Key::Z),
+            redo: key(Modifiers::COMMAND, Key::Y),
+            redo_shift: key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z),
+            cut: key(Modifiers::COMMAND, Key::X),
+            copy: key(Modifiers::COMMAND, Key::C),
+            paste: key(Modifiers::COMMAND, Key::V),
+            delete: key(Modifiers::NONE, Key::Delete),
+            select_all: key(Modifiers::COMMAND, Key::A),
+            goto: key(Modifiers::COMMAND, Key::G),
+            find: key(Modifiers::COMMAND, Key::F),
+            // Ctrl+H opens Replace; hex view moves to Ctrl+Shift+H.
+            replace: key(Modifiers::COMMAND, Key::H),
+            hex: key(Modifiers::COMMAND | Modifiers::SHIFT, Key::H),
+            wrap: key(Modifiers::ALT, Key::Z),
+            markdown: key(Modifiers::COMMAND | Modifiers::SHIFT, Key::M),
+            settings: key(Modifiers::COMMAND, Key::Comma),
+            find_next: key(Modifiers::NONE, Key::F3),
+            find_prev: key(Modifiers::SHIFT, Key::F3),
+            escape: Self::escape(),
+        }
+    }
+
+    /// Esc closes the top dialog or panel.
+    fn escape() -> KeyboardShortcut {
+        KeyboardShortcut::new(Modifiers::NONE, Key::Escape)
+    }
+
+    /// The list for Help > Keyboard Shortcuts, grouped like the menus. Every
+    /// key text comes from `format_shortcut`, so a Mac shows the Command symbol
+    /// where Windows and Linux show Ctrl. Rows that only describe a key (Page
+    /// Up/Down, the arrows) carry plain text.
+    fn groups(&self, ctx: &egui::Context) -> Vec<(&'static str, Vec<ShortcutRow>)> {
+        let keys = |shortcut: &KeyboardShortcut| ctx.format_shortcut(shortcut);
+        let key = |modifiers: Modifiers, key: Key| keys(&KeyboardShortcut::new(modifiers, key));
+        vec![
+            (
+                "File",
+                vec![
+                    ("New", keys(&self.new)),
+                    ("New tab", keys(&self.new_tab)),
+                    ("Open", keys(&self.open)),
+                    ("Save", keys(&self.save)),
+                    ("Save As", keys(&self.save_as)),
+                    ("Quit", keys(&self.quit)),
+                ],
+            ),
+            (
+                "Edit",
+                vec![
+                    ("Undo", keys(&self.undo)),
+                    (
+                        "Redo",
+                        format!("{} / {}", keys(&self.redo), keys(&self.redo_shift)),
+                    ),
+                    ("Cut", keys(&self.cut)),
+                    ("Copy", keys(&self.copy)),
+                    ("Paste", keys(&self.paste)),
+                    ("Delete selection", keys(&self.delete)),
+                    ("Select all", keys(&self.select_all)),
+                    ("Find", keys(&self.find)),
+                    ("Replace", keys(&self.replace)),
+                    ("Go to line or offset", keys(&self.goto)),
+                ],
+            ),
+            (
+                "Tabs",
+                vec![
+                    ("Close active tab", keys(&self.close)),
+                    ("Next tab", keys(&self.next_tab)),
+                    ("Previous tab", keys(&self.prev_tab)),
+                ],
+            ),
+            (
+                "View",
+                vec![
+                    ("Word wrap", keys(&self.wrap)),
+                    ("Hex view", keys(&self.hex)),
+                    ("Markdown preview", keys(&self.markdown)),
+                    ("Settings", keys(&self.settings)),
+                ],
+            ),
+            (
+                "Search",
+                vec![
+                    ("Find next", keys(&self.find_next)),
+                    ("Find previous", keys(&self.find_prev)),
+                    (
+                        "Find next or previous in the Find box",
+                        "Enter / Shift + Enter".to_owned(),
+                    ),
+                ],
+            ),
+            (
+                "Editor",
+                vec![
+                    ("Start of line", key(Modifiers::NONE, Key::Home)),
+                    ("End of line", key(Modifiers::NONE, Key::End)),
+                    ("Start of file", key(Modifiers::COMMAND, Key::Home)),
+                    ("End of file", key(Modifiers::COMMAND, Key::End)),
+                    ("Scroll one page", "Page Up / Page Down".to_owned()),
+                    ("Extend selection", "Shift + arrow keys".to_owned()),
+                    ("Switch hex column", key(Modifiers::NONE, Key::Tab)),
+                ],
+            ),
+            (
+                "Dialogs",
+                vec![("Close a dialog or panel", keys(&self.escape))],
+            ),
+        ]
+    }
+}
+
+/// The Keyboard Shortcuts body, separate from the window so a test can lay it
+/// out. Each group is a heading and a two-column grid: action, then keys.
+fn shortcuts_card(ui: &mut egui::Ui, groups: &[(&str, Vec<ShortcutRow>)], close: &mut bool) {
+    ui.set_min_width(400.0);
+    egui::ScrollArea::vertical()
+        .id_salt("shortcuts_body")
+        .max_height(420.0)
+        .show(ui, |ui| {
+            for (index, (title, rows)) in groups.iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(10.0);
+                }
+                ui.label(RichText::new(*title).strong());
+                egui::Grid::new(*title)
+                    .num_columns(2)
+                    .spacing([20.0, 3.0])
+                    .show(ui, |ui| {
+                        for (action, keys) in rows {
+                            ui.label(*action);
+                            ui.label(
+                                RichText::new(keys.as_str())
+                                    .monospace()
+                                    .color(theme::muted()),
+                            );
+                            ui.end_row();
+                        }
+                    });
+            }
+        });
+    ui.add_space(8.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if ui.button("Close").clicked() {
+            *close = true;
+        }
+    });
+}
+
 /// A menu entry whose checked marker comes from the monospace font.
 ///
 /// The bundled proportional font has no check mark, so `"\u{2713} Word wrap"` drew the
@@ -6332,6 +6537,82 @@ mod tests {
         assert!(!copied && !close, "no button reacts without input");
         // This test has no painter to take the icon upload.
         output.textures_delta.clear();
+    }
+
+    #[test]
+    fn the_shortcuts_card_lays_out_and_paints() {
+        let ctx = egui::Context::default();
+        let shortcuts = Shortcuts::new();
+        let groups = shortcuts.groups(&ctx);
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut close = false;
+        let mut width = 0.0;
+        let output = ctx.run_ui(input, |ui| {
+            shortcuts_card(ui, &groups, &mut close);
+            width = ui.min_rect().width();
+        });
+        assert!(width >= 400.0, "the card keeps its minimum width");
+        assert!(!output.shapes.is_empty(), "the card paints something");
+        assert!(!close, "Close does not react without input");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn the_shortcut_list_names_the_common_actions() {
+        let ctx = egui::Context::default();
+        let shortcuts = Shortcuts::new();
+        let groups = shortcuts.groups(&ctx);
+        // Every group has rows, and no row has an empty action or empty keys.
+        for (title, rows) in &groups {
+            assert!(!rows.is_empty(), "{title} lists at least one shortcut");
+            for (action, keys) in rows {
+                assert!(!action.is_empty(), "{title} names every action");
+                assert!(!keys.trim().is_empty(), "{action} names its keys");
+            }
+        }
+        let names = |wanted: &str| {
+            groups
+                .iter()
+                .flat_map(|(_, rows)| rows.iter())
+                .any(|(action, _)| *action == wanted)
+        };
+        for action in [
+            "New",
+            "Open",
+            "Save",
+            "Undo",
+            "Find",
+            "Replace",
+            "Next tab",
+            "Word wrap",
+            "Find next",
+            "Find previous",
+            "Close a dialog or panel",
+        ] {
+            assert!(names(action), "the list names {action}");
+        }
+        // The rows come from the same definitions the shortcut loop uses, so
+        // both redo keys and Esc are shown without a second list to edit.
+        let row = |wanted: &str| {
+            groups
+                .iter()
+                .flat_map(|(_, rows)| rows.iter())
+                .find(|(action, _)| *action == wanted)
+                .map(|(_, keys)| keys.clone())
+        };
+        assert_eq!(row("Save"), Some(ctx.format_shortcut(&shortcuts.save)));
+        assert_eq!(
+            row("Close a dialog or panel"),
+            Some(ctx.format_shortcut(&shortcuts.escape))
+        );
+        let redo = row("Redo").expect("Redo is listed");
+        assert!(redo.contains(&ctx.format_shortcut(&shortcuts.redo_shift)));
     }
 
     #[test]
