@@ -513,6 +513,8 @@ pub struct WhimApp {
     incoming: Option<Incoming>,
     /// Session positions waiting for a tab's background open to finish.
     restore_pending: HashMap<u64, (u64, u64)>,
+    /// Disk state of the File > Recent Files rows, checked on a worker thread.
+    recent_probe: RecentProbe,
     /// Tests and bench runs must not write the real user config/session.
     persist_session: bool,
 }
@@ -624,6 +626,7 @@ impl WhimApp {
             search_panel_height: 180.0,
             incoming: None,
             restore_pending: HashMap::new(),
+            recent_probe: RecentProbe::default(),
             persist_session: false,
         }
     }
@@ -3951,6 +3954,116 @@ fn settings_body(
     }
 }
 
+/// Disk state of File > Recent Files. One `is_file` call can take seconds when
+/// a recent path sits on an offline network drive, so the check runs on a
+/// worker thread. The menu never waits on a slow path. The rows use the last
+/// answer. A path with no answer yet stays enabled, and an opening of it
+/// reports its own error.
+#[derive(Default)]
+struct RecentProbe {
+    /// One `(path, alive)` pair per path of the last answer, in the order
+    /// they were checked. `alive` is true when the file was on disk.
+    rows: Vec<(String, bool)>,
+    /// The check in flight, if any.
+    pending: Option<Receiver<Vec<(String, bool)>>>,
+    /// The submenu was open on the last frame.
+    open: bool,
+}
+
+impl RecentProbe {
+    /// Feeds one frame of the submenu. `open` is false on every frame the
+    /// submenu is not drawn, so a close shows up as an edge.
+    fn frame(&mut self, ctx: &egui::Context, recents: &[String], open: bool) {
+        self.poll();
+        if open && !self.open {
+            // The submenu just opened: check the disk again, off the UI thread.
+            self.start(ctx, recents);
+        }
+        self.open = open;
+    }
+
+    /// True when `path` was on disk at the last check, or is not checked yet.
+    fn exists(&self, path: &str) -> bool {
+        self.rows
+            .iter()
+            .find(|(p, _)| p == path)
+            .is_none_or(|(_, alive)| *alive)
+    }
+
+    /// Starts one check of `recents` on a worker thread.
+    fn start(&mut self, ctx: &egui::Context, recents: &[String]) {
+        if self.pending.is_some() {
+            // The check of the previous opening still runs; keep its answer.
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = ctx.clone();
+        let work = recents.to_vec();
+        // If the spawn fails, `tx` drops with the closure and `poll` sees a
+        // closed channel, so the next opening tries again.
+        let _ = std::thread::Builder::new()
+            .name("whim-recent-check".to_owned())
+            .spawn(move || {
+                let rows = work
+                    .iter()
+                    .map(|p| (p.clone(), std::path::Path::new(p).is_file()))
+                    .collect();
+                let _ = tx.send(rows);
+                wake.request_repaint();
+            });
+        self.pending = Some(rx);
+    }
+
+    /// Takes the worker's answer, if it is ready.
+    fn poll(&mut self) {
+        let Some(rx) = &self.pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(rows) => {
+                self.rows = rows;
+                self.pending = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            // The worker stopped without an answer: the next opening retries.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+        }
+    }
+}
+
+/// One row of File > Recent Files: the name to show and the full path.
+fn recent_label(recent: &str) -> (String, String) {
+    let path = std::path::Path::new(recent);
+    (open::display_name(path), path.display().to_string())
+}
+
+/// File > Recent Files. A path whose file is gone stays listed but disabled, so
+/// a list never shrinks without the user acting. `probe` holds the disk state
+/// from the check that started when the submenu opened.
+fn recent_files_menu(
+    ui: &mut egui::Ui,
+    recents: &[String],
+    probe: &RecentProbe,
+) -> Option<PathBuf> {
+    if recents.is_empty() {
+        ui.label(RichText::new("No recent files").color(theme::muted()));
+        return None;
+    }
+    let mut picked = None;
+    for recent in recents {
+        let (name, full) = recent_label(recent);
+        if ui
+            .add_enabled(probe.exists(recent), egui::Button::new(name))
+            .on_hover_text(full)
+            .on_disabled_hover_text("The file is no longer on disk")
+            .clicked()
+        {
+            picked = Some(PathBuf::from(recent));
+        }
+    }
+    picked
+}
+
 /// One-line muted explanation under a Settings heading.
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.0).color(theme::muted()));
@@ -4234,6 +4347,9 @@ impl eframe::App for WhimApp {
         // Close commands also run after the central panel, so a cell edit typed
         // in this frame is committed before the close prompt is raised.
         let mut close_after_ui = None;
+        // A recent-file pick opens after the menu bar, so the new tab exists
+        // before the tab strip lays out this frame.
+        let mut recent_after_ui: Option<PathBuf> = None;
 
         // Global shortcuts.
         let new_sc = KeyboardShortcut::new(Modifiers::COMMAND, Key::N);
@@ -4471,6 +4587,20 @@ impl eframe::App for WhimApp {
                             }
                             ui.close();
                         }
+                        let mut recent_open = false;
+                        ui.menu_button("Recent Files", |ui| {
+                            recent_open = true;
+                            if let Some(path) =
+                                recent_files_menu(ui, &self.config.recent_paths, &self.recent_probe)
+                            {
+                                recent_after_ui = Some(path);
+                                ui.close();
+                            }
+                        });
+                        // Fed every frame the File menu draws, so the probe sees
+                        // the opening and the closing of the submenu.
+                        self.recent_probe
+                            .frame(&ctx, &self.config.recent_paths, recent_open);
                         let pending_table_edit = self
                             .active_tab()
                             .is_some_and(|t| t.markdown_table_states.has_pending_edit());
@@ -5856,6 +5986,10 @@ impl eframe::App for WhimApp {
             self.status.show_error(err);
         }
 
+        if let Some(path) = recent_after_ui {
+            self.open_or_focus(&ctx, path);
+        }
+
         // Deferred so this frame's text/table edits are included in the snapshot.
         if save_as_after_ui {
             self.trigger_save_as(&ctx);
@@ -6596,6 +6730,91 @@ mod tests {
         assert!(
             markdown.iter().any(|text| text == "Horizontal margin"),
             "{markdown:?}"
+        );
+    }
+
+    #[test]
+    fn recent_files_menu_lists_paths_and_greys_out_missing_files() {
+        let dir = TempDir::new();
+        let live = dir.file("live.txt", b"x");
+        let gone = dir.path().join("gone.txt");
+        let recents = vec![
+            live.to_str().unwrap().to_owned(),
+            gone.to_str().unwrap().to_owned(),
+        ];
+        assert_eq!(
+            recent_label(&recents[1]),
+            ("gone.txt".to_owned(), gone.display().to_string()),
+            "a missing file keeps its row"
+        );
+
+        let ctx = egui::Context::default();
+        let mut probe = RecentProbe::default();
+        assert!(
+            probe.exists(&recents[1]),
+            "before an answer lands a row stays usable"
+        );
+        // Opening the submenu starts exactly one check; the rows grey out when
+        // its answer lands.
+        probe.frame(&ctx, &recents, true);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while probe.pending.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+            probe.frame(&ctx, &recents, true);
+        }
+        assert!(probe.pending.is_none(), "the check reports back");
+        assert!(!probe.exists(&recents[1]), "a missing file greys out");
+        assert!(probe.exists(&recents[0]), "an existing file stays enabled");
+
+        // A close is an edge: the next opening checks the disk again.
+        probe.frame(&ctx, &recents, false);
+        probe.frame(&ctx, &recents, true);
+        assert!(probe.pending.is_some(), "a reopening starts a new check");
+
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320.0, 240.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            assert!(
+                recent_files_menu(ui, &recents, &probe).is_none(),
+                "no click, no pick"
+            );
+        });
+        let painted: Vec<String> = strip_painted(&output)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        output.drop_without_applying_deltas();
+        assert!(
+            painted.iter().any(|text| text == "live.txt")
+                && painted.iter().any(|text| text == "gone.txt"),
+            "{painted:?}"
+        );
+
+        let empty = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320.0, 240.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                recent_files_menu(ui, &[], &probe);
+            },
+        );
+        let painted: Vec<String> = strip_painted(&empty)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        empty.drop_without_applying_deltas();
+        assert!(
+            painted.iter().any(|text| text == "No recent files"),
+            "{painted:?}"
         );
     }
 

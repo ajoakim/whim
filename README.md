@@ -69,8 +69,8 @@ re-measured Windows only, so the Linux figure is projected until the CI `syntax-
   large files or very long lines by design.
 - A per-file encoding choice is remembered for the exact path. Renaming or moving the file forgets
   it, and detection runs again. Convert & Save still rewrites the bytes.
-- Editor font size applies to the text view only, not the hex or Markdown views. There is no
-  recent-files menu yet (recent paths are listed under Settings → Files).
+- Editor font size applies to the text view only, not the hex or Markdown views. Recent files are
+  in File > Recent Files and under Settings → Files.
 - macOS "Open with": Finder passes files as Apple Events, which the app does not handle yet. Windows
   and Linux associations work.
 - Manual GUI sign-off for the Phase 5 (encoding/tabs) and Phase 6 (search/replace/tail) flows, and a
@@ -167,7 +167,7 @@ variants; results are tracked in [docs/measurements.md](docs/measurements.md).
 7. **Syntax highlighting & Markdown view** — complete and included in the release builds: viewport
    highlighting, Markdown fences and search marking; custom syntax definitions pending.
 8. **OS integration, preferences & release** — CLI, single instance, Windows/Linux associations,
-   session restore, editor font size and the tag release workflow shipped; the recent-files menu,
+   session restore, editor font size, the recent-files menu and the tag release workflow shipped;
    macOS associations and publishing pending.
 
 ## License
