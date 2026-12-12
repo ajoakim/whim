@@ -6643,9 +6643,30 @@ mod tests {
         output.textures_delta.clear();
     }
 
+    /// A context that has already drawn one empty frame.
+    ///
+    /// A Mac asks the font for the Command symbol when it formats a shortcut,
+    /// and egui raises "No fonts available until first call to Context::run()"
+    /// before that first frame. Windows and Linux take the plain text path and
+    /// never touch the font, so only a Mac test noticed.
+    fn warmed_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |_| {});
+        // This test has no painter to take the font texture upload.
+        output.drop_without_applying_deltas();
+        ctx
+    }
+
     #[test]
     fn the_shortcuts_card_lays_out_and_paints() {
-        let ctx = egui::Context::default();
+        let ctx = warmed_context();
         let shortcuts = Shortcuts::new();
         let groups = shortcuts.groups(&ctx);
         let input = egui::RawInput {
@@ -6669,7 +6690,7 @@ mod tests {
 
     #[test]
     fn the_shortcut_list_names_the_common_actions() {
-        let ctx = egui::Context::default();
+        let ctx = warmed_context();
         let shortcuts = Shortcuts::new();
         let groups = shortcuts.groups(&ctx);
         // Every group has rows, and no row has an empty action or empty keys.
