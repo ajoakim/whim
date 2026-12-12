@@ -1087,6 +1087,7 @@ pub fn show_with_table_editing(
     };
     let hits = egui::Id::unique(("md_preview_hits", tab_id));
     ui.data_mut(|data| data.insert_temp(hits, Vec::<SpanHit>::new()));
+    ui.data_mut(|data| data.insert_temp(highlight_budget_id(), HIGHLIGHT_CHARS_PER_FRAME));
     let mut pointer = None;
     let vertical = style.vertical as f32;
     ui.add_space(vertical);
@@ -1383,16 +1384,33 @@ fn block_heights_id(tab_id: u64) -> egui::Id {
 /// to lay out, so this keeps a resize frame under about 3 ms.
 const REFILL_BLOCKS_PER_FRAME: usize = 64;
 
-/// True when a block's height changes with the text width. A table and a
-/// diagram barely reflow and cost far more to lay out, so they keep their height
-/// until they are painted again.
-fn reflows(block: &Block) -> bool {
+/// Tables and diagrams the background pass measures in one frame. One of them
+/// can cost as much as many paragraphs.
+const SLOW_BLOCKS_PER_FRAME: usize = 2;
+
+/// Code characters one preview frame may highlight.
+///
+/// The first frame of a 409 KB document holds 283 fences, and colouring every
+/// one of them before the page appears costs about 0.2 s. A fence over the
+/// budget paints in the plain text colour now and takes its colour on a later
+/// frame. The font and the layout stay the same, so nothing moves.
+const HIGHLIGHT_CHARS_PER_FRAME: usize = 20_000;
+
+/// Where a preview pass keeps what is left of its highlight budget.
+fn highlight_budget_id() -> egui::Id {
+    egui::Id::unique("md_highlight_budget")
+}
+
+/// A table or a diagram costs about as much to lay out as many paragraphs, so
+/// the background pass measures only a couple of them per frame. Their heights
+/// do change with the width, so they must be measured again after a resize.
+fn slow_to_lay_out(block: &Block) -> bool {
     match &block.kind {
-        BlockKind::Table { .. } => false,
-        BlockKind::Code { lang, .. } => !lang
+        BlockKind::Table { .. } => true,
+        BlockKind::Code { lang, .. } => lang
             .as_deref()
             .is_some_and(|language| language.eq_ignore_ascii_case("mermaid")),
-        _ => true,
+        _ => false,
     }
 }
 
@@ -1432,20 +1450,28 @@ fn refill_heights(
         hits,
         style,
     };
+    // Rounding up heights does not need colours, and the blocks in view have
+    // the first claim on the frame's highlight budget.
+    let saved = ui.data(|data| data.get_temp::<usize>(highlight_budget_id()));
+    ui.data_mut(|data| data.insert_temp(highlight_budget_id(), 0usize));
     let mut changed = false;
     let mut done = 0;
+    let mut slow = 0;
     while *cursor < doc.blocks.len() && done < REFILL_BLOCKS_PER_FRAME {
         let index = *cursor;
+        if !measured[index] && slow >= SLOW_BLOCKS_PER_FRAME && slow_to_lay_out(&doc.blocks[index])
+        {
+            // Leave the rest of the pass for a later frame rather than spend this
+            // one on a table or a diagram.
+            break;
+        }
         *cursor += 1;
         if measured[index] {
             continue;
         }
         let block = &doc.blocks[index];
-        if !reflows(block) {
-            // Keep the old height; the block is measured again when it paints.
-            measured[index] = true;
-            changed = true;
-            continue;
+        if slow_to_lay_out(block) {
+            slow += 1;
         }
         let top = scratch.cursor().top();
         render_block(&mut scratch, block, index, &mut paint);
@@ -1457,7 +1483,52 @@ fn refill_heights(
         }
         done += 1;
     }
+    match saved {
+        Some(saved) => {
+            ui.data_mut(|data| {
+                data.insert_temp(highlight_budget_id(), saved);
+            });
+        }
+        None => {
+            ui.data_mut(|data| {
+                data.remove_temp::<usize>(highlight_budget_id());
+            });
+        }
+    }
     changed
+}
+
+/// `highlight_block_cached`, but one frame pays for a bounded amount of new code
+/// text. `None` means "paint it plain for now": a repaint is asked for, so the
+/// colour arrives on a later frame.
+#[cfg(feature = "syntax")]
+fn highlight_within_budget(
+    ui: &Ui,
+    lang: Option<&str>,
+    text: &str,
+    style: MarkdownStyle,
+) -> Option<std::sync::Arc<Vec<crate::syntax::StyledSpan>>> {
+    let id = highlight_budget_id();
+    let allowed = match ui.data(|data| data.get_temp::<usize>(id)) {
+        Some(0) => false,
+        Some(left) if left < text.len() => {
+            // `0usize`: a bare `0` would store an i32 under the same key and
+            // leave the usize the budget is read from untouched.
+            ui.data_mut(|data| data.insert_temp(id, 0usize));
+            false
+        }
+        Some(left) => {
+            ui.data_mut(|data| data.insert_temp(id, left - text.len()));
+            true
+        }
+        // No frame budget is set: a direct paint, or a test.
+        None => true,
+    };
+    if !allowed {
+        ui.ctx().request_repaint();
+        return None;
+    }
+    crate::syntax::highlight_block_cached(lang, text, style.code())
 }
 
 /// What every block of one rendered document shares. Grouping it keeps the
@@ -1679,7 +1750,7 @@ fn render_code_text(
     #[cfg(not(feature = "syntax"))]
     let _ = lang;
     #[cfg(feature = "syntax")]
-    if let Some(spans) = crate::syntax::highlight_block_cached(lang, text, style.code()) {
+    if let Some(spans) = highlight_within_budget(ui, lang, text, style) {
         use eframe::egui::text::TextWrapping;
 
         let mut job = LayoutJob {
@@ -5455,6 +5526,34 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "syntax")]
+    #[test]
+    fn a_frame_highlights_only_its_budget_of_code() {
+        // Two fences, each over half the budget: the first one is coloured, the
+        // second waits for a later frame, and the frame spends what it has.
+        let code = "let value = 1;\n".repeat(1_000);
+        assert!(code.len() < HIGHLIGHT_CHARS_PER_FRAME);
+        assert!(code.len() * 2 > HIGHLIGHT_CHARS_PER_FRAME);
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(600.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            ui.data_mut(|data| data.insert_temp(highlight_budget_id(), HIGHLIGHT_CHARS_PER_FRAME));
+            let first = highlight_within_budget(ui, Some("rust"), &code, MarkdownStyle::default());
+            let second = highlight_within_budget(ui, Some("rust"), &code, MarkdownStyle::default());
+            let left = ui.data(|data| data.get_temp::<usize>(highlight_budget_id()));
+            assert!(first.is_some(), "the first fence is coloured");
+            assert!(second.is_none(), "the second waits for a later frame");
+            assert_eq!(left, Some(0), "the frame spends its whole budget");
+        });
+        output.drop_without_applying_deltas();
+    }
+
     #[test]
     fn preview_paints_only_the_blocks_in_view() {
         let mut source = String::new();
@@ -5512,6 +5611,69 @@ mod tests {
         assert!(
             !painted[1].contains(&199),
             "a block far below the viewport is skipped"
+        );
+    }
+
+    #[test]
+    fn a_resize_measures_the_tables_again() {
+        // Tables are left in place by a resize until the background pass reaches
+        // them, and that pass takes only a couple per frame. Every height must
+        // still be filled in, or the document would keep a stale layout.
+        let mut source = String::new();
+        for index in 0..20 {
+            source.push_str(&format!("A paragraph before table {index}.\n\n"));
+            source.push_str("| name | value |\n|---|---|\n| one | 1 |\n| two | 2 |\n\n");
+            source.push_str(&format!("A paragraph after table {index}.\n\n"));
+        }
+        let doc = parse(&source, false);
+        let ctx = egui::Context::default();
+        let mut states = TableUiStates::default();
+        fn draw(ctx: &egui::Context, doc: &MarkdownDoc, states: &mut TableUiStates, width: f32) {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    doc,
+                    1,
+                    states,
+                    0,
+                    MarkdownStyle::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+        }
+        let cache = |ctx: &egui::Context| {
+            ctx.data(|data| data.get_temp::<BlockHeights>(block_heights_id(1)))
+                .expect("height cache")
+        };
+        for _ in 0..3 {
+            draw(&ctx, &doc, &mut states, 600.0);
+        }
+        assert!(
+            cache(&ctx).measured.iter().all(|done| *done),
+            "the first frames measure the whole document"
+        );
+
+        draw(&ctx, &doc, &mut states, 480.0);
+        let mut frames = 0;
+        while cache(&ctx).measured.iter().any(|done| !done) {
+            draw(&ctx, &doc, &mut states, 480.0);
+            frames += 1;
+            assert!(frames < 200, "the table heights fill in");
+        }
+        let heights = cache(&ctx).heights;
+        assert_eq!(heights.len(), 60, "paragraph, table, paragraph for each");
+        assert!(
+            (0..20).all(|index| heights[index * 3 + 1] > 0.0),
+            "every table keeps a height"
         );
     }
 
