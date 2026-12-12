@@ -229,6 +229,10 @@ enum SaveFault {
     DiskFull,
     PermissionDenied,
     DestinationOpen,
+    /// Fails after the first chunk is already in the temp file.
+    MidStream,
+    /// Fails after the first patch is already written into the destination.
+    PatchWrite,
 }
 
 fn spawn_save_with_fault(
@@ -261,7 +265,7 @@ fn spawn_save_with_fault(
                     send(SaveMsg::Cancelled { generation });
                     return;
                 }
-                match patch_in_place(&path, expected, &patches) {
+                match patch_in_place_with_fault(&path, expected, &patches, fault) {
                     Ok(()) => {
                         send(SaveMsg::Done { generation, path });
                     }
@@ -399,6 +403,15 @@ fn rewrite_save(
                 break;
             }
             done += step as u64;
+            // Test-only: a disk that stops accepting data with part of the file
+            // already staged. The destination is never touched by this path.
+            if fault == Some(SaveFault::MidStream) && done > 0 && done < total {
+                outcome = Err(SaveFail::Failed(
+                    "cannot write the temporary save file: the disk stopped accepting data"
+                        .to_owned(),
+                ));
+                break;
+            }
             if done < total && last_sent.elapsed() >= PROGRESS_INTERVAL {
                 if !send(SaveMsg::Progress {
                     generation,
@@ -527,6 +540,18 @@ pub fn patch_in_place(
     expected: FileIdentity,
     patches: &[(u64, Vec<u8>)],
 ) -> io::Result<()> {
+    patch_in_place_with_fault(path, expected, patches, None)
+}
+
+/// [`patch_in_place`] with the test-only fault hook. `SaveFault::PatchWrite` fails
+/// after the first patch reaches the file, which is the only way a same-length
+/// overwrite can stop halfway: every patch is written straight into the target.
+fn patch_in_place_with_fault(
+    path: &Path,
+    expected: FileIdentity,
+    patches: &[(u64, Vec<u8>)],
+    fault: Option<SaveFault>,
+) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).open(path)?;
     // Check identity through the open handle to narrow the TOCTOU window.
     let meta = file.metadata()?;
@@ -540,12 +565,17 @@ pub fn patch_in_place(
             "file changed on disk since it was opened",
         ));
     }
+    let mut written = 0usize;
     for (offset, bytes) in patches {
         if bytes.is_empty() {
             continue;
         }
         file.seek(SeekFrom::Start(*offset))?;
         file.write_all(bytes)?;
+        written += 1;
+        if written == 1 && fault == Some(SaveFault::PatchWrite) {
+            return Err(io::Error::other("injected fault after the first patch"));
+        }
     }
     file.sync_all()
 }
@@ -1253,6 +1283,77 @@ mod tests {
                 "{fault:?} must remove its temp file"
             );
         }
+    }
+
+    #[test]
+    fn a_mid_stream_failure_leaves_the_original_and_removes_the_temp() {
+        let dir = TempDir::new();
+        let path = dir.file("half.bin", b"the original bytes");
+        // Two chunks, so the fault lands with the first one already staged.
+        let len = SAVE_CHUNK + 1024;
+        let mut pt = PieceTable::new_empty();
+        pt.insert(0, &vec![b'n'; len]);
+        let job = spawn_save_with_fault(
+            31,
+            rewrite_plan(&path, pt.len(), None),
+            pt.snapshot(),
+            Box::new(|| {}),
+            Some(SaveFault::MidStream),
+        );
+        match wait_for(&job) {
+            SaveMsg::Failed { error, .. } => {
+                assert!(error.contains("stopped accepting data"), "got: {error}")
+            }
+            other => panic!("an interrupted save must report a failure: {other:?}"),
+        }
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            b"the original bytes",
+            "an interrupted save must not touch the destination"
+        );
+        assert!(
+            tmp_files_left(dir.path()).is_empty(),
+            "an interrupted save must remove its half-written temp file"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_in_place_patch_reports_and_keeps_the_file_readable() {
+        let dir = TempDir::new();
+        let path = dir.file("patch.bin", b"abcdef");
+        let plan = SavePlan::InPlace {
+            path: path.clone(),
+            expected: FileIdentity {
+                len: 6,
+                modified: None,
+            },
+            patches: vec![(0, b"Z".to_vec()), (2, b"Y".to_vec())],
+        };
+        let job = spawn_save_with_fault(
+            32,
+            plan,
+            PieceTable::new_empty().snapshot(),
+            Box::new(|| {}),
+            Some(SaveFault::PatchWrite),
+        );
+        match wait_for(&job) {
+            SaveMsg::Failed { error, .. } => {
+                assert!(error.contains("injected fault"), "got: {error}")
+            }
+            other => panic!("an interrupted patch must report a failure: {other:?}"),
+        }
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            after.len(),
+            6,
+            "an interrupted patch never truncates or extends the file"
+        );
+        assert_eq!(&after[..1], b"Z", "the first patch did reach the file");
+        assert_eq!(
+            &after[2..],
+            b"cdef",
+            "later patches are not applied after the failure"
+        );
     }
 
     #[test]

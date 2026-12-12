@@ -3596,6 +3596,45 @@ mod tests {
         assert!(!doc.save_in_progress());
     }
 
+    #[test]
+    fn a_failed_save_keeps_the_document_dirty_and_its_journal() {
+        let dir = TempDir::new();
+        let path = dir.file("keep.txt", b"hello\n");
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        let jdir = TempDir::new();
+        attach_test_journal(&mut doc, jdir.path());
+        doc.apply_edit(0..0, b"x", EditOrigin::Text, false).unwrap();
+        assert!(doc.is_dirty());
+
+        // The folder does not exist, so the save fails before it writes anything.
+        let missing = dir.path().join("no-such-dir").join("keep.txt");
+        doc.start_save(missing, Box::new(|| {})).unwrap();
+        match finish_save(&mut doc) {
+            SaveOutcome::Failed(error) => {
+                assert!(
+                    !error.is_empty(),
+                    "the failure reaches the UI with a message"
+                )
+            }
+            other => panic!("a failed save must surface as Failed, got {other:?}"),
+        }
+        assert!(
+            !doc.save_in_progress(),
+            "the job finishes even when it failed"
+        );
+        assert!(doc.is_dirty(), "a failed save leaves the document unsaved");
+        assert!(
+            doc.journal.is_some(),
+            "the recovery journal must survive a failed save"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"hello\n",
+            "the original file is untouched"
+        );
+    }
+
     // ---- 05-01: streaming Convert & Save integration (ENC-02, ENC-03) ----
 
     #[test]
