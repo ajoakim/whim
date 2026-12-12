@@ -1146,14 +1146,33 @@ pub fn show_with_table_editing(
                     // below keep their place.
                     let heights_id = block_heights_id(tab_id);
                     let width = ui.available_width();
-                    let cached = ui
+                    let blocks = doc.blocks.len();
+                    let mut cache = ui
                         .data(|data| data.get_temp::<BlockHeights>(heights_id))
-                        .filter(|cache| cache.matches(revision, width, style, doc.blocks.len()));
-                    let measured = cached.is_some();
-                    let mut heights = cached
-                        .map(|cache| cache.heights)
-                        .unwrap_or_else(|| vec![0.0; doc.blocks.len()]);
-                    let mut changed = !measured;
+                        .filter(|cache| cache.reusable(revision, style, blocks));
+                    let mut changed = cache.is_none();
+                    if let Some(cache) = cache.as_mut()
+                        && (cache.width - width).abs() >= 0.5
+                    {
+                        // The window was resized. Keep the heights as a first
+                        // guess so every block stays roughly in place, and
+                        // measure them again a few at a time: laying out the
+                        // whole document in one frame stalls the resize.
+                        cache.width = width;
+                        cache.measured.fill(false);
+                        cache.cursor = 0;
+                        changed = true;
+                    }
+                    let mut heights = cache
+                        .as_ref()
+                        .map(|cache| cache.heights.clone())
+                        .unwrap_or_else(|| vec![0.0; blocks]);
+                    let mut measured = cache
+                        .as_ref()
+                        .map(|cache| cache.measured.clone())
+                        .unwrap_or_else(|| vec![false; blocks]);
+                    let mut cursor = cache.as_ref().map(|cache| cache.cursor).unwrap_or(0);
+                    let known = heights.iter().any(|height| *height > 0.0);
                     let clip = ui.clip_rect();
                     let mut action = None;
                     for (index, block) in doc.blocks.iter().enumerate() {
@@ -1163,7 +1182,7 @@ pub fn show_with_table_editing(
                         }
                         let top = ui.cursor().top();
                         let height = heights[index];
-                        let off_screen = measured
+                        let off_screen = known
                             && height > 0.0
                             && (top + height <= clip.top() || top >= clip.bottom());
                         if off_screen {
@@ -1178,8 +1197,29 @@ pub fn show_with_table_editing(
                                 heights[index] = drawn;
                                 changed = true;
                             }
+                            if !measured[index] {
+                                measured[index] = true;
+                                changed = true;
+                            }
                         }
                         ui.add_space(6.0);
+                    }
+                    // Fill in the heights that the resize has not reached yet,
+                    // a few per frame, so no frame lays out the whole document.
+                    if refill_heights(
+                        ui,
+                        doc,
+                        &mut heights,
+                        &mut measured,
+                        &mut cursor,
+                        tab_id,
+                        revision,
+                        marks,
+                        style,
+                    ) {
+                        changed = true;
+                        // Keep filling them in on the next frames, even idle.
+                        ui.ctx().request_repaint();
                     }
                     if changed {
                         ui.data_mut(|data| {
@@ -1189,8 +1229,10 @@ pub fn show_with_table_editing(
                                     revision,
                                     width,
                                     style,
-                                    blocks: doc.blocks.len(),
+                                    blocks,
                                     heights,
+                                    measured,
+                                    cursor,
                                 },
                             );
                         });
@@ -1311,8 +1353,9 @@ fn column_margin(available: f32, style: MarkdownStyle) -> f32 {
 }
 
 /// Measured height of every block of the document on screen. A later frame
-/// uses it to skip the blocks that are off screen. The key covers everything
-/// that changes a block's height, so a stale measurement is never used.
+/// uses it to skip the blocks that are off screen. The key covers the document,
+/// its style and its block count. A new width keeps the heights as a first
+/// guess and measures them again in the background.
 #[derive(Clone)]
 struct BlockHeights {
     revision: u64,
@@ -1320,19 +1363,101 @@ struct BlockHeights {
     style: MarkdownStyle,
     blocks: usize,
     heights: Vec<f32>,
+    /// Blocks whose height is measured at `width`.
+    measured: Vec<bool>,
+    /// Where the background pass continues.
+    cursor: usize,
 }
 
 impl BlockHeights {
-    fn matches(&self, revision: u64, width: f32, style: MarkdownStyle, blocks: usize) -> bool {
-        self.revision == revision
-            && self.blocks == blocks
-            && self.style == style
-            && (self.width - width).abs() < 0.5
+    fn reusable(&self, revision: u64, style: MarkdownStyle, blocks: usize) -> bool {
+        self.revision == revision && self.blocks == blocks && self.style == style
     }
 }
 
 fn block_heights_id(tab_id: u64) -> egui::Id {
     egui::Id::unique(("md_block_heights", tab_id))
+}
+
+/// Blocks the background pass measures in one frame. A block costs about 0.04 ms
+/// to lay out, so this keeps a resize frame under about 3 ms.
+const REFILL_BLOCKS_PER_FRAME: usize = 64;
+
+/// True when a block's height changes with the text width. A table and a
+/// diagram barely reflow and cost far more to lay out, so they keep their height
+/// until they are painted again.
+fn reflows(block: &Block) -> bool {
+    match &block.kind {
+        BlockKind::Table { .. } => false,
+        BlockKind::Code { lang, .. } => !lang
+            .as_deref()
+            .is_some_and(|language| language.eq_ignore_ascii_case("mermaid")),
+        _ => true,
+    }
+}
+
+/// Measures the next blocks whose height is unknown at the current width and
+/// returns true when it changed a height. The blocks are laid out in a hidden
+/// child ui, so only their heights leave the pass; nothing of it is drawn.
+#[allow(clippy::too_many_arguments)]
+fn refill_heights(
+    ui: &mut Ui,
+    doc: &MarkdownDoc,
+    heights: &mut [f32],
+    measured: &mut [bool],
+    cursor: &mut usize,
+    tab_id: u64,
+    revision: u64,
+    marks: PreviewMarks<'_>,
+    style: MarkdownStyle,
+) -> bool {
+    if *cursor >= doc.blocks.len() && measured.iter().all(|done| *done) {
+        return false;
+    }
+    let width = ui.available_width();
+    let mut scratch = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(width, 100_000.0),
+    )));
+    scratch.set_clip_rect(egui::Rect::NOTHING);
+    let mut states = TableUiStates::default();
+    let hits = egui::Id::unique(("md_measure_hits", tab_id));
+    scratch.data_mut(|data| data.insert_temp(hits, Vec::<SpanHit>::new()));
+    let mut paint = BlockPaint {
+        tab_id,
+        states: &mut states,
+        revision,
+        allow_table_editing: false,
+        marks,
+        hits,
+        style,
+    };
+    let mut changed = false;
+    let mut done = 0;
+    while *cursor < doc.blocks.len() && done < REFILL_BLOCKS_PER_FRAME {
+        let index = *cursor;
+        *cursor += 1;
+        if measured[index] {
+            continue;
+        }
+        let block = &doc.blocks[index];
+        if !reflows(block) {
+            // Keep the old height; the block is measured again when it paints.
+            measured[index] = true;
+            changed = true;
+            continue;
+        }
+        let top = scratch.cursor().top();
+        render_block(&mut scratch, block, index, &mut paint);
+        let height = scratch.cursor().top() - top;
+        if height > 0.0 {
+            heights[index] = height;
+            measured[index] = true;
+            changed = true;
+        }
+        done += 1;
+    }
+    changed
 }
 
 /// What every block of one rendered document shares. Grouping it keeps the
@@ -5387,6 +5512,94 @@ mod tests {
         assert!(
             !painted[1].contains(&199),
             "a block far below the viewport is skipped"
+        );
+    }
+
+    #[test]
+    fn resizing_refills_the_heights_a_few_blocks_per_frame() {
+        let mut source = String::new();
+        for index in 0..200 {
+            source.push_str(&format!(
+                "Paragraph {index} explains one more part of the document, with enough words to wrap onto several lines in a narrow window, so that a resize changes the height of nearly every block in this test file.\n\n"
+            ));
+        }
+        let doc = parse(&source, false);
+        let ctx = egui::Context::default();
+        let mut states = TableUiStates::default();
+        fn draw(
+            ctx: &egui::Context,
+            doc: &MarkdownDoc,
+            states: &mut TableUiStates,
+            width: f32,
+        ) -> egui::FullOutput {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 400.0),
+                )),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    doc,
+                    1,
+                    states,
+                    0,
+                    MarkdownStyle::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            frame
+        }
+        let cache = |ctx: &egui::Context| {
+            ctx.data(|data| data.get_temp::<BlockHeights>(block_heights_id(1)))
+                .expect("height cache")
+        };
+        for _ in 0..2 {
+            draw(&ctx, &doc, &mut states, 600.0);
+        }
+        let wide = cache(&ctx);
+        assert!(
+            wide.measured.iter().all(|done| *done),
+            "the first frames measure the whole document"
+        );
+        let before = wide.heights;
+
+        // A narrower window keeps the heights but must not lay out the whole
+        // document again in one frame: only the blocks in view are painted.
+        let frame = draw(&ctx, &doc, &mut states, 480.0);
+        let painted = painted_paragraphs(&frame);
+        assert!(
+            painted.len() < 60,
+            "a resize frame paints only the blocks in view, got {}",
+            painted.len()
+        );
+        assert!(
+            cache(&ctx).measured.iter().any(|done| !done),
+            "the other heights are filled in later"
+        );
+
+        let mut frames = 0;
+        while cache(&ctx).measured.iter().any(|done| !done) {
+            draw(&ctx, &doc, &mut states, 480.0);
+            frames += 1;
+            assert!(frames < 200, "the heights fill in within a few frames");
+        }
+        let after = cache(&ctx).heights;
+        assert_eq!(after.len(), 200);
+        assert!(
+            after
+                .iter()
+                .zip(&before)
+                .any(|(new, old)| (new - old).abs() > 1.0),
+            "the narrower window changes the wrapped heights"
+        );
+        assert!(
+            frames < 20,
+            "the whole document fills in within 20 frames, took {frames}"
         );
     }
 }
