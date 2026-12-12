@@ -480,6 +480,17 @@ impl Doc {
         Ok(())
     }
 
+    /// A short fingerprint of the file: its length and a hash of the first 4 KiB.
+    /// The config keeps it next to a codec choice, so a renamed or copied file
+    /// can find that choice again.
+    pub fn content_stamp(&self) -> Option<String> {
+        use std::hash::{Hash, Hasher};
+        let bytes = read_clamped(&self.buffer, 0, 4096).ok()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        Some(format!("{}:{:016x}", self.buffer.len(), hasher.finish()))
+    }
+
     pub fn markdown(&self) -> Option<&MarkdownDoc> {
         self.markdown_cache.as_ref().map(|cache| &cache.doc)
     }

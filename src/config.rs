@@ -66,6 +66,10 @@ pub struct SessionTab {
 pub struct EncodingOverride {
     pub path: String,
     pub encoding: String,
+    /// Size and first bytes of the file when the choice was made (see
+    /// [`Config::encoding_override_for_stamp`]). `None` in entries written by an
+    /// older build, so a rename is remembered only from then on.
+    pub stamp: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,12 +241,18 @@ impl Config {
         let overrides = self
             .encoding_overrides
             .iter()
-            .map(|entry| {
-                format!(
+            .map(|entry| match &entry.stamp {
+                Some(stamp) => format!(
+                    "{{\"path\": {}, \"encoding\": {}, \"stamp\": {}}}",
+                    json_escape(&entry.path),
+                    json_escape(&entry.encoding),
+                    json_escape(stamp)
+                ),
+                None => format!(
                     "{{\"path\": {}, \"encoding\": {}}}",
                     json_escape(&entry.path),
                     json_escape(&entry.encoding)
-                )
+                ),
             })
             .collect::<Vec<_>>()
             .join(", ");
@@ -424,9 +434,29 @@ impl Config {
             .and_then(|entry| Encoding::from_label(&entry.encoding))
     }
 
+    /// The codec chosen for a file that now lives under another name, matched by
+    /// its size and first bytes. A renamed or copied file keeps its codec.
+    pub fn encoding_override_for_stamp(&self, stamp: &str) -> Option<Encoding> {
+        self.encoding_overrides
+            .iter()
+            .find(|entry| entry.stamp.as_deref() == Some(stamp))
+            .and_then(|entry| Encoding::from_label(&entry.encoding))
+    }
+
     /// Remembers the codec chosen for `path`, or forgets it when `encoding` is
     /// `None`. The entry moves to the front and the list stays bounded.
     pub fn set_encoding_override(&mut self, path: &Path, encoding: Option<Encoding>) {
+        self.set_encoding_override_stamped(path, encoding, None);
+    }
+
+    /// [`set_encoding_override`](Self::set_encoding_override), plus a content
+    /// stamp so the choice survives a rename.
+    pub fn set_encoding_override_stamped(
+        &mut self,
+        path: &Path,
+        encoding: Option<Encoding>,
+        stamp: Option<String>,
+    ) {
         let Some(text) = path.to_str() else {
             return;
         };
@@ -439,6 +469,7 @@ impl Config {
             EncodingOverride {
                 path: text.to_owned(),
                 encoding: encoding.label().to_owned(),
+                stamp,
             },
         );
         self.encoding_overrides.truncate(MAX_ENCODING_OVERRIDES);
@@ -715,6 +746,11 @@ fn parse_encoding_overrides(mut rest: &str) -> Option<(Vec<EncodingOverride>, &s
                 "encoding" => {
                     let (value, after) = parse_json_string(rest)?;
                     entry.encoding = value;
+                    rest = after;
+                }
+                "stamp" => {
+                    let (value, after) = parse_json_string(rest)?;
+                    entry.stamp = Some(value);
                     rest = after;
                 }
                 _ => rest = skip_json_value(rest)?,
@@ -1184,6 +1220,34 @@ mod tests {
     }
 
     #[test]
+    fn an_encoding_choice_survives_a_rename() {
+        let mut cfg = Config::default();
+        let path = Path::new("notes.csv");
+        cfg.set_encoding_override_stamped(path, Some(Encoding::Utf16Le), Some("40:1a2b".into()));
+        let json = cfg.to_json();
+        assert!(json.contains("\"stamp\": \"40:1a2b\""), "{json}");
+        let back = Config::parse(&json).expect("parse");
+        assert_eq!(back.encoding_override(path), Some(Encoding::Utf16Le));
+        assert_eq!(
+            back.encoding_override_for_stamp("40:1a2b"),
+            Some(Encoding::Utf16Le),
+            "the same bytes under another name keep the choice"
+        );
+        assert_eq!(back.encoding_override_for_stamp("40:ffff"), None);
+
+        // An entry written before stamps existed still loads and matches by path.
+        let old = Config::parse(
+            "{\"encoding_overrides\": [{\"path\": \"a.csv\", \"encoding\": \"UTF-16 LE\"}]}",
+        )
+        .expect("parse old entry");
+        assert!(old.encoding_overrides[0].stamp.is_none());
+        assert_eq!(
+            old.encoding_override(Path::new("a.csv")),
+            Some(Encoding::Utf16Le)
+        );
+    }
+
+    #[test]
     fn garbage_is_ignored() {
         assert!(Config::parse("not json").is_none());
         assert!(Config::parse("").is_none());
@@ -1275,6 +1339,7 @@ mod tests {
         cfg.encoding_overrides.push(EncodingOverride {
             path: "definitely/missing.csv".to_owned(),
             encoding: "UTF-8".to_owned(),
+            stamp: None,
         });
         cfg.prune_missing();
         assert!(

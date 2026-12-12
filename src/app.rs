@@ -3578,9 +3578,15 @@ impl WhimApp {
                     Box::new(move || ctx_c.request_repaint()),
                 );
                 Self::apply_editor_prefs(&mut doc, &self.config);
-                // The saved per-file choice wins over detection. Re-interpreting
-                // here also clears every cache built from the detected codec.
-                if let Some(enc) = pending.forced_encoding
+                // The saved per-file choice wins over detection. A choice saved
+                // under another name is found again by the file's content stamp,
+                // so a rename or a copy keeps its codec. Re-interpreting here also
+                // clears every cache built from the detected codec.
+                let forced = pending.forced_encoding.or_else(|| {
+                    doc.content_stamp()
+                        .and_then(|stamp| self.config.encoding_override_for_stamp(&stamp))
+                });
+                if let Some(enc) = forced
                     && doc.encoding != enc
                     && let Err(error) = doc.reinterpret(enc)
                 {
@@ -5736,7 +5742,9 @@ impl eframe::App for WhimApp {
                             // Remember the choice for this path: automatic
                             // detection would pick the same wrong codec on reopen.
                             if let Some(path) = self.active_doc().and_then(|doc| doc.path.clone()) {
-                                self.config.set_encoding_override(&path, Some(enc));
+                                let stamp = self.active_doc().and_then(|doc| doc.content_stamp());
+                                self.config
+                                    .set_encoding_override_stamped(&path, Some(enc), stamp);
                                 self.persist_config();
                             }
                         }
@@ -9049,6 +9057,36 @@ mod tests {
             doc.encoding,
             Encoding::Utf16Le,
             "the saved choice replaces detection"
+        );
+    }
+
+    #[test]
+    fn a_saved_choice_follows_a_renamed_file() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let dir = TempDir::new();
+        let original = dir.file("note.csv", b"name,note\nalice,hello\n");
+        let renamed = dir.file("moved.csv", b"name,note\nalice,hello\n");
+        // The choice is saved under the old name, stamped with the file content.
+        let opened = open_blocking(&original).expect("open fixture");
+        let doc = Doc::new(opened, 1, Box::new(|| {}));
+        let stamp = doc.content_stamp().expect("content stamp");
+        app.config
+            .set_encoding_override_stamped(&original, Some(Encoding::Utf16Le), Some(stamp));
+        let idx = app.add_opening_tab(&ctx, renamed);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.drain_tab_open(&ctx, idx);
+            if app.tabs[idx].doc.is_some() || Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let doc = app.tabs[idx].doc.as_ref().expect("open completes");
+        assert_eq!(
+            doc.encoding,
+            Encoding::Utf16Le,
+            "the renamed file is found by its content stamp"
         );
     }
 

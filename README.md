@@ -67,8 +67,9 @@ re-measured Windows only, so the Linux figure is projected until the CI `syntax-
 
 - Custom `.sublime-syntax` definitions are not supported yet, and highlighting is off for very
   large files or very long lines by design.
-- A per-file encoding choice is remembered for the exact path. Renaming or moving the file forgets
-  it, and detection runs again. Convert & Save still rewrites the bytes.
+- A per-file encoding choice is remembered for the path and, through the file's size and first
+  bytes, for a renamed or copied file. A file whose content changed is detected again. Convert &
+  Save still rewrites the bytes.
 - Editor font size applies to the text and hex views. The rendered Markdown has its own text
   size under Settings → Markdown. Recent files are in File > Recent Files and under Settings →
   Files.
