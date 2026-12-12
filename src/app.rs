@@ -371,6 +371,10 @@ struct SettingsDraft {
     recent_limit: u32,
     markdown_h: u32,
     markdown_v: u32,
+    markdown_body: u32,
+    markdown_width: u32,
+    markdown_code_light: theme::CodeTheme,
+    markdown_code_dark: theme::CodeTheme,
 }
 
 impl SettingsDraft {
@@ -388,6 +392,10 @@ impl SettingsDraft {
             recent_limit: config.recent_limit,
             markdown_h: config.markdown_margin_h,
             markdown_v: config.markdown_margin_v,
+            markdown_body: config.markdown_body_size,
+            markdown_width: config.markdown_content_width,
+            markdown_code_light: config.markdown_code_light,
+            markdown_code_dark: config.markdown_code_dark,
         }
     }
 
@@ -407,6 +415,10 @@ impl SettingsDraft {
             recent_limit: crate::config::MAX_RECENT_PATHS as u32,
             markdown_h: DEFAULT_MARKDOWN_MARGIN_H,
             markdown_v: DEFAULT_MARKDOWN_MARGIN_V,
+            markdown_body: crate::config::DEFAULT_MARKDOWN_BODY_SIZE,
+            markdown_width: crate::config::DEFAULT_MARKDOWN_CONTENT_WIDTH,
+            markdown_code_light: theme::CodeTheme::default(),
+            markdown_code_dark: theme::CodeTheme::default(),
         };
     }
 }
@@ -977,6 +989,22 @@ impl WhimApp {
         }
         if draft.markdown_v != self.config.markdown_margin_v {
             self.config.markdown_margin_v = draft.markdown_v;
+            changed = true;
+        }
+        if draft.markdown_body != self.config.markdown_body_size {
+            self.config.markdown_body_size = draft.markdown_body;
+            changed = true;
+        }
+        if draft.markdown_width != self.config.markdown_content_width {
+            self.config.markdown_content_width = draft.markdown_width;
+            changed = true;
+        }
+        if draft.markdown_code_light != self.config.markdown_code_light {
+            self.config.markdown_code_light = draft.markdown_code_light;
+            changed = true;
+        }
+        if draft.markdown_code_dark != self.config.markdown_code_dark {
+            self.config.markdown_code_dark = draft.markdown_code_dark;
             changed = true;
         }
         if draft.encoding != self.config.default_encoding() {
@@ -3980,6 +4008,69 @@ fn settings_body(
             ui.add(
                 egui::Slider::new(&mut draft.markdown_v, 0..=MAX_MARKDOWN_MARGIN).show_value(false),
             );
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Text");
+            hint(
+                ui,
+                "Body text size. Headings grow with it. A width limit keeps lines short on a wide screen; 0 fills the window.",
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Body text");
+                ui.add(
+                    egui::Slider::new(
+                        &mut draft.markdown_body,
+                        crate::config::MIN_MARKDOWN_BODY_SIZE
+                            ..=crate::config::MAX_MARKDOWN_BODY_SIZE,
+                    )
+                    .suffix(" pt"),
+                );
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("Content width");
+                ui.add(
+                    egui::Slider::new(
+                        &mut draft.markdown_width,
+                        0..=crate::config::MAX_MARKDOWN_CONTENT_WIDTH,
+                    )
+                    .suffix(" px"),
+                )
+                .on_hover_text("0 fills the window");
+            });
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+            ui.heading("Code blocks");
+            hint(
+                ui,
+                "Colors for fenced code. Light and dark follow the appearance picked under Appearance.",
+            );
+            ui.add_space(4.0);
+            let syntax_available = cfg!(feature = "syntax");
+            ui.add_enabled_ui(syntax_available, |ui| {
+                for (label, choice) in [
+                    ("Light", &mut draft.markdown_code_light),
+                    ("Dark", &mut draft.markdown_code_dark),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(label);
+                        egui::ComboBox::from_id_salt(format!("settings_md_code_{label}"))
+                            .selected_text(choice.name())
+                            .width(160.0)
+                            .show_ui(ui, |ui| {
+                                for option in theme::CodeTheme::ALL {
+                                    ui.selectable_value(choice, option, option.name());
+                                }
+                            });
+                    });
+                }
+            });
+            if !syntax_available {
+                hint(ui, "This build has no syntax highlighting.");
+            }
         }
     }
 }
@@ -5699,9 +5790,13 @@ impl eframe::App for WhimApp {
         // Central panel: TextView / HexView / error / empty state.
         let keys_blocked =
             self.show_settings || self.show_about || self.goto_visible || self.copy_dialog.shown();
-        let markdown_margins = markdown::MarkdownMargins {
+        let markdown_style = markdown::MarkdownStyle {
             horizontal: self.config.markdown_margin_h,
             vertical: self.config.markdown_margin_v,
+            body_size: self.config.markdown_body_size,
+            content_width: self.config.markdown_content_width,
+            code_light: self.config.markdown_code_light,
+            code_dark: self.config.markdown_code_dark,
         };
         let mut view_error: Option<String> = None;
         let mut font_notice: Option<&'static str> = None;
@@ -5794,7 +5889,7 @@ impl eframe::App for WhimApp {
                                         active_tab_id.unwrap_or(doc.generation),
                                         &mut table_states,
                                         doc.buffer.version(),
-                                        markdown_margins,
+                                        markdown_style,
                                         allow_table_editing,
                                         rendered_search.as_ref(),
                                     );
@@ -7027,7 +7122,10 @@ mod tests {
 
         let markdown = settings_body_texts(&ctx, SettingsSection::Markdown, &mut draft, &[]);
         assert!(
-            markdown.iter().any(|text| text == "Horizontal margin"),
+            markdown.iter().any(|text| text == "Horizontal margin")
+                && markdown.iter().any(|text| text == "Body text")
+                && markdown.iter().any(|text| text == "Light")
+                && markdown.iter().any(|text| text == "Dark"),
             "{markdown:?}"
         );
     }
@@ -9158,7 +9256,7 @@ mod tests {
             let table_doc = doc.table().cloned();
             let mut frame = ctx.run_ui(input.clone(), |ui| {
                 if let Some(markdown) = markdown_doc.as_ref() {
-                    markdown::show(ui, markdown, 1, markdown::MarkdownMargins::default());
+                    markdown::show(ui, markdown, 1, markdown::MarkdownStyle::default());
                 } else if let (Some(table), Some(kind)) = (table_doc.as_ref(), kind) {
                     table::show(ui, table, 1, kind);
                 }

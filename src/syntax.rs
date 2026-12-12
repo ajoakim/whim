@@ -77,19 +77,35 @@ fn load_theme(preferred: &str, fallback: &str) -> Theme {
         .unwrap_or_default()
 }
 
-fn theme_for(mode: theme::ThemeMode) -> &'static Theme {
-    static DARK: OnceLock<Theme> = OnceLock::new();
-    static LIGHT: OnceLock<Theme> = OnceLock::new();
-    match mode.resolve(None) {
-        theme::ThemeMode::Light => {
-            LIGHT.get_or_init(|| load_theme("InspiredGitHub", "base16-ocean.light"))
+fn theme_for(mode: theme::ThemeMode, code: theme::CodeTheme) -> &'static Theme {
+    static WHIM_DARK: OnceLock<Theme> = OnceLock::new();
+    static WHIM_LIGHT: OnceLock<Theme> = OnceLock::new();
+    static SOLARIZED_DARK: OnceLock<Theme> = OnceLock::new();
+    static SOLARIZED_LIGHT: OnceLock<Theme> = OnceLock::new();
+    static OCEAN_DARK: OnceLock<Theme> = OnceLock::new();
+    static OCEAN_LIGHT: OnceLock<Theme> = OnceLock::new();
+    match (mode.resolve(None), code) {
+        (theme::ThemeMode::Light, theme::CodeTheme::Whim) => {
+            WHIM_LIGHT.get_or_init(|| load_theme("InspiredGitHub", "base16-ocean.light"))
         }
-        _ => DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)")),
+        (theme::ThemeMode::Light, theme::CodeTheme::Solarized) => {
+            SOLARIZED_LIGHT.get_or_init(|| load_theme("Solarized (light)", "InspiredGitHub"))
+        }
+        (theme::ThemeMode::Light, theme::CodeTheme::Ocean) => {
+            OCEAN_LIGHT.get_or_init(|| load_theme("base16-ocean.light", "InspiredGitHub"))
+        }
+        (_, theme::CodeTheme::Solarized) => {
+            SOLARIZED_DARK.get_or_init(|| load_theme("Solarized (dark)", "base16-ocean.dark"))
+        }
+        (_, theme::CodeTheme::Ocean) => {
+            OCEAN_DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)"))
+        }
+        _ => WHIM_DARK.get_or_init(|| load_theme("base16-ocean.dark", "Solarized (dark)")),
     }
 }
 
 fn theme() -> &'static Theme {
-    theme_for(theme::mode())
+    theme_for(theme::mode(), theme::CodeTheme::default())
 }
 
 /// Theme foregrounds are chosen by syntect for general use; a few (for
@@ -421,17 +437,21 @@ pub struct Highlighter {
 
 impl Highlighter {
     pub fn for_language(language: &str) -> Option<Self> {
-        Self::for_language_in(language, theme::mode())
+        Self::for_language_with(language, theme::mode(), theme::CodeTheme::default())
     }
 
-    /// Builds a highlighter for an explicit appearance. Tests use this to
-    /// inspect light-mode spans without changing the process theme.
-    pub fn for_language_in(language: &str, mode: theme::ThemeMode) -> Option<Self> {
+    /// Builds a highlighter for an explicit appearance and code colors. Tests
+    /// use this to inspect light-mode spans without changing the process theme.
+    pub fn for_language_with(
+        language: &str,
+        mode: theme::ThemeMode,
+        code: theme::CodeTheme,
+    ) -> Option<Self> {
         let (set, syntax) = resolve_language(language)?;
         Some(Self {
             syntax,
             set,
-            theme: theme_for(mode),
+            theme: theme_for(mode, code),
             mode,
             next_line: 0,
             state: None,
@@ -539,12 +559,16 @@ impl Highlighter {
 /// Highlight a complete Markdown fence. Returns `None` when the language is
 /// unknown or the block exceeds the static-highlight caps; callers then render
 /// the existing plain monospace text.
-fn highlight_block_uncached(language: Option<&str>, text: &str) -> Option<Vec<StyledSpan>> {
+fn highlight_block_uncached(
+    language: Option<&str>,
+    text: &str,
+    code: theme::CodeTheme,
+) -> Option<Vec<StyledSpan>> {
     let language = language?;
     if text.len() > MAX_BLOCK_BYTES || text.lines().count() > MAX_BLOCK_LINES {
         return None;
     }
-    let mut highlighter = Highlighter::for_language(language)?;
+    let mut highlighter = Highlighter::for_language_with(language, theme::mode(), code)?;
     let mut out = Vec::new();
     let mut offset = 0usize;
     for (line_no, line) in text.split_inclusive('\n').enumerate() {
@@ -562,13 +586,18 @@ fn highlight_block_uncached(language: Option<&str>, text: &str) -> Option<Vec<St
 
 /// Cached entry point used by the Markdown painter. Re-rendering a fence on
 /// every frame must not re-run syntect; the cache is bounded to 64 blocks.
-pub fn highlight_block_cached(language: Option<&str>, text: &str) -> Option<Arc<Vec<StyledSpan>>> {
+pub fn highlight_block_cached(
+    language: Option<&str>,
+    text: &str,
+    code: theme::CodeTheme,
+) -> Option<Arc<Vec<StyledSpan>>> {
     static CACHE: OnceLock<Mutex<BTreeMap<u64, Arc<Vec<StyledSpan>>>>> = OnceLock::new();
     let language = language?;
     let mut hasher = DefaultHasher::new();
-    // Syntax colors come from a mode-specific theme, so the same fence must
-    // cache separately for dark and light.
+    // Syntax colors come from a mode- and theme-specific palette, so the same
+    // fence must cache separately for each pair.
     theme::mode().label().hash(&mut hasher);
+    code.label().hash(&mut hasher);
     language.hash(&mut hasher);
     text.hash(&mut hasher);
     let key = hasher.finish();
@@ -578,7 +607,7 @@ pub fn highlight_block_cached(language: Option<&str>, text: &str) -> Option<Arc<
     {
         return Some(Arc::clone(hit));
     }
-    let spans = Arc::new(highlight_block_uncached(Some(language), text)?);
+    let spans = Arc::new(highlight_block_uncached(Some(language), text, code)?);
     if let Ok(mut cache) = cache.lock() {
         const MAX_CACHED_BLOCKS: usize = 64;
         if cache.len() >= MAX_CACHED_BLOCKS {
@@ -592,7 +621,7 @@ pub fn highlight_block_cached(language: Option<&str>, text: &str) -> Option<Arc<
 /// Non-cached block entry point retained for unit tests and callers that own
 /// their own cache.
 pub fn highlight_block(language: Option<&str>, text: &str) -> Option<Vec<StyledSpan>> {
-    highlight_block_uncached(language, text)
+    highlight_block_uncached(language, text, theme::CodeTheme::default())
 }
 
 /// The feature seam's reproducible probe. `main` calls this only when
@@ -763,8 +792,12 @@ mod tests {
 
     #[test]
     fn light_highlighter_spans_meet_contrast() {
-        let mut h =
-            Highlighter::for_language_in("rs", theme::ThemeMode::Light).expect("rust syntax");
+        let mut h = Highlighter::for_language_with(
+            "rs",
+            theme::ThemeMode::Light,
+            theme::CodeTheme::default(),
+        )
+        .expect("rust syntax");
         let spans = h.spans_for_line(0, "fn main() { let value = 123; // comment\n");
         assert!(!spans.is_empty());
         let background = theme::palette_for(theme::ThemeMode::Light).secondary;
@@ -778,8 +811,8 @@ mod tests {
 
     #[test]
     fn dark_and_light_syntax_themes_are_distinct() {
-        let dark = theme_for(theme::ThemeMode::Dark);
-        let light = theme_for(theme::ThemeMode::Light);
+        let dark = theme_for(theme::ThemeMode::Dark, theme::CodeTheme::default());
+        let light = theme_for(theme::ThemeMode::Light, theme::CodeTheme::default());
         assert_ne!(
             dark.settings.foreground, light.settings.foreground,
             "light mode must not reuse the dark syntax foreground"
@@ -807,9 +840,17 @@ mod tests {
         assert!(file_size_allowed(MAX_HIGHLIGHT_BYTES));
         assert!(!file_size_allowed(MAX_HIGHLIGHT_BYTES + 1));
         let text = "fn main() {}\n";
-        let a = highlight_block_cached(Some("rust"), text).expect("cached block");
-        let b = highlight_block_cached(Some("rust"), text).expect("cached block");
+        let code = theme::CodeTheme::default();
+        let a = highlight_block_cached(Some("rust"), text, code).expect("cached block");
+        let b = highlight_block_cached(Some("rust"), text, code).expect("cached block");
         assert_eq!(a, b);
-        assert!(highlight_block_cached(None, text).is_none());
+        assert!(highlight_block_cached(None, text, code).is_none());
+        // A different code theme must not reuse the cached colors.
+        let other = highlight_block_cached(Some("rust"), text, theme::CodeTheme::Solarized)
+            .expect("other theme");
+        assert!(
+            !Arc::ptr_eq(&a, &other),
+            "the cache key includes the code theme"
+        );
     }
 }

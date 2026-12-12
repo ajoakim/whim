@@ -70,6 +70,50 @@ impl ThemeMode {
     }
 }
 
+/// Syntax colors for fenced code blocks in the Markdown preview. The config
+/// stores one choice for light mode and one for dark mode, by stable label.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeTheme {
+    /// The shipped pair: InspiredGitHub for light, base16-ocean for dark.
+    #[default]
+    Whim,
+    Solarized,
+    Ocean,
+}
+
+impl CodeTheme {
+    /// Every choice, in menu order.
+    pub const ALL: [Self; 3] = [Self::Whim, Self::Solarized, Self::Ocean];
+
+    /// Stable config label; also accepted case-insensitively when loading.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Whim => "whim",
+            Self::Solarized => "solarized",
+            Self::Ocean => "ocean",
+        }
+    }
+
+    /// Name shown in Settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Whim => "Whim",
+            Self::Solarized => "Solarized",
+            Self::Ocean => "Ocean",
+        }
+    }
+
+    /// Parses a persisted label; an unknown value maps to `None`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "whim" => Some(Self::Whim),
+            "solarized" => Some(Self::Solarized),
+            "ocean" => Some(Self::Ocean),
+            _ => None,
+        }
+    }
+}
+
 /// One complete set of UI colors. Keep text pairs above 4.5:1 contrast.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {

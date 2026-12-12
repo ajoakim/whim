@@ -6,7 +6,10 @@
 //! http(s)/mailto links are clickable. Mermaid fenced blocks render natively through
 //! `egui-mermaid` (no webview or JavaScript); unsupported diagrams fall back to their source.
 
-use crate::config::{DEFAULT_MARKDOWN_MARGIN_H, DEFAULT_MARKDOWN_MARGIN_V};
+use crate::config::{
+    DEFAULT_MARKDOWN_BODY_SIZE, DEFAULT_MARKDOWN_CONTENT_WIDTH, DEFAULT_MARKDOWN_MARGIN_H,
+    DEFAULT_MARKDOWN_MARGIN_V,
+};
 use crate::search::CompiledQuery;
 use crate::theme;
 use eframe::egui::text::{LayoutJob, TextFormat};
@@ -42,20 +45,72 @@ const MERMAID_MIN_READABLE: f32 = 0.8;
 /// Keep at least this much usable text width even in a very narrow window.
 const MIN_CONTENT_WIDTH: f32 = 120.0;
 
-/// Padding around rendered Markdown content, in logical pixels.
+/// How rendered Markdown looks: the padding around it, the body text size, an
+/// optional widest text column, and the code block colors of each appearance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MarkdownMargins {
+pub struct MarkdownStyle {
     pub horizontal: u32,
     pub vertical: u32,
+    /// Body text size in points; headings are a multiple of it.
+    pub body_size: u32,
+    /// Widest text column in logical pixels; 0 fills the window.
+    pub content_width: u32,
+    /// Code block colors used while the interface is light.
+    pub code_light: theme::CodeTheme,
+    /// Code block colors used while the interface is dark.
+    pub code_dark: theme::CodeTheme,
 }
 
-impl Default for MarkdownMargins {
+impl Default for MarkdownStyle {
     fn default() -> Self {
         Self {
             horizontal: DEFAULT_MARKDOWN_MARGIN_H,
             vertical: DEFAULT_MARKDOWN_MARGIN_V,
+            body_size: DEFAULT_MARKDOWN_BODY_SIZE,
+            content_width: DEFAULT_MARKDOWN_CONTENT_WIDTH,
+            code_light: theme::CodeTheme::default(),
+            code_dark: theme::CodeTheme::default(),
         }
     }
+}
+
+impl MarkdownStyle {
+    /// The body size as the point value egui wants.
+    fn body(self) -> f32 {
+        self.body_size as f32
+    }
+
+    /// The code colors that match the appearance on screen.
+    fn code(self) -> theme::CodeTheme {
+        match theme::mode() {
+            theme::ThemeMode::Light => self.code_light,
+            _ => self.code_dark,
+        }
+    }
+}
+
+/// Size of one heading level, scaled from the body size. The shipped body size
+/// gives the same 26/22/19/17/15 step the preview always had.
+fn heading_size(level: u8, body: f32) -> f32 {
+    let factor = match level {
+        1 => 26.0 / 14.0,
+        2 => 22.0 / 14.0,
+        3 => 19.0 / 14.0,
+        4 => 17.0 / 14.0,
+        _ => 15.0 / 14.0,
+    };
+    (body * factor).round()
+}
+
+/// Size of fenced code text, scaled from the body size. The shipped body size
+/// gives the 13 pt monospace the preview always had.
+fn code_size(body: f32) -> f32 {
+    (body * 13.0 / 14.0).round()
+}
+
+/// Height of one table row, scaled from the body size so the text still fits.
+fn table_row_height(body: f32) -> f32 {
+    (body * 26.0 / 14.0).round()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -836,7 +891,7 @@ impl Builder {
     }
 }
 
-pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownMargins) {
+pub fn show(ui: &mut Ui, doc: &MarkdownDoc, tab_id: u64, margins: MarkdownStyle) {
     let mut states = TableUiStates::default();
     let _ = show_with_table_editing(ui, doc, tab_id, &mut states, 0, margins, false, None);
 }
@@ -1017,7 +1072,7 @@ pub fn show_with_table_editing(
     tab_id: u64,
     states: &mut TableUiStates,
     revision: u64,
-    margins: MarkdownMargins,
+    style: MarkdownStyle,
     allow_table_editing: bool,
     search: Option<&CompiledQuery>,
 ) -> Option<TableAction> {
@@ -1033,9 +1088,9 @@ pub fn show_with_table_editing(
     let hits = egui::Id::unique(("md_preview_hits", tab_id));
     ui.data_mut(|data| data.insert_temp(hits, Vec::<SpanHit>::new()));
     let mut pointer = None;
-    let vertical = margins.vertical as f32;
+    let vertical = style.vertical as f32;
     ui.add_space(vertical);
-    let header_margin = effective_horizontal_margin(ui.available_width(), margins.horizontal);
+    let header_margin = column_margin(ui.available_width(), style);
     ui.horizontal(|ui| {
         ui.add_space(header_margin);
         ui.label(
@@ -1056,7 +1111,7 @@ pub fn show_with_table_editing(
             ui.set_width(ui.available_width());
             pointer = drag_pointer(ui, selection);
             let available = ui.available_width();
-            let horizontal = effective_horizontal_margin(available, margins.horizontal);
+            let horizontal = column_margin(available, style);
             let table_action = ui
                 .horizontal(|ui| {
                 ui.add_space(horizontal);
@@ -1076,32 +1131,24 @@ pub fn show_with_table_editing(
                         ui.label(RichText::new("This Markdown file is empty.").color(theme::muted()));
                         return None;
                     }
+                    let mut paint = BlockPaint {
+                        tab_id,
+                        states,
+                        revision,
+                        allow_table_editing,
+                        marks,
+                        hits,
+                        style,
+                    };
                     let mut action = None;
                     for (index, block) in doc.blocks.iter().enumerate() {
+                        // One table rewrite per frame: later tables are read-only.
+                        if action.is_some() {
+                            paint.allow_table_editing = false;
+                        }
+                        let next = render_block(ui, block, index, &mut paint);
                         if action.is_none() {
-                            action = render_block(
-                                ui,
-                                block,
-                                index,
-                                tab_id,
-                                states,
-                                revision,
-                                allow_table_editing,
-                                marks,
-                                hits,
-                            );
-                        } else {
-                            render_block(
-                                ui,
-                                block,
-                                index,
-                                tab_id,
-                                states,
-                                revision,
-                                false,
-                                marks,
-                                hits,
-                            );
+                            action = next;
                         }
                         ui.add_space(6.0);
                     }
@@ -1209,126 +1256,91 @@ fn effective_horizontal_margin(available: f32, requested: u32) -> f32 {
     (requested as f32).min(maximum)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The side margin for the text column. A content width limit only adds
+/// margin, so the column stays centered and never grows past the limit.
+fn column_margin(available: f32, style: MarkdownStyle) -> f32 {
+    let margin = effective_horizontal_margin(available, style.horizontal);
+    if style.content_width == 0 {
+        return margin;
+    }
+    let centered = ((available - style.content_width as f32) / 2.0).max(0.0);
+    margin.max(centered)
+}
+
+/// What every block of one rendered document shares. Grouping it keeps the
+/// block painters to a few arguments.
+struct BlockPaint<'a> {
+    tab_id: u64,
+    states: &'a mut TableUiStates,
+    revision: u64,
+    allow_table_editing: bool,
+    marks: PreviewMarks<'a>,
+    hits: egui::Id,
+    style: MarkdownStyle,
+}
+
 fn render_block(
     ui: &mut Ui,
     block: &Block,
     index: usize,
-    tab_id: u64,
-    states: &mut TableUiStates,
-    revision: u64,
-    allow_table_editing: bool,
-    marks: PreviewMarks<'_>,
-    hits: egui::Id,
+    paint: &mut BlockPaint<'_>,
 ) -> Option<TableAction> {
     if block.indent > 0 {
         ui.horizontal(|ui| {
             ui.add_space(block.indent as f32 * 18.0);
-            ui.vertical(|ui| {
-                render_block_quoted(
-                    ui,
-                    block,
-                    index,
-                    tab_id,
-                    states,
-                    revision,
-                    allow_table_editing,
-                    marks,
-                    hits,
-                )
-            })
+            ui.vertical(|ui| render_block_quoted(ui, block, index, paint))
         })
         .inner
         .inner
     } else {
-        render_block_quoted(
-            ui,
-            block,
-            index,
-            tab_id,
-            states,
-            revision,
-            allow_table_editing,
-            marks,
-            hits,
-        )
+        render_block_quoted(ui, block, index, paint)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_block_quoted(
     ui: &mut Ui,
     block: &Block,
     index: usize,
-    tab_id: u64,
-    states: &mut TableUiStates,
-    revision: u64,
-    allow_table_editing: bool,
-    marks: PreviewMarks<'_>,
-    hits: egui::Id,
+    paint: &mut BlockPaint<'_>,
 ) -> Option<TableAction> {
     if block.quote > 0 {
         ui.horizontal(|ui| {
             ui.add_space(block.quote as f32 * 14.0);
             ui.label(RichText::new("\u{2502}").monospace().color(theme::muted()));
-            ui.vertical(|ui| {
-                render_block_body(
-                    ui,
-                    block,
-                    index,
-                    tab_id,
-                    states,
-                    revision,
-                    allow_table_editing,
-                    marks,
-                    hits,
-                )
-            })
+            ui.vertical(|ui| render_block_body(ui, block, index, paint))
         })
         .inner
         .inner
     } else {
-        render_block_body(
-            ui,
-            block,
-            index,
-            tab_id,
-            states,
-            revision,
-            allow_table_editing,
-            marks,
-            hits,
-        )
+        render_block_body(ui, block, index, paint)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_block_body(
     ui: &mut Ui,
     block: &Block,
     index: usize,
-    tab_id: u64,
-    states: &mut TableUiStates,
-    revision: u64,
-    allow_table_editing: bool,
-    marks: PreviewMarks<'_>,
-    hits: egui::Id,
+    paint: &mut BlockPaint<'_>,
 ) -> Option<TableAction> {
+    let style = paint.style;
+    let (marks, hits) = (paint.marks, paint.hits);
+    let body = style.body();
     match &block.kind {
         BlockKind::Heading { level, spans } => {
-            let size = match level {
-                1 => 26.0,
-                2 => 22.0,
-                3 => 19.0,
-                4 => 17.0,
-                _ => 15.0,
-            };
-            render_spans(ui, spans, size, true, index, marks, hits);
-            ui.add_space(4.0);
+            render_spans(
+                ui,
+                spans,
+                heading_size(*level, body),
+                true,
+                index,
+                marks,
+                hits,
+            );
+            ui.add_space((body * 0.3).round());
             None
         }
         BlockKind::Paragraph(spans) => {
-            render_spans(ui, spans, 14.0, false, index, marks, hits);
+            render_spans(ui, spans, body, false, index, marks, hits);
             None
         }
         BlockKind::ListItem {
@@ -1340,7 +1352,7 @@ fn render_block_body(
                 ui.add_space(*depth as f32 * 18.0);
                 ui.label(RichText::new(marker).color(theme::accent()));
                 ui.add_space(6.0);
-                ui.vertical(|ui| render_spans(ui, spans, 14.0, false, index, marks, hits));
+                ui.vertical(|ui| render_spans(ui, spans, body, false, index, marks, hits));
             });
             None
         }
@@ -1349,9 +1361,9 @@ fn render_block_body(
                 .as_deref()
                 .is_some_and(|language| language.eq_ignore_ascii_case("mermaid"))
             {
-                render_mermaid(ui, text, index, tab_id, marks);
+                render_mermaid(ui, text, index, paint.tab_id, marks, style);
             } else {
-                render_code_block(ui, lang.as_deref(), text, index, marks);
+                render_code_block(ui, lang.as_deref(), text, index, marks, style);
             }
             None
         }
@@ -1373,11 +1385,7 @@ fn render_block_body(
                 source: source.as_ref(),
             },
             index,
-            tab_id,
-            states,
-            revision,
-            allow_table_editing,
-            marks,
+            paint,
         ),
     }
 }
@@ -1388,19 +1396,25 @@ fn render_code_block(
     text: &str,
     index: usize,
     marks: PreviewMarks<'_>,
+    style: MarkdownStyle,
 ) {
+    let size = code_size(style.body());
     ui.add_space(2.0);
     egui::Frame::NONE
         .fill(theme::secondary())
         .inner_margin(8)
         .show(ui, |ui| {
             if let Some(lang) = lang {
-                ui.label(RichText::new(lang).size(11.0).color(theme::muted()));
+                ui.label(
+                    RichText::new(lang)
+                        .size((size * 0.85).round())
+                        .color(theme::muted()),
+                );
             }
             egui::ScrollArea::horizontal()
                 .id_salt(("md_code", index))
                 .show(ui, |ui| {
-                    render_code_text(ui, lang, text, marks);
+                    render_code_text(ui, lang, text, marks, style);
                 });
         });
 }
@@ -1416,8 +1430,9 @@ fn append_tinted(
     end: usize,
     color: egui::Color32,
     hits: &[(Range<usize>, RunKind)],
+    size: f32,
 ) {
-    let font = egui::FontId::monospace(13.0);
+    let font = egui::FontId::monospace(size);
     let mut at = start;
     for (range, kind) in hits {
         if range.end <= at || range.start >= end {
@@ -1458,13 +1473,20 @@ fn append_tinted(
     }
 }
 
-fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewMarks<'_>) {
+fn render_code_text(
+    ui: &mut Ui,
+    lang: Option<&str>,
+    text: &str,
+    marks: PreviewMarks<'_>,
+    style: MarkdownStyle,
+) {
+    let size = code_size(style.body());
     let trimmed = text.trim_end_matches('\n');
     let hits = mark_runs(marks, trimmed, None);
     #[cfg(not(feature = "syntax"))]
     let _ = lang;
     #[cfg(feature = "syntax")]
-    if let Some(spans) = crate::syntax::highlight_block_cached(lang, text) {
+    if let Some(spans) = crate::syntax::highlight_block_cached(lang, text, style.code()) {
         use eframe::egui::text::TextWrapping;
 
         let mut job = LayoutJob {
@@ -1476,10 +1498,10 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewM
             let start = span.start.min(trimmed.len());
             let end = span.end.min(trimmed.len());
             if start > cursor {
-                append_tinted(&mut job, trimmed, cursor, start, theme::text(), &hits);
+                append_tinted(&mut job, trimmed, cursor, start, theme::text(), &hits, size);
             }
             if end > start {
-                append_tinted(&mut job, trimmed, start, end, span.color, &hits);
+                append_tinted(&mut job, trimmed, start, end, span.color, &hits, size);
             }
             cursor = cursor.max(end);
         }
@@ -1491,6 +1513,7 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewM
                 trimmed.len(),
                 theme::text(),
                 &hits,
+                size,
             );
         }
         ui.add(egui::Label::new(job));
@@ -1502,7 +1525,7 @@ fn render_code_text(ui: &mut Ui, lang: Option<&str>, text: &str, marks: PreviewM
             &trimmed[range.clone()],
             0.0,
             TextFormat {
-                font_id: egui::FontId::monospace(13.0),
+                font_id: egui::FontId::monospace(size),
                 color: theme::text(),
                 background: run_fill(*kind),
                 ..Default::default()
@@ -1674,7 +1697,14 @@ fn mermaid_initial_zoom(natural: egui::Vec2, width: f32) -> f32 {
     }
 }
 
-fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64, marks: PreviewMarks<'_>) {
+fn render_mermaid(
+    ui: &mut Ui,
+    text: &str,
+    index: usize,
+    tab_id: u64,
+    marks: PreviewMarks<'_>,
+    style: MarkdownStyle,
+) {
     let too_large = text.len() > MAX_MERMAID_BYTES;
     let source = if too_large {
         prefix_on_char_boundary(text, MAX_MERMAID_BYTES)
@@ -1794,12 +1824,13 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64, marks: Pre
                         "Diagram is empty or exceeds the 32 KiB render limit; showing source.",
                         text,
                         marks,
+                        style,
                     );
                     ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
                     return;
                 }
                 if let Some(error) = state.error.clone() {
-                    render_mermaid_fallback(ui, index, &error, text, marks);
+                    render_mermaid_fallback(ui, index, &error, text, marks, style);
                     ui.data_mut(|data| data.insert_temp(state_id, state.clone()));
                     return;
                 }
@@ -1942,6 +1973,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64, marks: Pre
                             &format!("Mermaid diagram not rendered: {kind}"),
                             text,
                             marks,
+                            style,
                         );
                     }
                     Err(_) => {
@@ -1952,6 +1984,7 @@ fn render_mermaid(ui: &mut Ui, text: &str, index: usize, tab_id: u64, marks: Pre
                             "Mermaid renderer failed safely; showing source.",
                             text,
                             marks,
+                            style,
                         );
                     }
                 }
@@ -1976,6 +2009,7 @@ fn render_mermaid_fallback(
     message: &str,
     text: &str,
     marks: PreviewMarks<'_>,
+    style: MarkdownStyle,
 ) {
     ui.label(
         RichText::new(message)
@@ -1987,7 +2021,7 @@ fn render_mermaid_fallback(
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("md_mermaid_fallback_code", index))
-                .show(ui, |ui| render_code_text(ui, None, text, marks));
+                .show(ui, |ui| render_code_text(ui, None, text, marks, style));
         });
 }
 
@@ -2271,18 +2305,15 @@ struct TableCellContext<'a> {
     align: &'a [TableAlignment],
     marks: PreviewMarks<'a>,
     committed: &'a mut Option<(TableCell, String)>,
+    /// Body text size, scaled into the cells and rows of this table.
+    size: f32,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_table(
     ui: &mut Ui,
     table_data: TableData<'_>,
     index: usize,
-    tab_id: u64,
-    states: &mut TableUiStates,
-    revision: u64,
-    allow_table_editing: bool,
-    marks: PreviewMarks<'_>,
+    paint: &mut BlockPaint<'_>,
 ) -> Option<TableAction> {
     use egui_extras::{Column, TableBuilder};
 
@@ -2293,8 +2324,11 @@ fn render_table(
         source,
     } = table_data;
     let columns = table_columns(head, rows, align);
-    let editable = allow_table_editing && source.is_some();
-    let state = states.state_mut(index);
+    let (tab_id, revision, marks) = (paint.tab_id, paint.revision, paint.marks);
+    let editable = paint.allow_table_editing && source.is_some();
+    let text_size = paint.style.body();
+    let row_height = table_row_height(text_size);
+    let state = paint.states.state_mut(index);
     if state.revision != revision {
         let preserve_editing = state.preserve_editing_after_revision;
         state.revision = revision;
@@ -2435,7 +2469,7 @@ fn render_table(
                         .resizable(editable),
                 );
             }
-            let table = builder.header(28.0, |mut header| {
+            let table = builder.header((text_size * 2.0).round(), |mut header| {
                 header.set_selected(state.selected.is_some_and(|cell| cell.row == 0));
                 for column in 0..columns {
                     let cell = TableCell {
@@ -2450,6 +2484,7 @@ fn render_table(
                         align,
                         marks,
                         committed: &mut committed,
+                        size: text_size,
                     };
                     let (_, cell_response) = header.col(|ui| {
                         overlay = render_table_cell(
@@ -2471,7 +2506,7 @@ fn render_table(
                 }
             });
             table.body(|body| {
-                body.rows(26.0, rows.len(), |mut row| {
+                body.rows(row_height, rows.len(), |mut row| {
                     let data_index = row.index();
                     let row_cell = data_index + 1;
                     row.set_selected(state.selected.is_some_and(|cell| cell.row == row_cell));
@@ -2488,6 +2523,7 @@ fn render_table(
                             align,
                             marks,
                             committed: &mut committed,
+                            size: text_size,
                         };
                         let (_, cell_response) = row.col(|ui| {
                             overlay = render_table_cell(
@@ -2709,6 +2745,7 @@ fn render_table_cell(
         ui.painter()
             .rect_filled(ui.max_rect(), 2.0, theme::accent().gamma_multiply(0.14));
     }
+    let (marks, size) = (context.marks, context.size);
     match context
         .align
         .get(cell.col)
@@ -2717,18 +2754,18 @@ fn render_table_cell(
     {
         TableAlignment::Right => {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                render_table_spans_reversed(ui, spans, header, context.marks);
+                render_table_spans(ui, spans, header, true, marks, size);
             });
         }
         TableAlignment::Center => {
             ui.with_layout(
                 egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                |ui| render_table_spans(ui, spans, header, context.marks),
+                |ui| render_table_spans(ui, spans, header, false, marks, size),
             );
         }
         TableAlignment::None | TableAlignment::Left => {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                render_table_spans(ui, spans, header, context.marks);
+                render_table_spans(ui, spans, header, false, marks, size);
             });
         }
     }
@@ -2753,44 +2790,37 @@ fn render_table_cell(
     }
 }
 
-fn render_table_spans(ui: &mut Ui, spans: &[Span], header: bool, marks: PreviewMarks<'_>) {
-    render_table_spans_ordered(ui, spans, header, false, marks);
-}
-
-/// Right-aligned cells lay out from the right edge, so feed their spans in
-/// reverse to keep the visual reading order correct.
-fn render_table_spans_reversed(ui: &mut Ui, spans: &[Span], header: bool, marks: PreviewMarks<'_>) {
-    render_table_spans_ordered(ui, spans, header, true, marks);
-}
-
-fn render_table_spans_ordered(
+/// Draws one cell's spans. A right-aligned cell lays out from the right edge,
+/// so `reversed` feeds the spans in reverse to keep the reading order correct.
+fn render_table_spans(
     ui: &mut Ui,
     spans: &[Span],
     header: bool,
     reversed: bool,
     marks: PreviewMarks<'_>,
+    size: f32,
 ) {
     ui.spacing_mut().item_spacing.x = 0.0;
     if spans.iter().all(|span| span.text.is_empty()) {
-        ui.label(RichText::new(" ").size(14.0));
+        ui.label(RichText::new(" ").size(size));
         return;
     }
     if reversed {
         for span in spans.iter().rev() {
-            render_table_span(ui, span, header, marks);
+            render_table_span(ui, span, header, marks, size);
         }
     } else {
         for span in spans {
-            render_table_span(ui, span, header, marks);
+            render_table_span(ui, span, header, marks, size);
         }
     }
 }
 
-fn render_table_span(ui: &mut Ui, span: &Span, header: bool, marks: PreviewMarks<'_>) {
+fn render_table_span(ui: &mut Ui, span: &Span, header: bool, marks: PreviewMarks<'_>, size: f32) {
     if span.text.is_empty() {
         return;
     }
-    let job = span_job(ui, span, 14.0, header, marks, None);
+    let job = span_job(ui, span, size, header, marks, None);
     span_label(ui, span, job, true);
 }
 
@@ -3176,7 +3206,7 @@ mod tests {
         let mut canvas = None;
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
-                show(ui, &doc, 1, MarkdownMargins::default());
+                show(ui, &doc, 1, MarkdownStyle::default());
             });
             frame.textures_delta.clear();
             canvas = frame
@@ -3206,7 +3236,7 @@ mod tests {
             },
         ];
         let mut frame = ctx.run_ui(wheel, |ui| {
-            show(ui, &doc, 1, MarkdownMargins::default());
+            show(ui, &doc, 1, MarkdownStyle::default());
         });
         frame.textures_delta.clear();
         let state = ctx
@@ -3232,7 +3262,7 @@ mod tests {
         };
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
-                show(ui, &doc, 1, MarkdownMargins::default());
+                show(ui, &doc, 1, MarkdownStyle::default());
             });
             frame.textures_delta.clear();
         }
@@ -3264,7 +3294,7 @@ mod tests {
         let mut canvas = None;
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
-                show(ui, &doc, 1, MarkdownMargins::default());
+                show(ui, &doc, 1, MarkdownStyle::default());
             });
             frame.textures_delta.clear();
             canvas = frame
@@ -3288,7 +3318,7 @@ mod tests {
         state.zoom = 4.0;
         ctx.data_mut(|data| data.insert_temp(id, state));
         let mut frame = ctx.run_ui(input.clone(), |ui| {
-            show(ui, &doc, 1, MarkdownMargins::default());
+            show(ui, &doc, 1, MarkdownStyle::default());
         });
         frame.textures_delta.clear();
 
@@ -3304,7 +3334,7 @@ mod tests {
             egui::Event::PointerMoved(canvas.center() - egui::vec2(80.0, 0.0)),
         ];
         let mut frame = ctx.run_ui(pressed, |ui| {
-            show(ui, &doc, 1, MarkdownMargins::default());
+            show(ui, &doc, 1, MarkdownStyle::default());
         });
         frame.textures_delta.clear();
 
@@ -3313,7 +3343,7 @@ mod tests {
             canvas.center() - egui::vec2(160.0, 0.0),
         )];
         let mut frame = ctx.run_ui(dragged, |ui| {
-            show(ui, &doc, 1, MarkdownMargins::default());
+            show(ui, &doc, 1, MarkdownStyle::default());
         });
         frame.textures_delta.clear();
         let state = ctx
@@ -3362,7 +3392,7 @@ mod tests {
         (0..frames)
             .map(|_| {
                 let mut output = ctx.run_ui(input.clone(), |ui| {
-                    show(ui, doc, 1, MarkdownMargins::default());
+                    show(ui, doc, 1, MarkdownStyle::default());
                 });
                 output.textures_delta.clear();
                 output
@@ -3493,7 +3523,7 @@ mod tests {
         };
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
-                show(ui, &doc, 1, MarkdownMargins::default());
+                show(ui, &doc, 1, MarkdownStyle::default());
             });
             frame.textures_delta.clear();
         }
@@ -3514,7 +3544,7 @@ mod tests {
         let mut last = None;
         for _ in 0..2 {
             let mut frame = ctx.run_ui(input.clone(), |ui| {
-                show(ui, &doc, 1, MarkdownMargins::default());
+                show(ui, &doc, 1, MarkdownStyle::default());
             });
             frame.textures_delta.clear();
             last = Some(frame);
@@ -3889,6 +3919,67 @@ mod tests {
     }
 
     #[test]
+    fn headings_scale_with_the_body_size() {
+        assert_eq!(heading_size(1, 14.0), 26.0);
+        assert_eq!(heading_size(2, 14.0), 22.0);
+        assert_eq!(heading_size(3, 14.0), 19.0);
+        assert_eq!(heading_size(4, 14.0), 17.0);
+        assert_eq!(heading_size(5, 14.0), 15.0);
+        assert_eq!(heading_size(6, 14.0), 15.0);
+        // A bigger body makes bigger headings, and the order never changes.
+        let sizes: Vec<f32> = (1..=6).map(|level| heading_size(level, 20.0)).collect();
+        assert!(sizes.windows(2).all(|pair| pair[0] >= pair[1]));
+        assert!(sizes[0] > 26.0, "headings grow with the body");
+    }
+
+    #[test]
+    fn code_and_tables_scale_with_the_body_size() {
+        assert_eq!(code_size(14.0), 13.0);
+        assert_eq!(table_row_height(14.0), 26.0);
+        assert!(code_size(26.0) > 20.0, "code text grows with the body");
+        assert!(
+            code_size(26.0) < 26.0,
+            "code stays smaller than the body text"
+        );
+        assert!(
+            table_row_height(26.0) > 40.0,
+            "rows grow with the text so it still fits"
+        );
+        assert!(table_row_height(20.0) > table_row_height(14.0));
+    }
+
+    #[test]
+    fn a_content_width_limit_centers_a_narrower_column() {
+        let style = MarkdownStyle {
+            horizontal: 32,
+            content_width: 600,
+            ..MarkdownStyle::default()
+        };
+        assert_eq!(column_margin(1400.0, style), 400.0);
+        assert_eq!(
+            column_margin(620.0, style),
+            32.0,
+            "the margin setting still wins on a medium window"
+        );
+        assert_eq!(
+            column_margin(500.0, style),
+            32.0,
+            "a narrow window keeps the margins and drops the limit"
+        );
+        assert_eq!(
+            column_margin(
+                1400.0,
+                MarkdownStyle {
+                    content_width: 0,
+                    ..style
+                }
+            ),
+            32.0,
+            "0 fills the window"
+        );
+    }
+
+    #[test]
     fn egui_smoke_renders_every_block_kind() {
         let text = "# Heading\n\n> quoted **text**\n\n- one\n  - nested\n\n1. ordered\n\n```rust\nfn main() {}\n```\n\n| A | B |\n|---|---|\n| 1 | [link](https://example.com) |\n\n---\n\n![alt](https://example.com/x.png)\n\n<script>alert(1)</script>\n";
         let doc = parse(text, true);
@@ -3906,9 +3997,10 @@ mod tests {
                     ui,
                     &doc,
                     1,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 48,
                         vertical: 16,
+                        ..MarkdownStyle::default()
                     },
                 )
             });
@@ -3937,9 +4029,10 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 32,
                         vertical: 12,
+                        ..MarkdownStyle::default()
                     },
                     true,
                     None,
@@ -4071,9 +4164,10 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 32,
                         vertical: 12,
+                        ..MarkdownStyle::default()
                     },
                     true,
                     None,
@@ -4139,9 +4233,10 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 32,
                         vertical: 12,
+                        ..MarkdownStyle::default()
                     },
                     true,
                     None,
@@ -4221,9 +4316,10 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 32,
                         vertical: 12,
+                        ..MarkdownStyle::default()
                     },
                     true,
                     None,
@@ -4447,7 +4543,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     search,
                 );
@@ -4552,7 +4648,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4632,7 +4728,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4745,7 +4841,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4822,7 +4918,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4902,7 +4998,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4959,7 +5055,7 @@ mod tests {
                     1,
                     &mut states,
                     0,
-                    MarkdownMargins::default(),
+                    MarkdownStyle::default(),
                     false,
                     None,
                 );
@@ -4996,9 +5092,10 @@ mod tests {
                     ui,
                     &doc,
                     1,
-                    MarkdownMargins {
+                    MarkdownStyle {
                         horizontal: 64,
                         vertical: 24,
+                        ..MarkdownStyle::default()
                     },
                 );
             });

@@ -8,13 +8,13 @@
 //! neither a crash mid-write nor a config written by a newer Whim can silently
 //! reset every preference. The JSON shape is small (an optional encoding label,
 //! the appearance mode (dark, light or auto), the interface scale and editor font size, the session
-//! toggle, the new-document defaults, two Markdown margin numbers, recent paths,
+//! toggle, the new-document defaults, the Markdown margins and text style, recent paths,
 //! last-session tabs and per-file encoding choices), so it is parsed and written
 //! by hand — no serde dependency, keeping the binary footprint lean.
 
 use crate::encoding::Encoding;
 use crate::source::EolKind;
-use crate::theme::ThemeMode;
+use crate::theme::{CodeTheme, ThemeMode};
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -24,6 +24,17 @@ pub const DEFAULT_MARKDOWN_MARGIN_H: u32 = 32;
 pub const DEFAULT_MARKDOWN_MARGIN_V: u32 = 24;
 /// Upper bound keeps a hostile config from squeezing the preview away entirely.
 pub const MAX_MARKDOWN_MARGIN: u32 = 120;
+/// Default body text size for rendered Markdown, in points. Headings scale from it.
+pub const DEFAULT_MARKDOWN_BODY_SIZE: u32 = 14;
+/// Bounds keep a hostile config from producing unreadable or oversized text.
+pub const MIN_MARKDOWN_BODY_SIZE: u32 = 10;
+pub const MAX_MARKDOWN_BODY_SIZE: u32 = 26;
+/// Default widest text column for rendered Markdown, in logical pixels.
+/// 0 means the text fills the window, which is how Whim drew it before.
+pub const DEFAULT_MARKDOWN_CONTENT_WIDTH: u32 = 0;
+/// A very wide window should not stretch a line across the whole screen, but
+/// the cap still leaves room for a 4K window at 100%.
+pub const MAX_MARKDOWN_CONTENT_WIDTH: u32 = 1600;
 /// Recent files are a convenience, not a history log.
 pub const MAX_RECENT_PATHS: usize = 12;
 /// Interface scale is a percentage of the native pixels-per-point. The bounds
@@ -84,6 +95,16 @@ pub struct Config {
     pub markdown_margin_h: u32,
     /// Top/bottom padding around rendered Markdown, in logical pixels.
     pub markdown_margin_v: u32,
+    /// Body text size in rendered Markdown, in points (see
+    /// [`MIN_MARKDOWN_BODY_SIZE`]). Headings scale from it.
+    pub markdown_body_size: u32,
+    /// Widest text column in rendered Markdown, in logical pixels; 0 fills the
+    /// window.
+    pub markdown_content_width: u32,
+    /// Code block colors for a light interface.
+    pub markdown_code_light: CodeTheme,
+    /// Code block colors for a dark interface.
+    pub markdown_code_dark: CodeTheme,
     /// Most-recently-opened files, newest first.
     pub recent_paths: Vec<String>,
     /// Last clean session's file-backed tabs, in tab order.
@@ -107,6 +128,10 @@ impl Default for Config {
             recent_limit: MAX_RECENT_PATHS as u32,
             markdown_margin_h: DEFAULT_MARKDOWN_MARGIN_H,
             markdown_margin_v: DEFAULT_MARKDOWN_MARGIN_V,
+            markdown_body_size: DEFAULT_MARKDOWN_BODY_SIZE,
+            markdown_content_width: DEFAULT_MARKDOWN_CONTENT_WIDTH,
+            markdown_code_light: CodeTheme::default(),
+            markdown_code_dark: CodeTheme::default(),
             recent_paths: Vec::new(),
             session_tabs: Vec::new(),
             encoding_overrides: Vec::new(),
@@ -222,7 +247,7 @@ impl Config {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"editor_font_size\": {},\n  \"word_wrap\": {},\n  \"line_numbers\": {},\n  \"syntax_highlight\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}],\n  \"encoding_overrides\": [{}]\n}}\n",
+            "{{\n  \"default_encoding\": {default_encoding},\n  \"theme\": \"{}\",\n  \"ui_scale\": {},\n  \"editor_font_size\": {},\n  \"word_wrap\": {},\n  \"line_numbers\": {},\n  \"syntax_highlight\": {},\n  \"restore_session\": {},\n  \"new_eol\": \"{}\",\n  \"recent_limit\": {},\n  \"markdown_margin_h\": {},\n  \"markdown_margin_v\": {},\n  \"markdown_body_size\": {body},\n  \"markdown_content_width\": {width},\n  \"markdown_code_light\": \"{}\",\n  \"markdown_code_dark\": \"{}\",\n  \"recent_paths\": [{}],\n  \"session_tabs\": [{}],\n  \"encoding_overrides\": [{}]\n}}\n",
             self.theme.label(),
             self.ui_scale,
             self.editor_font_size,
@@ -234,9 +259,13 @@ impl Config {
             self.recent_limit,
             self.markdown_margin_h,
             self.markdown_margin_v,
+            self.markdown_code_light.label(),
+            self.markdown_code_dark.label(),
             recent,
             session,
-            overrides
+            overrides,
+            body = self.markdown_body_size,
+            width = self.markdown_content_width
         )
     }
 
@@ -323,6 +352,27 @@ impl Config {
                 "markdown_margin_v" => {
                     let (value, after) = parse_u32(rest)?;
                     config.markdown_margin_v = value.min(MAX_MARKDOWN_MARGIN);
+                    rest = after;
+                }
+                "markdown_body_size" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.markdown_body_size =
+                        value.clamp(MIN_MARKDOWN_BODY_SIZE, MAX_MARKDOWN_BODY_SIZE);
+                    rest = after;
+                }
+                "markdown_content_width" => {
+                    let (value, after) = parse_u32(rest)?;
+                    config.markdown_content_width = value.min(MAX_MARKDOWN_CONTENT_WIDTH);
+                    rest = after;
+                }
+                "markdown_code_light" => {
+                    let (label, after) = parse_json_string(rest)?;
+                    config.markdown_code_light = CodeTheme::from_label(&label).unwrap_or_default();
+                    rest = after;
+                }
+                "markdown_code_dark" => {
+                    let (label, after) = parse_json_string(rest)?;
+                    config.markdown_code_dark = CodeTheme::from_label(&label).unwrap_or_default();
                     rest = after;
                 }
                 "recent_paths" => {
@@ -919,6 +969,42 @@ mod tests {
         assert_eq!(reordered.default_encoding(), Some(Encoding::Utf8));
         assert_eq!(reordered.markdown_margin_h, 44);
         assert_eq!(reordered.markdown_margin_v, 18);
+    }
+
+    #[test]
+    fn markdown_style_roundtrips_and_clamps() {
+        let cfg = Config {
+            markdown_body_size: 18,
+            markdown_content_width: 720,
+            markdown_code_light: CodeTheme::Solarized,
+            markdown_code_dark: CodeTheme::Ocean,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&cfg.to_json()).unwrap(), cfg);
+
+        let clamped =
+            Config::parse("{\"markdown_body_size\":99,\"markdown_content_width\":99999}").unwrap();
+        assert_eq!(clamped.markdown_body_size, MAX_MARKDOWN_BODY_SIZE);
+        assert_eq!(clamped.markdown_content_width, MAX_MARKDOWN_CONTENT_WIDTH);
+        let small = Config::parse("{\"markdown_body_size\":1}").unwrap();
+        assert_eq!(small.markdown_body_size, MIN_MARKDOWN_BODY_SIZE);
+
+        // An unknown code theme label falls back instead of rejecting the file.
+        let unknown =
+            Config::parse("{\"markdown_code_light\":\"klingon\",\"markdown_code_dark\":\"ocean\"}")
+                .unwrap();
+        assert_eq!(unknown.markdown_code_light, CodeTheme::Whim);
+        assert_eq!(unknown.markdown_code_dark, CodeTheme::Ocean);
+
+        // A config written before these keys existed keeps the shipped look.
+        let old = Config::parse("{\"theme\":\"light\"}").unwrap();
+        assert_eq!(old.markdown_body_size, DEFAULT_MARKDOWN_BODY_SIZE);
+        assert_eq!(
+            old.markdown_content_width, DEFAULT_MARKDOWN_CONTENT_WIDTH,
+            "the text still fills the window on an old config"
+        );
+        assert_eq!(old.markdown_code_light, CodeTheme::Whim);
+        assert_eq!(old.markdown_code_dark, CodeTheme::Whim);
     }
 
     #[test]
