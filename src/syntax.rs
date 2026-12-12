@@ -14,7 +14,7 @@
 
 use crate::theme;
 use eframe::egui::Color32;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -584,14 +584,64 @@ fn highlight_block_uncached(
     Some(out)
 }
 
-/// Cached entry point used by the Markdown painter. Re-rendering a fence on
-/// every frame must not re-run syntect; the cache is bounded to 64 blocks.
+/// Fences kept highlighted. A book-length Markdown file has a few hundred, so
+/// the bound holds one whole document; it is not a viewport cache.
+const MAX_CACHED_BLOCKS: usize = 1_024;
+/// Hard bound on the colored spans kept, about 3 MB, so a document with very
+/// large fences cannot grow the cache without limit.
+const MAX_CACHED_SPANS: usize = 1 << 17;
+
+/// Highlighted fences, oldest out first. Painting a fence again on the next
+/// frame must not run syntect. Emptying the whole cache when it fills would do
+/// exactly that for the rest of the document: with more fences than the bound,
+/// every frame would re-highlight every fence after the first eviction.
+struct BlockCache {
+    entries: HashMap<u64, Arc<Vec<StyledSpan>>>,
+    /// Insertion order of the keys still in `entries`.
+    order: VecDeque<u64>,
+    /// Total spans held, the memory bound that `MAX_CACHED_BLOCKS` alone misses.
+    spans: usize,
+}
+
+impl BlockCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            spans: 0,
+        }
+    }
+
+    fn get(&self, key: u64) -> Option<Arc<Vec<StyledSpan>>> {
+        self.entries.get(&key).map(Arc::clone)
+    }
+
+    fn insert(&mut self, key: u64, spans: Arc<Vec<StyledSpan>>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while let Some(&oldest) = self.order.front()
+            && (self.entries.len() >= MAX_CACHED_BLOCKS
+                || self.spans.saturating_add(spans.len()) > MAX_CACHED_SPANS)
+        {
+            self.order.pop_front();
+            if let Some(dropped) = self.entries.remove(&oldest) {
+                self.spans -= dropped.len();
+            }
+        }
+        self.spans += spans.len();
+        self.order.push_back(key);
+        self.entries.insert(key, spans);
+    }
+}
+
+/// Cached entry point used by the Markdown painter.
 pub fn highlight_block_cached(
     language: Option<&str>,
     text: &str,
     code: theme::CodeTheme,
 ) -> Option<Arc<Vec<StyledSpan>>> {
-    static CACHE: OnceLock<Mutex<BTreeMap<u64, Arc<Vec<StyledSpan>>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<BlockCache>> = OnceLock::new();
     let language = language?;
     let mut hasher = DefaultHasher::new();
     // Syntax colors come from a mode- and theme-specific palette, so the same
@@ -601,18 +651,14 @@ pub fn highlight_block_cached(
     language.hash(&mut hasher);
     text.hash(&mut hasher);
     let key = hasher.finish();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let cache = CACHE.get_or_init(|| Mutex::new(BlockCache::new()));
     if let Ok(cache) = cache.lock()
-        && let Some(hit) = cache.get(&key)
+        && let Some(hit) = cache.get(key)
     {
-        return Some(Arc::clone(hit));
+        return Some(hit);
     }
     let spans = Arc::new(highlight_block_uncached(Some(language), text, code)?);
     if let Ok(mut cache) = cache.lock() {
-        const MAX_CACHED_BLOCKS: usize = 64;
-        if cache.len() >= MAX_CACHED_BLOCKS {
-            cache.clear();
-        }
         cache.insert(key, Arc::clone(&spans));
     }
     Some(spans)
@@ -851,6 +897,24 @@ mod tests {
         assert!(
             !Arc::ptr_eq(&a, &other),
             "the cache key includes the code theme"
+        );
+    }
+
+    #[test]
+    fn cache_keeps_a_whole_document_of_fences() {
+        let code = theme::CodeTheme::default();
+        let fence = |index: usize| format!("fn fence_{index}() {{ let value = {index}; }}\n");
+        let first = highlight_block_cached(Some("rust"), &fence(0), code).expect("first fence");
+        // A book-length document has a few hundred fences. The oldest one must
+        // still be cached after all of them were painted once, or the next
+        // frame highlights the whole document again.
+        for index in 1..300 {
+            highlight_block_cached(Some("rust"), &fence(index), code).expect("fence");
+        }
+        let again = highlight_block_cached(Some("rust"), &fence(0), code).expect("cached fence");
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "the first fence stays cached after 300 others"
         );
     }
 }
