@@ -23,9 +23,16 @@ const HEX_ASCII_GAP: f32 = 16.0;
 const ASCII_LEFT_PAD: f32 = 12.0;
 const RIGHT_PAD: f32 = 16.0;
 
+/// The smallest and largest hex text the view accepts. `editor_font_size`
+/// reaches this view through `set_font_size`, which keeps it in range.
+pub const MIN_HEX_FONT_SIZE: f32 = 8.0;
+pub const MAX_HEX_FONT_SIZE: f32 = 40.0;
+
 #[derive(Clone, Copy, Debug)]
 pub struct HexColumns {
     pub cell_w: f32,
+    /// Height of one row. It follows the font size, like the cell width does.
+    pub row_h: f32,
     pub bytes_per_row: usize,
     pub offset_x: f32,
     pub hex_x: f32,
@@ -42,6 +49,7 @@ impl HexColumns {
         let bytes_per_row = bytes_per_row.max(8);
         let mut cols = Self {
             cell_w,
+            row_h: theme::ROW_HEIGHT,
             bytes_per_row,
             offset_x: origin_x + LEFT_PAD,
             hex_x: origin_x + LEFT_PAD + 16.0 * cell_w + OFFSET_HEX_GAP,
@@ -53,6 +61,11 @@ impl HexColumns {
         };
         cols.relayout();
         cols
+    }
+
+    /// Sets the row height, which the row painter and the offset maths read.
+    pub fn set_row_height(&mut self, height: f32) {
+        self.row_h = height.max(1.0);
     }
 
     /// Widens the inter-group and hex/ASCII gaps so the row spans `target_w`.
@@ -196,6 +209,8 @@ pub fn hex_nibble(c: char) -> Option<u8> {
 
 pub struct HexView {
     anchor: u64,
+    /// Text size of the dump; the row height follows it.
+    pub font_size: f32,
     sub_px: f32,
     hscroll_px: f32,
     max_row_w: f32,
@@ -224,6 +239,7 @@ impl HexView {
     pub fn new() -> Self {
         Self {
             anchor: 0,
+            font_size: theme::MONO_SIZE,
             sub_px: 0.0,
             hscroll_px: 0.0,
             max_row_w: 0.0,
@@ -240,6 +256,16 @@ impl HexView {
             last_error: None,
             pending_edits: Vec::new(),
         }
+    }
+
+    /// Sets the text size of the dump, clamped to a readable range.
+    pub fn set_font_size(&mut self, size: f32) {
+        self.font_size = size.clamp(MIN_HEX_FONT_SIZE, MAX_HEX_FONT_SIZE);
+    }
+
+    /// Height of one row at the current text size.
+    pub fn row_height(&self) -> f32 {
+        theme::ROW_HEIGHT * self.font_size / theme::MONO_SIZE
     }
 
     /// Asks for keyboard focus again on the next frame. Used by the shell when a
@@ -416,14 +442,15 @@ impl HexView {
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "This file is empty.",
-                FontId::proportional(theme::MONO_SIZE),
+                FontId::proportional(self.font_size),
                 theme::muted(),
             );
             return response;
         }
 
         let ppp = ui.pixels_per_point();
-        let font = FontId::monospace(theme::MONO_SIZE);
+        let row_h = self.row_height();
+        let font = FontId::monospace(self.font_size);
         let cell_w = ui.fonts_mut(|f| f.glyph_width(&font, '0')).max(1.0);
         // Adaptive row width: grow in 16-byte steps while the dump fits, then
         // spread the leftover width into the gaps so the row spans the window.
@@ -454,8 +481,7 @@ impl HexView {
         // Count only rows that fit whole: Ctrl+End reserves `visible_rows - 1`
         // rows, so a counted-but-clipped row would leave the last row half
         // below the fold.
-        let visible_rows =
-            ((content_rect.height().max(0.0) / theme::ROW_HEIGHT).floor() as usize).max(1);
+        let visible_rows = ((content_rect.height().max(0.0) / row_h).floor() as usize).max(1);
 
         if self.frozen {
             let mut dim_painter = ui.painter_at(content_rect);
@@ -464,6 +490,7 @@ impl HexView {
             if !show_hbar {
                 cols.stretch_to(content_w);
             }
+            cols.set_row_height(row_h);
             paint_hex_rows(
                 &dim_painter,
                 content_rect,
@@ -513,9 +540,9 @@ impl HexView {
             }
             if !shift && dy != 0.0 {
                 self.sub_px += dy;
-                let whole = (self.sub_px / theme::ROW_HEIGHT).trunc();
+                let whole = (self.sub_px / row_h).trunc();
                 if whole != 0.0 {
-                    self.sub_px -= whole * theme::ROW_HEIGHT;
+                    self.sub_px -= whole * row_h;
                     self.step_rows(-(whole as i64), len);
                 }
             }
@@ -642,13 +669,13 @@ impl HexView {
         if !show_hbar {
             cols.stretch_to(content_w);
         }
+        cols.set_row_height(row_h);
 
         // Pointer selection (single click, drag, Shift+click, double-click = 1 byte, triple-click = one row).
         if let Some(pos) = response.interact_pointer_pos()
             && content_rect.contains(pos)
         {
-            let row_idx =
-                ((pos.y - content_rect.top()).max(0.0) / theme::ROW_HEIGHT).floor() as u64;
+            let row_idx = ((pos.y - content_rect.top()).max(0.0) / row_h).floor() as u64;
             let row_start = self
                 .last_good_anchor
                 .saturating_add(row_idx.saturating_mul(bpr as u64));
@@ -826,11 +853,11 @@ fn paint_hex_rows(
 
     let mut painted_rows = 0usize;
     for (row_i, chunk) in bytes.chunks(cols.bytes_per_row).enumerate() {
-        let y = snap::row_y(content_rect.top(), row_i, theme::ROW_HEIGHT, ppp);
+        let y = snap::row_y(content_rect.top(), row_i, cols.row_h, ppp);
         if y >= content_rect.bottom() {
             break;
         }
-        if y + theme::ROW_HEIGHT <= content_rect.bottom() + 0.5 {
+        if y + cols.row_h <= content_rect.bottom() + 0.5 {
             painted_rows += 1;
         }
         let row_start =
@@ -846,20 +873,19 @@ fn paint_hex_rows(
                 let hx = cols.hex_byte_x(col);
                 let hrect = Rect::from_min_size(
                     pos2(hx - half_gap * 0.5, y),
-                    vec2(2.0 * cols.cell_w + half_gap, theme::ROW_HEIGHT),
+                    vec2(2.0 * cols.cell_w + half_gap, cols.row_h),
                 );
                 painter.rect_filled(hrect, 0.0, sel_fill);
 
                 let ax = cols.ascii_byte_x(col);
-                let arect = Rect::from_min_size(pos2(ax, y), vec2(cols.cell_w, theme::ROW_HEIGHT));
+                let arect = Rect::from_min_size(pos2(ax, y), vec2(cols.cell_w, cols.row_h));
                 painter.rect_filled(arect, 0.0, sel_fill);
             }
         } else if focused && sel.is_empty() && sel.head >= row_start && sel.head < row_end {
             // Static caret box on the active byte.
             let col = (sel.head - row_start) as usize;
             let hx = cols.hex_byte_x(col);
-            let hrect =
-                Rect::from_min_size(pos2(hx, y), vec2(2.0 * cols.cell_w, theme::ROW_HEIGHT));
+            let hrect = Rect::from_min_size(pos2(hx, y), vec2(2.0 * cols.cell_w, cols.row_h));
             painter.rect_stroke(
                 hrect,
                 0.0,
@@ -869,7 +895,7 @@ fn paint_hex_rows(
         }
 
         let off_s = format!("{row_start:016X}");
-        let cy = y + theme::ROW_HEIGHT * 0.5;
+        let cy = y + cols.row_h * 0.5;
         painter.text(
             pos2(snap::snap(cols.offset_x, ppp), cy),
             Align2::LEFT_CENTER,
@@ -925,7 +951,7 @@ fn paint_hex_rows(
                     color,
                 );
                 if matches!(pending_nibble, Some((po, _)) if po == abs_off) {
-                    let uy = y + theme::ROW_HEIGHT - 2.0;
+                    let uy = y + cols.row_h - 2.0;
                     painter.line_segment(
                         [pos2(hx, uy), pos2(hx + 2.0 * cols.cell_w, uy)],
                         Stroke::new(1.5, theme::accent()),
@@ -960,6 +986,24 @@ fn paint_hex_rows(
 mod tests {
     use super::*;
     use crate::source::MemSource;
+
+    #[test]
+    fn the_row_height_follows_the_font_size() {
+        let mut view = HexView::new();
+        let base = view.row_height();
+        assert_eq!(view.font_size, theme::MONO_SIZE);
+        view.set_font_size(theme::MONO_SIZE * 2.0);
+        assert!((view.row_height() - base * 2.0).abs() < 0.01);
+        // A silly size is clamped, so the dump stays readable.
+        view.set_font_size(1_000.0);
+        assert_eq!(view.font_size, MAX_HEX_FONT_SIZE);
+        view.set_font_size(1.0);
+        assert_eq!(view.font_size, MIN_HEX_FONT_SIZE);
+        // The layout carries the height to the painter.
+        let mut cols = HexColumns::compute(0.0, 8.0, 16);
+        cols.set_row_height(view.row_height());
+        assert!((cols.row_h - base * MIN_HEX_FONT_SIZE / theme::MONO_SIZE).abs() < 0.01);
+    }
 
     #[test]
     fn hex_row_formatting() {

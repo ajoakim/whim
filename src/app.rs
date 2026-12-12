@@ -875,6 +875,7 @@ impl WhimApp {
         doc.text_view.wrap = config.word_wrap && doc.len() <= LARGE_WRAP_LIMIT;
         doc.text_view.line_numbers = config.line_numbers;
         doc.text_view.set_font_size(config.editor_font_size as f32);
+        doc.hex_view.set_font_size(config.editor_font_size as f32);
     }
 
     /// The About icon, uploaded once per process on first use.
@@ -9056,6 +9057,10 @@ mod tests {
         app.apply_editor_prefs_all();
         let doc = app.tabs[0].doc.as_ref().expect("doc");
         assert_eq!(doc.text_view.font_size, 20.0);
+        assert_eq!(
+            doc.hex_view.font_size, 20.0,
+            "the hex dump follows the same size"
+        );
     }
 
     #[test]
