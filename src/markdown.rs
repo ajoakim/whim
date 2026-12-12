@@ -1140,17 +1140,60 @@ pub fn show_with_table_editing(
                         hits,
                         style,
                     };
+                    // Only the blocks in view are painted. Each block's height
+                    // is measured once; a later frame adds that height as space
+                    // for a block it skips, so the scroll bar and every block
+                    // below keep their place.
+                    let heights_id = block_heights_id(tab_id);
+                    let width = ui.available_width();
+                    let cached = ui
+                        .data(|data| data.get_temp::<BlockHeights>(heights_id))
+                        .filter(|cache| cache.matches(revision, width, style, doc.blocks.len()));
+                    let measured = cached.is_some();
+                    let mut heights = cached
+                        .map(|cache| cache.heights)
+                        .unwrap_or_else(|| vec![0.0; doc.blocks.len()]);
+                    let mut changed = !measured;
+                    let clip = ui.clip_rect();
                     let mut action = None;
                     for (index, block) in doc.blocks.iter().enumerate() {
                         // One table rewrite per frame: later tables are read-only.
                         if action.is_some() {
                             paint.allow_table_editing = false;
                         }
-                        let next = render_block(ui, block, index, &mut paint);
-                        if action.is_none() {
-                            action = next;
+                        let top = ui.cursor().top();
+                        let height = heights[index];
+                        let off_screen = measured
+                            && height > 0.0
+                            && (top + height <= clip.top() || top >= clip.bottom());
+                        if off_screen {
+                            ui.add_space(height);
+                        } else {
+                            let next = render_block(ui, block, index, &mut paint);
+                            if action.is_none() {
+                                action = next;
+                            }
+                            let drawn = ui.cursor().top() - top;
+                            if drawn > 0.0 && (height - drawn).abs() > 1.0 {
+                                heights[index] = drawn;
+                                changed = true;
+                            }
                         }
                         ui.add_space(6.0);
+                    }
+                    if changed {
+                        ui.data_mut(|data| {
+                            data.insert_temp(
+                                heights_id,
+                                BlockHeights {
+                                    revision,
+                                    width,
+                                    style,
+                                    blocks: doc.blocks.len(),
+                                    heights,
+                                },
+                            );
+                        });
                     }
                     action
                 })
@@ -1265,6 +1308,31 @@ fn column_margin(available: f32, style: MarkdownStyle) -> f32 {
     }
     let centered = ((available - style.content_width as f32) / 2.0).max(0.0);
     margin.max(centered)
+}
+
+/// Measured height of every block of the document on screen. A later frame
+/// uses it to skip the blocks that are off screen. The key covers everything
+/// that changes a block's height, so a stale measurement is never used.
+#[derive(Clone)]
+struct BlockHeights {
+    revision: u64,
+    width: f32,
+    style: MarkdownStyle,
+    blocks: usize,
+    heights: Vec<f32>,
+}
+
+impl BlockHeights {
+    fn matches(&self, revision: u64, width: f32, style: MarkdownStyle, blocks: usize) -> bool {
+        self.revision == revision
+            && self.blocks == blocks
+            && self.style == style
+            && (self.width - width).abs() < 0.5
+    }
+}
+
+fn block_heights_id(tab_id: u64) -> egui::Id {
+    egui::Id::unique(("md_block_heights", tab_id))
 }
 
 /// What every block of one rendered document shares. Grouping it keeps the
@@ -5126,6 +5194,199 @@ mod tests {
         assert!(
             texts.iter().all(|(_, _, _, y)| *y >= 20.0),
             "every text run starts below the top margin"
+        );
+    }
+
+    /// The paragraphs on screen with the y of their text, in paint order.
+    fn painted_paragraphs(frame: &egui::FullOutput) -> Vec<(usize, f32)> {
+        let mut texts = Vec::new();
+        for clipped in &frame.shapes {
+            collect_text(&clipped.shape, &mut texts);
+        }
+        texts
+            .iter()
+            .filter_map(|(text, _, _, y)| {
+                let number = text
+                    .strip_prefix("Paragraph ")?
+                    .split(' ')
+                    .next()?
+                    .parse::<usize>()
+                    .ok()?;
+                Some((number, *y))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn preview_keeps_block_places_after_scrolling() {
+        let mut source = String::new();
+        for index in 0..300 {
+            source.push_str(&format!("Paragraph {index} of the test document.\n\n"));
+        }
+        let doc = parse(&source, false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut states = TableUiStates::default();
+        let mut at_top = Vec::new();
+        let mut at_bottom = Vec::new();
+        let mut root_id = None;
+        for frame_index in 0..40 {
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.05),
+                ..Default::default()
+            };
+            // Wheel down over the preview after the height cache is filled.
+            if frame_index >= 2 {
+                raw.events
+                    .push(egui::Event::PointerMoved(egui::pos2(300.0, 300.0)));
+                raw.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::default(),
+                });
+            }
+            let mut frame = ctx.run_ui(raw, |ui| {
+                root_id = root_id.or(Some(ui.scope_id()));
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownStyle::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            let painted = painted_paragraphs(&frame);
+            if frame_index == 1 {
+                at_top = painted.clone();
+            }
+            at_bottom = painted;
+        }
+        assert!(
+            at_top.iter().any(|(number, _)| *number == 0),
+            "the first paragraph is painted before scrolling"
+        );
+        assert!(
+            at_bottom.iter().any(|(number, _)| *number == 299),
+            "scrolling reaches the last paragraph: {:?}",
+            at_bottom
+                .iter()
+                .map(|(number, _)| *number)
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !at_bottom.iter().any(|(number, _)| *number == 0),
+            "the first paragraph has left the viewport"
+        );
+        // The cached heights must put every painted block in its place. The
+        // gap between two visible blocks cannot prove that, because the blocks
+        // between them in the file are skipped; compare absolute positions
+        // against the scroll offset instead.
+        let heights = ctx
+            .data(|data| data.get_temp::<BlockHeights>(block_heights_id(1)))
+            .expect("height cache")
+            .heights;
+        let height_before =
+            |block: usize| -> f32 { heights[..block].iter().sum::<f32>() + 6.0 * block as f32 };
+        // With no scroll the first block sits at the top of the content.
+        let content_top = at_top
+            .iter()
+            .find(|(number, _)| *number == 0)
+            .map(|(_, y)| *y)
+            .expect("the first paragraph has a position");
+        assert!(
+            at_bottom.len() > 1,
+            "several paragraphs are painted after scrolling"
+        );
+        // The scroll offset the view actually used. An error in the space held
+        // for a skipped block shifts the content but not this value, so the
+        // check below catches it.
+        // The id the preview's ScrollArea stores its state under: the root ui
+        // plus the salt it was built with.
+        let scroll_id = root_id
+            .expect("root ui")
+            .with(egui::IdSalt::new(("markdown_scroll", 1u64)));
+        let offset = egui::containers::scroll_area::State::load(&ctx, scroll_id)
+            .expect("scroll state")
+            .clamped_offset()
+            .y;
+        assert!(offset > 100.0, "the view scrolled down by {offset} px");
+        for (number, y) in &at_bottom {
+            let expected = content_top + height_before(*number) - offset;
+            assert!(
+                (y - expected).abs() < 1.0,
+                "paragraph {number} moved: expected y {expected}, got {y}"
+            );
+        }
+        assert!(
+            at_bottom.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "paint order follows the document"
+        );
+    }
+
+    #[test]
+    fn preview_paints_only_the_blocks_in_view() {
+        let mut source = String::new();
+        for index in 0..200 {
+            source.push_str(&format!("Paragraph {index} of the test document.\n\n"));
+        }
+        let doc = parse(&source, false);
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+        let mut states = TableUiStates::default();
+        let mut painted: Vec<Vec<usize>> = Vec::new();
+        for frame_index in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame_index as f64 * 0.1),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let _ = show_with_table_editing(
+                    ui,
+                    &doc,
+                    1,
+                    &mut states,
+                    0,
+                    MarkdownStyle::default(),
+                    false,
+                    None,
+                );
+            });
+            frame.textures_delta.clear();
+            let mut texts = Vec::new();
+            for clipped in &frame.shapes {
+                collect_text(&clipped.shape, &mut texts);
+            }
+            painted.push(
+                texts
+                    .iter()
+                    .filter_map(|(text, ..)| {
+                        text.strip_prefix("Paragraph ")
+                            .and_then(|rest| rest.split(' ').next())
+                            .and_then(|number| number.parse::<usize>().ok())
+                    })
+                    .collect(),
+            );
+        }
+        let heights = ctx
+            .data(|data| data.get_temp::<BlockHeights>(block_heights_id(1)))
+            .expect("height cache");
+        assert_eq!(heights.heights.len(), 200, "one height per block");
+        assert!(
+            heights.heights.iter().all(|height| *height > 0.0),
+            "every block is measured on the first frame"
+        );
+        assert!(painted[1].contains(&0), "a block in view is still painted");
+        assert!(
+            !painted[1].contains(&199),
+            "a block far below the viewport is skipped"
         );
     }
 }
