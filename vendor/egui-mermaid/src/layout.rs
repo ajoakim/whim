@@ -1349,9 +1349,10 @@ fn sequence(lines: &[&str], measure: Measure) -> Sequence {
         })
         .collect();
     let head = boxes.iter().map(|b| b.1).fold(30.0, f32::max);
-    let spacing = (widest + 40.0)
-        .clamp(boxes.iter().map(|b| b.0).fold(0.0, f32::max) + 30.0, 420.0)
-        .max(120.0);
+    // A long participant name can want more than the 420 px cap on its own, and
+    // `clamp` panics when its low bound is above its high bound. Let the box win.
+    let packed = boxes.iter().map(|b| b.0).fold(0.0, f32::max) + 30.0;
+    let spacing = (widest + 40.0).clamp(packed, packed.max(420.0)).max(120.0);
     let margin = 16.0 + boxes.first().map_or(0.0, |b| b.0 / 2.0);
     let xs: Vec<f32> = (0..lanes.len())
         .map(|i| margin + i as f32 * spacing)
@@ -2670,6 +2671,20 @@ mod tests {
             lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * 8.0,
             lines.len() as f32 * 16.0,
         )
+    }
+
+    /// The mermaid fuzz target crashed on this input on 2026-12-12 (nightly CI).
+    #[test]
+    fn the_fuzzer_crash_parses() {
+        let bytes: &[u8] = &[
+            115, 101, 113, 117, 101, 110, 99, 101, 68, 105, 97, 103, 114, 97, 109, 32, 66, 47, 99,
+            104, 111, 105, 99, 101, 110, 111, 10, 117, 101, 110, 99, 101, 68, 105, 97, 103, 114, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 97, 104, 111, 105, 99, 101, 110, 111, 45, 62, 62, 34, 45, 105, 101, 125, 10, 32,
+            45, 45, 62, 34,
+        ];
+        let source = std::str::from_utf8(bytes).expect("the fuzz input is UTF-8");
+        let _ = parse(source, &measure);
     }
 
     fn gantt_of(source: &str) -> Gantt {
