@@ -182,6 +182,8 @@ pub struct Block {
 pub struct MarkdownDoc {
     pub blocks: Vec<Block>,
     pub truncated: bool,
+    /// Words in the parsed source, for the status bar.
+    pub words: u64,
 }
 
 /// A source-backed rewrite requested by the table controls. `markdown` uses `\n`
@@ -342,6 +344,15 @@ pub fn safe_link(url: &str) -> bool {
     !rest.is_empty()
 }
 
+/// Words in a Markdown source. A lone Markdown marker (`#`, `-`, `|`, `>`) is
+/// not a word, so it is not counted.
+fn word_count(markdown: &str) -> u64 {
+    markdown
+        .split_whitespace()
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+        .count() as u64
+}
+
 pub fn parse(markdown: &str, truncated: bool) -> MarkdownDoc {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
@@ -354,7 +365,7 @@ pub fn parse(markdown: &str, truncated: bool) -> MarkdownDoc {
         }
         b.event(event, range);
     }
-    b.finish(truncated)
+    b.finish(truncated, word_count(markdown))
 }
 
 enum Pending {
@@ -423,7 +434,7 @@ impl Builder {
         }
     }
 
-    fn finish(mut self, truncated: bool) -> MarkdownDoc {
+    fn finish(mut self, truncated: bool, words: u64) -> MarkdownDoc {
         self.flush();
         if let Some(code) = self.code.take()
             && !code.text.is_empty()
@@ -450,6 +461,7 @@ impl Builder {
         MarkdownDoc {
             blocks: self.blocks,
             truncated: truncated || self.limit_hit,
+            words,
         }
     }
 
@@ -5524,6 +5536,17 @@ mod tests {
             at_bottom.windows(2).all(|pair| pair[0].0 < pair[1].0),
             "paint order follows the document"
         );
+    }
+
+    #[test]
+    fn the_word_count_covers_the_parsed_source() {
+        let doc = parse(
+            "# Title here\n\none two three four\n\n- alpha beta\n",
+            false,
+        );
+        assert_eq!(doc.words, 8, "markers are not words");
+        assert_eq!(parse("| a | b |\n", false).words, 2);
+        assert_eq!(parse("", false).words, 0);
     }
 
     #[cfg(feature = "syntax")]

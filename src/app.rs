@@ -5477,6 +5477,12 @@ impl eframe::App for WhimApp {
             .filter(|doc| !doc.showing_table() && syntax_size_allowed(doc.len()))
             .and_then(|doc| doc.path.as_deref())
             .and_then(language_hint);
+        // Words of the rendered Markdown, counted once when the page was parsed.
+        let words = self
+            .active_doc()
+            .filter(|doc| doc.showing_markdown())
+            .and_then(|doc| doc.markdown())
+            .map(|doc| doc.words);
         let status_action = egui::Panel::bottom("status")
             .exact_size(24.0)
             .frame(
@@ -5509,6 +5515,7 @@ impl eframe::App for WhimApp {
                     bench: self.bench,
                     startup_ms: self.clock.startup_ms(),
                     convert_offer,
+                    words,
                 };
                 status::render_status_bar(ui, &scx)
             })

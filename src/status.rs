@@ -111,6 +111,8 @@ pub enum SegmentKind {
     /// The grammar that paints the active file, e.g. "Rust". Hidden when the
     /// file is painted plain.
     Language,
+    /// Words in the rendered Markdown. Only the preview shows it.
+    Words,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,7 +125,7 @@ pub struct Segment {
 /// Collapse order (D-16, UI-SPEC): drop EOL -> Encoding -> Size -> Col -> Offset
 /// -> Read-only -> Language. Line never drops.
 pub fn fit_segments(mut segments: Vec<Segment>, available_width: f32) -> Vec<Segment> {
-    const DROP_ORDER: [SegmentKind; 7] = [
+    const DROP_ORDER: [SegmentKind; 8] = [
         SegmentKind::Eol,
         SegmentKind::Encoding,
         SegmentKind::Size,
@@ -131,6 +133,7 @@ pub fn fit_segments(mut segments: Vec<Segment>, available_width: f32) -> Vec<Seg
         SegmentKind::Offset,
         SegmentKind::ReadOnly,
         SegmentKind::Language,
+        SegmentKind::Words,
     ];
     let avail = available_width.max(0.0) as u32;
     let total = |segs: &[Segment]| -> u32 { segs.iter().map(|s| s.est_width + 17).sum::<u32>() };
@@ -177,6 +180,8 @@ pub struct StatusCtx<'a> {
     /// When set, a right-side ACCENT button offers this conversion (ENC-02), e.g.
     /// "Convert & Save as UTF-16 LE". Clicking sets [`StatusAction::convert_and_save`].
     pub convert_offer: Option<&'a str>,
+    /// Word count of the rendered Markdown, shown only in the preview.
+    pub words: Option<u64>,
 }
 
 pub struct StatusAction {
@@ -258,6 +263,14 @@ pub fn render_status_bar(ui: &mut egui::Ui, cx: &StatusCtx<'_>) -> StatusAction 
                     kind: SegmentKind::Language,
                     text: language.to_owned(),
                     est_width: (language.len() as u32) * 7,
+                });
+            }
+            if let Some(words) = cx.words {
+                let text = format!("{} words", thousands(words));
+                all.push(Segment {
+                    kind: SegmentKind::Words,
+                    est_width: (text.len() as u32) * 7,
+                    text,
                 });
             }
             all.push(Segment {
