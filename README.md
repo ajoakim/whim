@@ -36,7 +36,7 @@ edited **without the whole file ever being loaded into memory**.
 | Encodings | BOM, BOM-less UTF-16 (NUL pattern) and chardetng detection, status-bar labels, UTF-16 LE/BE and legacy codecs, EOL detection and conversion, invalid-byte display and byte-preserving saves; **Re-interpret as** changes the view and leaves the file bytes alone, and Convert & Save rewrites them. A per-file choice is remembered across a reopen |
 | Diagnostics | View > Show codec marker names the codec of the rows on screen; Help > Copy diagnostics copies the codec, size, EOL and first bytes of the active file. Both work in release builds |
 | Tables | Read-only CSV/TSV previews, plus Parquet previews in the default build. Parquet is optional (`parquet-all` default; `parquet-snap` for constrained builds); table paging is not implemented |
-| Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams |
+| Markdown | Source/rendered toggle for `.md` files; inert HTML, no remote images or file access, safe links; GFM tables and task lists; Mermaid diagrams; the status bar counts the words; Find tints its matches in the page |
 | Search and replace | Streaming literal/regex search with progress and cancel, results list (50,000-row cap with true total), F3/Shift+F3 with wrap notice, Replace and one-undo Replace All; search matches are marked in the editor |
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
 | Appearance | Dark, Light or Auto theme (Auto matches the OS light or dark setting), under View > Theme and Settings > General; a new install starts in Auto and the choice is saved in `config.json` |
@@ -69,14 +69,16 @@ re-measured Windows only, so the Linux figure is projected until the CI `syntax-
   large files or very long lines by design.
 - A per-file encoding choice is remembered for the exact path. Renaming or moving the file forgets
   it, and detection runs again. Convert & Save still rewrites the bytes.
-- Editor font size applies to the text view only, not the hex or Markdown views. Recent files are
-  in File > Recent Files and under Settings → Files.
+- Editor font size applies to the text and hex views. The rendered Markdown has its own text
+  size under Settings → Markdown. Recent files are in File > Recent Files and under Settings →
+  Files.
 - macOS "Open with": Finder passes files as Apple Events, which the app does not handle yet. Windows
   and Linux associations work.
 - Manual GUI sign-off for the Phase 5 (encoding/tabs) and Phase 6 (search/replace/tail) flows, and a
   real-process crash-recovery kill/relaunch drill. The checks are listed in
   [docs/uat-checklist.md](docs/uat-checklist.md). Fuzzing covers the Mermaid, Parquet, journal and
-  config parsers; save-fault injection is still missing.
+  config parsers, and the save tests inject faults mid-stream, in an in-place patch and into a
+  missing folder.
 - No code signing or notarization, so SmartScreen and Gatekeeper warn on first launch.
 
 ## Building
@@ -145,6 +147,7 @@ cargo xtask sparse --size 20GiB target/big.sparse.bin   # create a sparse test f
 cargo xtask check-size --max-mb 15                      # stripped binary size gate
 cargo xtask check-default                              # build + lint the default features; warnings fail
 cargo xtask measure --runs 10                           # startup, idle RAM and CPU
+cargo run --release --example preview_bench              # Markdown preview timing budgets
 cargo test --workspace                                  # unit and integration tests
 ```
 
