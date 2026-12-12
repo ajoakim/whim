@@ -4317,6 +4317,15 @@ impl WhimApp {
     }
 }
 
+/// The frame of the central view. It keeps no margin, so an editor can draw to
+/// the edge, but it must fill the page: the text and hex views paint their own
+/// background, while the Markdown preview and the empty and error states paint
+/// nothing. A transparent frame shows the raw window color there, and light-mode
+/// text on it is unreadable.
+fn central_frame(mode: theme::ThemeMode) -> egui::Frame {
+    egui::Frame::NONE.fill(theme::palette_for(mode).dominant)
+}
+
 impl eframe::App for WhimApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -5840,7 +5849,7 @@ impl eframe::App for WhimApp {
         let syntax_highlight = self.config.syntax_highlight;
         let diag_codec = self.diag_codec;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE)
+            .frame(central_frame(theme::mode()))
             .show(ui, |ui| {
                 if let Some(doc) = self.active_doc_mut() {
                     match doc.mode {
@@ -7076,6 +7085,42 @@ mod tests {
         output.drop_without_applying_deltas();
         assert!(!actions.close, "the section body never closes the window");
         painted
+    }
+
+    /// The Markdown preview paints no background of its own, so the central
+    /// frame must fill the page. Without the fill the preview showed the raw
+    /// window color, and light-mode text on it was unreadable.
+    #[test]
+    fn the_central_view_fills_the_page() {
+        for mode in [theme::ThemeMode::Dark, theme::ThemeMode::Light] {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 420.0));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default()
+                        .frame(central_frame(mode))
+                        .show(ui, |ui| {
+                            ui.label("No file open");
+                        });
+                },
+            );
+            let page = theme::palette_for(mode).dominant;
+            let filled = output.shapes.iter().any(|clipped| {
+                matches!(
+                    &clipped.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.fill == page
+                            && rect.rect.width() >= screen.width() - 1.0
+                            && rect.rect.height() >= screen.height() - 1.0
+                )
+            });
+            assert!(filled, "the central view fills the page in {mode:?}");
+            output.drop_without_applying_deltas();
+        }
     }
 
     #[test]
