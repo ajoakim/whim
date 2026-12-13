@@ -5,7 +5,7 @@
 
 use crate::open::display_name;
 use crate::theme;
-use eframe::egui::{self, RichText};
+use eframe::egui::{self, Key, Modifiers, RichText};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -29,6 +29,32 @@ const INDENT: f32 = 14.0;
 const ARROW_W: f32 = 12.0;
 /// Gap between the triangle and the name.
 const ARROW_GAP: f32 = 4.0;
+
+/// A row as it was drawn last frame. The arrow keys walk this list, so a key
+/// never moves the cursor to a row that is closed or out of sight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Visible {
+    path: PathBuf,
+    depth: usize,
+    is_dir: bool,
+    expanded: bool,
+}
+
+/// What one tree draw pass collected: the rows in order, and what the user
+/// asked for. The browser applies it after the draw, so the tree can borrow the
+/// folder listings while it paints.
+#[derive(Default)]
+struct TreeFrame {
+    active: Option<PathBuf>,
+    cursor: Option<PathBuf>,
+    /// The tree answers the arrow keys and Enter this frame.
+    keys: bool,
+    scroll_cursor: bool,
+    rows: Vec<Visible>,
+    toggles: Vec<PathBuf>,
+    open: Option<PathBuf>,
+    clicked: Option<PathBuf>,
+}
 
 /// One row of a folder: a file or another folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,10 +119,20 @@ struct Listing {
 /// State of the left panel: which folder is the root, which folders are open,
 /// the rows read for each of them, and how wide the panel is.
 pub struct FolderBrowser {
-    /// The panel is on screen. View > Folder Browser sets this.
+    /// The panel is on screen. File > Folder Browser sets this.
     pub open: bool,
     /// Width of the panel in points, set by a drag on the divider.
     width: f32,
+    /// The row with the keyboard cursor. It is not the open tab: the arrows
+    /// move it and Enter acts on it.
+    selected: Option<PathBuf>,
+    /// Row order drawn last frame, for the arrow keys.
+    visible: Vec<Visible>,
+    /// The arrow keys and Enter go to the tree. A click in the tree turns this
+    /// on, and a click outside the panel turns it off.
+    tree_keys: bool,
+    /// The cursor moved by a key, so the tree scrolls it into view once.
+    scroll_to_selected: bool,
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
     listings: HashMap<PathBuf, Listing>,
@@ -107,6 +143,10 @@ impl Default for FolderBrowser {
         Self {
             open: false,
             width: DEFAULT_WIDTH,
+            selected: None,
+            visible: Vec::new(),
+            tree_keys: false,
+            scroll_to_selected: false,
             root: None,
             expanded: HashSet::new(),
             listings: HashMap::new(),
@@ -133,6 +173,8 @@ impl FolderBrowser {
         self.expanded.insert(dir.clone());
         self.root = Some(dir);
         self.open = true;
+        // The user just acted in the panel, so the keys go to the tree.
+        self.tree_keys = true;
     }
 
     /// Reads one folder and keeps its rows. A second read of the same folder
@@ -207,9 +249,13 @@ impl FolderBrowser {
 
     /// The panel's own content: header, buttons, and the tree.
     fn content(&mut self, ui: &mut egui::Ui, active: Option<&Path>) -> FolderAction {
+        let tree_area = ui.max_rect();
+        let keys = self.tree_keys;
         let mut action = FolderAction::None;
-        let mut toggles: Vec<PathBuf> = Vec::new();
         let mut refresh = false;
+        if keys {
+            self.keyboard(ui.ctx(), &mut action);
+        }
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Folders").size(12.0).color(theme::muted()));
@@ -242,6 +288,13 @@ impl FolderBrowser {
         });
         ui.separator();
 
+        let mut frame = TreeFrame {
+            active: active.map(Path::to_path_buf),
+            cursor: self.selected.clone(),
+            keys,
+            scroll_cursor: self.scroll_to_selected,
+            ..TreeFrame::default()
+        };
         match self.root.clone() {
             Some(root) => {
                 egui::ScrollArea::vertical()
@@ -250,7 +303,7 @@ impl FolderBrowser {
                         // Rows are full-width and carry their own height, so the
                         // tree does not need a gap between them.
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        self.tree(ui, &root, 0, active, &mut action, &mut toggles);
+                        self.tree(ui, &root, 0, &mut frame);
                     });
             }
             None => {
@@ -262,30 +315,129 @@ impl FolderBrowser {
                 );
             }
         }
-
+        self.scroll_to_selected = false;
+        self.visible = std::mem::take(&mut frame.rows);
         if refresh {
             self.refresh();
         }
-        for dir in toggles {
+        if let Some(path) = frame.open {
+            action = FolderAction::Open(path);
+        }
+        for dir in frame.toggles {
             self.toggle(&dir);
+        }
+        if let Some(path) = frame.clicked {
+            // A click puts the cursor on that row and gives the tree the keys.
+            self.selected = Some(path);
+            self.tree_keys = true;
+        } else if keys
+            && ui.ctx().input(|input| input.pointer.any_click())
+            && !ui
+                .ctx()
+                .input(|input| input.pointer.interact_pos())
+                .is_some_and(|pos| tree_area.contains(pos))
+        {
+            // A click outside the panel takes the keys back to the editor.
+            self.tree_keys = false;
         }
         action
     }
 
+    /// Arrow keys move the cursor, open and close folders, and Enter opens a
+    /// file. The order is the one drawn last frame, which is the one on screen.
+    fn keyboard(&mut self, ctx: &egui::Context, action: &mut FolderAction) {
+        if self.visible.is_empty() {
+            return;
+        }
+        let order = std::mem::take(&mut self.visible);
+        let index = self
+            .selected
+            .as_ref()
+            .and_then(|path| order.iter().position(|row| &row.path == path));
+        let mut next = index.unwrap_or(0);
+        let mut acted = false;
+        let mut toggles: Vec<PathBuf> = Vec::new();
+        let mut open: Option<PathBuf> = None;
+        let last = order.len() - 1;
+
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+            acted = true;
+            if let Some(i) = index {
+                next = (i + 1).min(last);
+            }
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+            acted = true;
+            if let Some(i) = index {
+                next = i.saturating_sub(1);
+            }
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            acted = true;
+            let row = &order[next];
+            if row.is_dir {
+                if !row.expanded {
+                    toggles.push(row.path.clone());
+                } else if order
+                    .get(next + 1)
+                    .is_some_and(|child| child.depth == row.depth + 1)
+                {
+                    next += 1;
+                }
+            }
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            acted = true;
+            let row = &order[next];
+            if row.is_dir && row.expanded {
+                toggles.push(row.path.clone());
+            } else if let Some(parent) = order[..next].iter().rposition(|up| up.depth < row.depth) {
+                next = parent;
+            }
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            acted = true;
+            let row = &order[next];
+            if row.is_dir {
+                toggles.push(row.path.clone());
+            } else {
+                open = Some(row.path.clone());
+            }
+        }
+
+        if !acted {
+            // No key this frame: the cursor stays where the user left it.
+            self.visible = order;
+            return;
+        }
+        if let Some(path) = open {
+            *action = FolderAction::Open(path);
+        }
+        for dir in toggles {
+            self.toggle(&dir);
+        }
+        if self.selected.as_ref() != Some(&order[next].path) {
+            self.scroll_to_selected = true;
+        }
+        self.selected = Some(order[next].path.clone());
+        self.visible = order;
+    }
+
     /// Draws `dir` and, when it is open, the rows under it. Folders recurse;
     /// files are leaves that ask for an open.
-    fn tree(
-        &self,
-        ui: &mut egui::Ui,
-        dir: &Path,
-        depth: usize,
-        active: Option<&Path>,
-        action: &mut FolderAction,
-        toggles: &mut Vec<PathBuf>,
-    ) {
+    fn tree(&self, ui: &mut egui::Ui, dir: &Path, depth: usize, frame: &mut TreeFrame) {
         let expanded = self.expanded.contains(dir);
-        if tree_row(ui, depth, &display_name(dir), Some(expanded), false).clicked() {
-            toggles.push(dir.to_path_buf());
+        let name = display_name(dir);
+        frame.rows.push(Visible {
+            path: dir.to_path_buf(),
+            depth,
+            is_dir: true,
+            expanded,
+        });
+        let cursor = frame.cursor.as_deref() == Some(dir);
+        let response = tree_row(ui, depth, &name, Some(expanded), cursor, false);
+        if response.clicked() {
+            frame.clicked = Some(dir.to_path_buf());
+            frame.toggles.push(dir.to_path_buf());
+        }
+        if cursor && frame.keys && frame.scroll_cursor {
+            response.scroll_to_me(None);
         }
         if !expanded || depth >= MAX_DEPTH {
             return;
@@ -300,12 +452,24 @@ impl FolderBrowser {
         }
         for entry in &listing.entries {
             if entry.is_dir {
-                self.tree(ui, &entry.path, depth + 1, active, action, toggles);
+                self.tree(ui, &entry.path, depth + 1, frame);
                 continue;
             }
-            let selected = active.is_some_and(|path| path == entry.path);
-            if tree_row(ui, depth + 1, &entry.name, None, selected).clicked() {
-                *action = FolderAction::Open(entry.path.clone());
+            frame.rows.push(Visible {
+                path: entry.path.clone(),
+                depth: depth + 1,
+                is_dir: false,
+                expanded: false,
+            });
+            let cursor = frame.cursor.as_deref() == Some(entry.path.as_path());
+            let active = frame.active.as_deref() == Some(entry.path.as_path());
+            let response = tree_row(ui, depth + 1, &entry.name, None, cursor, active);
+            if response.clicked() {
+                frame.clicked = Some(entry.path.clone());
+                frame.open = Some(entry.path.clone());
+            }
+            if cursor && frame.keys && frame.scroll_cursor {
+                response.scroll_to_me(None);
             }
         }
     }
@@ -314,13 +478,15 @@ impl FolderBrowser {
 /// One full-width row of the tree. The whole row answers a click, so a press on
 /// the triangle, on the name or on the empty space to its right all act.
 /// `arrow` is `Some(open)` for a folder and `None` for a file; a file leaves the
-/// triangle space empty, so both kinds share one name column.
+/// triangle space empty, so both kinds share one name column. `cursor` is the row
+/// the arrow keys act on, `active` is the file the editor shows.
 fn tree_row(
     ui: &mut egui::Ui,
     depth: usize,
     name: &str,
     arrow: Option<bool>,
-    selected: bool,
+    cursor: bool,
+    active: bool,
 ) -> egui::Response {
     let height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
     let (rect, response) = ui.allocate_exact_size(
@@ -329,11 +495,17 @@ fn tree_row(
     );
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
-        if selected {
-            ui.painter().rect_filled(rect, 4.0, theme::selection());
+        let fill = if cursor {
+            Some(theme::selection())
+        } else if active {
+            Some(theme::selection_inactive())
         } else if response.hovered() {
-            ui.painter()
-                .rect_filled(rect, 4.0, theme::selection_inactive());
+            Some(theme::drop_fill())
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, 4.0, fill);
         }
         if let Some(open) = arrow {
             paint_arrow(ui, rect, name_left(rect, depth), open);
@@ -535,7 +707,7 @@ mod tests {
         let mut clicked = false;
         let mut rect = egui::Rect::NOTHING;
         let output = ctx.run_ui(input, |ui| {
-            let response = tree_row(ui, 0, "folder", Some(false), false);
+            let response = tree_row(ui, 0, "folder", Some(false), false, false);
             clicked = response.clicked();
             rect = response.rect;
         });
@@ -597,6 +769,183 @@ mod tests {
         assert!(width <= 90.5, "the name is cut to the row, got {width}");
         assert_eq!(rows, 1, "a row shows one line");
         output.drop_without_applying_deltas();
+    }
+
+    /// Draws one panel frame, so the tree records the row order the keys walk.
+    fn draw_panel(ctx: &egui::Context, browser: &mut FolderBrowser) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 400.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            egui::Panel::left("folder_keys_test")
+                .exact_size(browser.width())
+                .show(ui, |ui| {
+                    browser.show(ui, None);
+                });
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    /// Sends one key press to the tree and returns what it asked for.
+    fn press_key(ctx: &egui::Context, browser: &mut FolderBrowser, key: egui::Key) -> FolderAction {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 400.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let mut action = FolderAction::None;
+        let output = ctx.run_ui(input, |_ui| {
+            browser.keyboard(ctx, &mut action);
+        });
+        output.drop_without_applying_deltas();
+        action
+    }
+
+    #[test]
+    fn the_arrow_keys_walk_the_rows_and_enter_opens_a_file() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        // The root, its two folders, then its two files.
+        assert_eq!(browser.visible.len(), 5);
+
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path()),
+            "the first press takes the first row"
+        );
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path().join("alpha").as_path()),
+            "Down moves to the next row"
+        );
+        press_key(&ctx, &mut browser, egui::Key::ArrowUp);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path()),
+            "Up moves back"
+        );
+        // Two files sit after the two folders.
+        for _ in 0..3 {
+            press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        }
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path().join("A.txt").as_path())
+        );
+        let action = press_key(&ctx, &mut browser, egui::Key::Enter);
+        assert_eq!(
+            action,
+            FolderAction::Open(folder.path().join("A.txt")),
+            "Enter asks for the file to open"
+        );
+        // The last row is the end of the list, so Down stays there.
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path().join("b.txt").as_path())
+        );
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(folder.path().join("b.txt").as_path())
+        );
+    }
+
+    #[test]
+    fn the_right_and_left_keys_open_and_close_a_folder() {
+        let folder = make_folder();
+        // The folder is read when it becomes the root, so `src` must exist first.
+        let src = folder.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::create_dir(src.join("nested")).unwrap();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        // Walk to `src`: the root, then `alpha`, `src`.
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        assert_eq!(browser.selected.as_deref(), Some(src.as_path()));
+
+        press_key(&ctx, &mut browser, egui::Key::ArrowRight);
+        assert!(browser.expanded.contains(&src), "Right opens it");
+        draw_panel(&ctx, &mut browser);
+        press_key(&ctx, &mut browser, egui::Key::ArrowRight);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(src.join("nested").as_path()),
+            "Right on an open folder moves to its first child"
+        );
+        press_key(&ctx, &mut browser, egui::Key::ArrowLeft);
+        assert_eq!(
+            browser.selected.as_deref(),
+            Some(src.as_path()),
+            "Left on a closed folder goes to the folder above"
+        );
+        press_key(&ctx, &mut browser, egui::Key::ArrowLeft);
+        assert!(
+            !browser.expanded.contains(&src),
+            "Left closes an open folder"
+        );
+    }
+
+    #[test]
+    fn a_frame_with_no_key_leaves_the_cursor_alone() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        assert!(
+            browser.selected.is_none(),
+            "opening a folder does not put the cursor on a row"
+        );
+        // A frame with no key keeps it that way.
+        let action = press_key(&ctx, &mut browser, egui::Key::F1);
+        assert_eq!(action, FolderAction::None);
+        assert!(browser.selected.is_none(), "no key, no cursor");
+    }
+
+    #[test]
+    fn enter_on_a_folder_opens_or_closes_it() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        press_key(&ctx, &mut browser, egui::Key::ArrowDown);
+        let alpha = folder.path().join("alpha");
+        assert_eq!(browser.selected.as_deref(), Some(alpha.as_path()));
+        let action = press_key(&ctx, &mut browser, egui::Key::Enter);
+        assert_eq!(action, FolderAction::None, "a folder is not a file to open");
+        assert!(browser.expanded.contains(&alpha), "Enter opens the folder");
+        draw_panel(&ctx, &mut browser);
+        press_key(&ctx, &mut browser, egui::Key::Enter);
+        assert!(
+            !browser.expanded.contains(&alpha),
+            "a second Enter closes it"
+        );
     }
 
     #[test]
