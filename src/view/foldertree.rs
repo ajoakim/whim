@@ -1,13 +1,20 @@
 //! Folder browser: a panel on the left that lists a folder tree. A click on a
 //! file asks the app to open it in a tab, so the editor keeps the rest of the
-//! window. The tree reads a folder only when the user first opens it and keeps
-//! the rows, so a wide folder costs one read and not one per frame.
+//! window. The tree reads a folder on a worker thread only when the user first
+//! opens it and keeps the rows, so a slow disk or a wide folder never stops the
+//! window and costs one read, not one per frame.
 
 use crate::open::display_name;
 use crate::theme;
 use eframe::egui::{self, Key, Modifiers, RichText};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+/// What one worker thread sends back: the rows of a folder, and a message when
+/// it could not read them. It has no error channel of its own: a thread that
+/// stops early is a broken channel, and the panel reports that too.
+type ReadResult = (Vec<Entry>, Option<String>);
 
 /// Width the panel starts at, and the range its divider may drag it to.
 pub const DEFAULT_WIDTH: f32 = 240.0;
@@ -111,9 +118,27 @@ pub fn list_dir(dir: &Path) -> (Vec<Entry>, Option<String>) {
 }
 
 /// The rows of one folder, kept from the read that opened it.
-struct Listing {
-    entries: Vec<Entry>,
-    error: Option<String>,
+enum Listing {
+    /// The worker thread is still reading. The folder row is on screen, and the
+    /// rest of the tree keeps working.
+    Loading,
+    /// The read finished, with rows or with a message in place of them.
+    Ready {
+        entries: Vec<Entry>,
+        error: Option<String>,
+    },
+}
+
+/// Reads one folder on a worker thread and hands the rows back over a channel,
+/// so the thread that draws the window never waits for the disk.
+fn start_read(dir: PathBuf) -> Receiver<ReadResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        // A send that fails only means the panel dropped the request (a new
+        // root, or the panel closed), so the thread can stop at once.
+        let _ = tx.send(list_dir(&dir));
+    });
+    rx
 }
 
 /// State of the left panel: which folder is the root, which folders are open,
@@ -136,6 +161,9 @@ pub struct FolderBrowser {
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
     listings: HashMap<PathBuf, Listing>,
+    /// Reads that are still running, by folder. A folder has a listing from the
+    /// moment it is asked for, so the row shows while its rows load.
+    pending: HashMap<PathBuf, Receiver<ReadResult>>,
 }
 
 impl Default for FolderBrowser {
@@ -150,6 +178,7 @@ impl Default for FolderBrowser {
             root: None,
             expanded: HashSet::new(),
             listings: HashMap::new(),
+            pending: HashMap::new(),
         }
     }
 }
@@ -164,12 +193,14 @@ impl FolderBrowser {
         self.root.as_deref()
     }
 
-    /// Makes `dir` the root and reads it now. The old tree is dropped, so a new
-    /// folder never shows the rows of the one before it.
+    /// Makes `dir` the root and starts reading it. The old tree is dropped, so a
+    /// new folder never shows the rows of the one before it, and reads still
+    /// running for the old tree are dropped with it.
     pub fn set_root(&mut self, dir: PathBuf) {
         self.listings.clear();
+        self.pending.clear();
         self.expanded.clear();
-        self.load(&dir);
+        self.request(&dir);
         self.expanded.insert(dir.clone());
         self.root = Some(dir);
         self.open = true;
@@ -184,12 +215,43 @@ impl FolderBrowser {
         self.tree_keys = false;
     }
 
-    /// Reads one folder and keeps its rows. A second read of the same folder
-    /// replaces them.
-    fn load(&mut self, dir: &Path) {
-        let (entries, error) = list_dir(dir);
-        self.listings
-            .insert(dir.to_path_buf(), Listing { entries, error });
+    /// Starts a worker read of `dir`. A read already running for it is left
+    /// alone, and rows already on screen stay until the new ones land, so a
+    /// refresh never blanks a folder.
+    fn request(&mut self, dir: &Path) {
+        if self.pending.contains_key(dir) {
+            return;
+        }
+        if !self.listings.contains_key(dir) {
+            self.listings.insert(dir.to_path_buf(), Listing::Loading);
+        }
+        self.pending
+            .insert(dir.to_path_buf(), start_read(dir.to_path_buf()));
+    }
+
+    /// Collects the reads that finished since the last frame. A read that never
+    /// reports back leaves a message in place of its rows.
+    fn poll(&mut self) {
+        let mut landed: Vec<(PathBuf, ReadResult)> = Vec::new();
+        let mut broken: Vec<PathBuf> = Vec::new();
+        for (dir, rx) in &self.pending {
+            match rx.try_recv() {
+                Ok(result) => landed.push((dir.clone(), result)),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => broken.push(dir.clone()),
+            }
+        }
+        for dir in broken {
+            let error = Some(format!(
+                "Can't read {}: the reader stopped",
+                display_name(&dir)
+            ));
+            landed.push((dir, (Vec::new(), error)));
+        }
+        for (dir, (entries, error)) in landed {
+            self.pending.remove(&dir);
+            self.listings.insert(dir, Listing::Ready { entries, error });
+        }
     }
 
     /// Opens a closed folder (reading its rows) or closes an open one.
@@ -199,7 +261,7 @@ impl FolderBrowser {
         }
         self.expanded.insert(dir.to_path_buf());
         if !self.listings.contains_key(dir) {
-            self.load(dir);
+            self.request(dir);
         }
     }
 
@@ -207,7 +269,21 @@ impl FolderBrowser {
     fn refresh(&mut self) {
         let open: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         for dir in open {
-            self.load(&dir);
+            self.request(&dir);
+        }
+    }
+
+    /// Waits until every running read has landed, for tests that need the rows
+    /// at once. It gives up after ten seconds, so a stuck read fails the test
+    /// instead of hanging it.
+    #[cfg(test)]
+    fn wait_for_reads(&mut self) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !self.pending.is_empty() && std::time::Instant::now() < deadline {
+            self.poll();
+            if !self.pending.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
         }
     }
 
@@ -256,6 +332,8 @@ impl FolderBrowser {
 
     /// The panel's own content: header, buttons, and the tree.
     fn content(&mut self, ui: &mut egui::Ui, active: Option<&Path>) -> FolderAction {
+        // Rows that arrived since the last frame show at once.
+        self.poll();
         let tree_area = ui.max_rect();
         let keys = self.tree_keys;
         let mut action = FolderAction::None;
@@ -346,6 +424,12 @@ impl FolderBrowser {
         {
             // A click outside the panel takes the keys back to the editor.
             self.tree_keys = false;
+        }
+        // A worker wake is not a window event, so the panel asks for another
+        // frame while a read runs. A read started this frame counts too, so a
+        // click or a key that opens a folder always gets its rows drawn.
+        if !self.pending.is_empty() {
+            ui.ctx().request_repaint();
         }
         action
     }
@@ -454,12 +538,26 @@ impl FolderBrowser {
         let Some(listing) = self.listings.get(dir) else {
             return;
         };
-        if let Some(error) = &listing.error {
-            note_row(ui, depth + 1, error, theme::destructive());
-        } else if listing.entries.is_empty() {
+        let entries = match listing {
+            Listing::Loading => {
+                note_row(ui, depth + 1, "Loading\u{2026}", theme::muted());
+                return;
+            }
+            Listing::Ready {
+                error: Some(error), ..
+            } => {
+                note_row(ui, depth + 1, error, theme::destructive());
+                return;
+            }
+            Listing::Ready {
+                entries,
+                error: None,
+            } => entries,
+        };
+        if entries.is_empty() {
             note_row(ui, depth + 1, "(empty)", theme::muted());
         }
-        for entry in &listing.entries {
+        for entry in entries {
             if entry.is_dir {
                 self.tree(ui, &entry.path, depth + 1, frame);
                 continue;
@@ -611,6 +709,13 @@ mod tests {
         folder
     }
 
+    /// Sets the root and waits for its rows, because the read runs on a worker
+    /// thread and the rows land a moment later.
+    fn open_root(browser: &mut FolderBrowser, dir: &Path) {
+        browser.set_root(dir.to_path_buf());
+        browser.wait_for_reads();
+    }
+
     #[test]
     fn list_dir_puts_folders_first_and_ignores_letter_case() {
         let folder = make_folder();
@@ -638,7 +743,7 @@ mod tests {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
         assert!(!browser.open, "the panel starts closed");
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         assert!(browser.open, "picking a folder shows the panel");
         assert_eq!(browser.root(), Some(folder.path()));
         assert!(browser.expanded.contains(folder.path()), "the root is open");
@@ -652,16 +757,18 @@ mod tests {
     fn a_folder_reads_its_rows_when_it_first_opens() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let child = folder.path().join("alpha");
         assert!(!browser.listings.contains_key(&child));
         browser.toggle(&child);
+        browser.wait_for_reads();
         assert!(
             browser.expanded.contains(&child),
             "the first press opens it"
         );
         assert!(browser.listings.contains_key(&child), "and reads its rows");
         browser.toggle(&child);
+        browser.wait_for_reads();
         assert!(
             !browser.expanded.contains(&child),
             "the second press closes it"
@@ -676,10 +783,11 @@ mod tests {
     fn a_new_root_forgets_the_old_tree() {
         let first = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(first.path().to_path_buf());
+        open_root(&mut browser, first.path());
         browser.toggle(&first.path().join("alpha"));
+        browser.wait_for_reads();
         let second = make_folder();
-        browser.set_root(second.path().to_path_buf());
+        open_root(&mut browser, second.path());
         assert!(
             !browser.expanded.contains(&first.path().join("alpha")),
             "no folder of the old tree stays open"
@@ -691,15 +799,79 @@ mod tests {
     fn refresh_reads_an_open_folder_again() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         folder.file("later.txt", b"x");
         browser.refresh();
-        let names: Vec<&str> = browser.listings[folder.path()]
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect();
+        browser.wait_for_reads();
+        let Listing::Ready { entries, .. } = &browser.listings[folder.path()] else {
+            panic!("the rows arrive from the worker");
+        };
+        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert!(names.contains(&"later.txt"), "a new file appears");
+    }
+
+    #[test]
+    fn a_folder_row_shows_before_its_rows_are_read() {
+        let folder = make_folder();
+        // A read that has not landed yet: the folder is open, and its rows are
+        // still on their way.
+        let mut browser = FolderBrowser {
+            root: Some(folder.path().to_path_buf()),
+            ..Default::default()
+        };
+        browser.expanded.insert(folder.path().to_path_buf());
+        browser
+            .listings
+            .insert(folder.path().to_path_buf(), Listing::Loading);
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        assert_eq!(
+            browser.visible.len(),
+            1,
+            "the folder row draws while its rows load"
+        );
+        assert!(
+            browser.visible[0].is_dir && browser.visible[0].expanded,
+            "and it is the open folder"
+        );
+        assert_eq!(browser.visible[0].path, folder.path(), "on that folder");
+    }
+
+    #[test]
+    fn a_worker_read_fills_the_rows_and_leaves_no_read_pending() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        // `set_root` returns at once: the rows are read off this thread.
+        assert!(
+            matches!(browser.listings[folder.path()], Listing::Loading),
+            "the read runs on a worker thread"
+        );
+        browser.wait_for_reads();
+        assert!(browser.pending.is_empty(), "the read finished");
+        let Listing::Ready { entries, error } = &browser.listings[folder.path()] else {
+            panic!("the rows arrive from the worker");
+        };
+        assert!(error.is_none(), "a readable folder has no message");
+        assert_eq!(entries.len(), 4, "two folders and two files");
+    }
+
+    #[test]
+    fn a_read_from_the_old_tree_never_lands_in_the_new_one() {
+        let first = make_folder();
+        let second = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(first.path().to_path_buf());
+        browser.set_root(second.path().to_path_buf());
+        browser.wait_for_reads();
+        assert!(
+            !browser.listings.contains_key(first.path()),
+            "the rows of the old root are gone"
+        );
+        assert!(
+            browser.listings.contains_key(second.path()),
+            "the new root has its rows"
+        );
     }
 
     /// Draws one tree row headlessly and returns its rect and click state.
@@ -861,7 +1033,7 @@ mod tests {
     fn a_text_box_with_focus_keeps_its_enter() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         draw_panel(&ctx, &mut browser);
         // The cursor sits on a closed folder, so Enter would open it.
@@ -891,7 +1063,7 @@ mod tests {
     fn hiding_the_panel_stops_it_taking_the_keys() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         assert!(browser.tree_keys, "opening a folder gives it the keys");
         browser.close();
         assert!(!browser.tree_keys, "hiding it stops the keys");
@@ -902,7 +1074,7 @@ mod tests {
     fn the_arrow_keys_walk_the_rows_and_enter_opens_a_file() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         draw_panel(&ctx, &mut browser);
         // The root, its two folders, then its two files.
@@ -961,7 +1133,7 @@ mod tests {
         std::fs::create_dir(&src).unwrap();
         std::fs::create_dir(src.join("nested")).unwrap();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         draw_panel(&ctx, &mut browser);
         // Walk to `src`: the root, then `alpha`, `src`.
@@ -972,6 +1144,7 @@ mod tests {
 
         press_key(&ctx, &mut browser, egui::Key::ArrowRight);
         assert!(browser.expanded.contains(&src), "Right opens it");
+        browser.wait_for_reads();
         draw_panel(&ctx, &mut browser);
         press_key(&ctx, &mut browser, egui::Key::ArrowRight);
         assert_eq!(
@@ -996,7 +1169,7 @@ mod tests {
     fn a_frame_with_no_key_leaves_the_cursor_alone() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         draw_panel(&ctx, &mut browser);
         assert!(
@@ -1013,7 +1186,7 @@ mod tests {
     fn enter_on_a_folder_opens_or_closes_it() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         draw_panel(&ctx, &mut browser);
         press_key(&ctx, &mut browser, egui::Key::ArrowDown);
@@ -1125,7 +1298,7 @@ mod tests {
     fn the_panel_leaves_the_rest_of_the_window_to_the_editor() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        open_root(&mut browser, folder.path());
         let ctx = egui::Context::default();
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
