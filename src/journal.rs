@@ -581,7 +581,9 @@ fn decode_mtime(secs: i64, nanos: u32) -> Option<SystemTime> {
     if secs >= 0 {
         UNIX_EPOCH.checked_add(std::time::Duration::new(secs as u64, nanos))
     } else {
-        UNIX_EPOCH.checked_sub(std::time::Duration::new(-secs as u64, 0))
+        // `-secs` overflows for i64::MIN, and the nightly fuzz target found a
+        // record that carries it. `unsigned_abs` cannot overflow.
+        UNIX_EPOCH.checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
     }
 }
 
@@ -599,6 +601,28 @@ mod tests {
     fn identity_of(path: &Path) -> (u64, Option<SystemTime>) {
         let meta = fs::metadata(path).unwrap();
         (meta.len(), meta.modified().ok())
+    }
+
+    /// The nightly fuzz target crashed on this on 2026-12-12: a record can
+    /// carry i64::MIN as a modification time.
+    #[test]
+    fn a_fuzzed_mtime_never_panics() {
+        assert!(
+            decode_mtime(i64::MIN, 0).is_none(),
+            "a time far before the epoch is out of range"
+        );
+        assert!(
+            decode_mtime(i64::MAX, 0).is_none(),
+            "a time far after it is out of range too"
+        );
+        assert!(
+            decode_mtime(-1, 0).is_some(),
+            "one second before the epoch is a time"
+        );
+        assert!(
+            decode_mtime(0, 999_999_999).is_some(),
+            "the epoch is a time"
+        );
     }
 
     #[test]
