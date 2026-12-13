@@ -6,11 +6,12 @@ built-in Markdown view and a hex view.
 The core promise: any file, from a 2 KB config to a 20 GB log, opens instantly and can be viewed and
 edited **without the whole file ever being loaded into memory**.
 
-> **Status: v0.1.0-rc.3 release candidate, drafted but not published.** Phases 1–6 are complete on
+> **Status: v0.1.0-rc.3 release candidate, published 2026-12-13.** Phases 1–6 are complete on
 > automated evidence, Phase 7 (syntax highlighting) and Phase 8 are partial (see
 > [Known gaps](#known-gaps)). The manual GUI sign-off for the encoding/tabs (Phase 5) and
-> search/replace (Phase 6) flows is still pending. The tag workflow builds Windows, Linux and macOS
-> v0.1.0-rc.3 assets as a draft release. A plain local `cargo build --release` matches the release:
+> search/replace (Phase 6) flows is still pending. The tag workflow builds the Windows, Linux and
+> macOS v0.1.0-rc.3 assets, and they are published on GitHub. A plain local `cargo build --release`
+> matches the release:
 > every feature, highlighting included, is on by default.
 > See [What works today](#what-works-today) and [Known gaps](#known-gaps).
 
@@ -42,7 +43,7 @@ edited **without the whole file ever being loaded into memory**.
 | Tail mode | View > Tail follows a growing file with 250 ms polling, pauses when you scroll away and resumes from a Follow chip; editing is blocked while tailing |
 | Appearance | Dark, Light or Auto theme (Auto matches the OS light or dark setting), under View > Theme and Settings > General; a new install starts in Auto and the choice is saved in `config.json` |
 | Syntax highlighting | Visible-area highlighting for code files and Markdown fences, disabled on very large files or long lines with a status notice. It is on by default; `--no-default-features` drops it for a smaller build |
-| Distribution | The `v0.1.0-rc.3` tag drafts Windows, Linux and macOS assets (unpublished). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
+| Distribution | The `v0.1.0-rc.3` release has Windows, Linux and macOS assets (published). Windows and Linux can register as the default app from the menu; `whim <file>` forwards to a running window (`src/instance.rs`); session tabs, scroll and caret are restored |
 
 ## Measured footprint
 
@@ -113,7 +114,7 @@ You can also use File > Open (Ctrl/Cmd+O) or drag a file onto the window. Multip
 
 ## Releases
 
-The `v0.1.0-rc.3` tag drafts six assets (none are published yet):
+The `v0.1.0-rc.3` release has six assets (published 2026-12-13):
 
 | Platform | CPU | Asset |
 |----------|-----|-------|
@@ -138,7 +139,7 @@ There is no 32-bit package. Whim needs a 64-bit address space for its file offse
 - Any version (Terminal): `xattr -dr com.apple.quarantine /path/to/Whim.app`
 
 macOS "Open with" (Apple Events) is not implemented yet; open files from the terminal or drag them
-onto the window. The v0.1.0-rc.3 assets are drafted but not published.
+onto the window. The v0.1.0-rc.3 assets are published on GitHub.
 
 ## Development tools
 
