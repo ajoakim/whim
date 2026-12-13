@@ -611,10 +611,14 @@ mod tests {
             decode_mtime(i64::MIN, 0).is_none(),
             "a time far before the epoch is out of range"
         );
-        assert!(
-            decode_mtime(i64::MAX, 0).is_none(),
-            "a time far after it is out of range too"
-        );
+        // A far future time may or may not fit the platform clock (Linux keeps
+        // more seconds than macOS), so either answer is fine and a panic is not.
+        if let Some(time) = decode_mtime(i64::MAX, 0) {
+            assert!(
+                time.duration_since(UNIX_EPOCH).is_ok(),
+                "a future time stays in the future"
+            );
+        }
         assert!(
             decode_mtime(-1, 0).is_some(),
             "one second before the epoch is a time"
