@@ -31,6 +31,8 @@ pub const MAX_COLUMNS: usize = 32;
 pub const MAX_CELL_BYTES: usize = 512;
 /// Maximum bytes of a CSV/TSV file parsed for the preview.
 pub const CSV_PREFIX_BYTES: usize = 2 * 1024 * 1024;
+/// Most rows the grid keeps after the user loads more pages of a text table.
+pub const MAX_LOADED_ROWS: usize = 5_000;
 /// Total cell text budget for a Parquet preview.
 #[cfg(feature = "parquet")]
 pub const MAX_TABLE_BYTES: usize = 4 * 1024 * 1024;
@@ -86,6 +88,9 @@ pub struct TableDoc {
     pub truncated: bool,
     pub note: Option<String>,
     pub error: Option<String>,
+    /// Byte offset of the next unparsed page in a CSV/TSV file, or `None` when
+    /// the whole file is shown or the format does not page.
+    pub next_offset: Option<u64>,
 }
 
 impl TableDoc {
@@ -237,7 +242,91 @@ pub fn parse_csv(input: &str, delimiter: u8, input_truncated: bool) -> TableDoc 
         truncated,
         note: None,
         error: None,
+        next_offset: None,
     }
+}
+
+/// Byte index just past the last record that ends inside `input`. A page is cut
+/// there, so the next page starts on a record and no row is split in two.
+/// Quoting follows the parser: a quote opens a quoted field only at its start.
+pub fn complete_records_len(input: &str) -> usize {
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut end = 0usize;
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek().map(|(_, next)| *next) == Some('"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_field_start => in_quotes = true,
+            '\n' => {
+                end = index + 1;
+                at_field_start = true;
+            }
+            ',' | '\t' | ';' | '|' | '\r' => at_field_start = true,
+            _ => at_field_start = false,
+        }
+    }
+    end
+}
+
+/// Byte index just past the `count`-th complete record in `input`, or 0 when the
+/// text holds fewer than `count` records. A page is cut here, so the rows beyond
+/// the cap stay for the next page instead of being skipped.
+pub fn records_end_after(input: &str, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    let mut in_quotes = false;
+    let mut at_field_start = true;
+    let mut seen = 0usize;
+    let mut chars = input.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek().map(|(_, next)| *next) == Some('"') {
+                    chars.next();
+                } else {
+                    in_quotes = false;
+                }
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_field_start => in_quotes = true,
+            '\n' => {
+                seen += 1;
+                at_field_start = true;
+                if seen == count {
+                    return index + 1;
+                }
+            }
+            ',' | '\t' | ';' | '|' | '\r' => at_field_start = true,
+            _ => at_field_start = false,
+        }
+    }
+    0
+}
+
+/// Parses a page that starts at a record boundary: the first record is a row,
+/// not a header. The width rules match [`parse_csv`], so the rows fit the grid
+/// the first page built.
+pub fn parse_csv_page(input: &str, delimiter: u8) -> TableDoc {
+    let mut doc = parse_csv(input, delimiter, false);
+    if !doc.headers.is_empty() {
+        let mut rows = vec![std::mem::take(&mut doc.headers)];
+        rows.append(&mut doc.rows);
+        doc.rows = rows;
+    }
+    doc
 }
 
 fn push_cell_char(field: &mut String, ch: char, truncated: &mut bool) {
@@ -497,6 +586,7 @@ where
         truncated,
         note,
         error: None,
+        next_offset: None,
     }
 }
 
@@ -664,8 +754,9 @@ pub fn show_loading(ui: &mut Ui, kind: TableKind) {
 }
 
 /// Paints the shared table view. The caller owns the read-only decision; this function never
-/// exposes editing controls.
-pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
+/// exposes editing controls. Returns true when the user asked for the next page.
+pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) -> bool {
+    let mut load_more = false;
     let margin = 12.0;
     ui.add_space(margin);
     ui.horizontal(|ui| {
@@ -689,7 +780,23 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                             .on_hover_text(error);
                         return;
                     }
-                    if doc.truncated {
+                    if doc.next_offset.is_some() {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Load more rows")
+                                .on_hover_text("Read the next block of the file")
+                                .clicked()
+                            {
+                                load_more = true;
+                            }
+                            ui.label(
+                                RichText::new("More rows are on disk.")
+                                    .size(11.0)
+                                    .color(theme::muted()),
+                            );
+                        });
+                        ui.add_space(4.0);
+                    } else if doc.truncated {
                         let action = if kind == TableKind::Parquet {
                             "Use Hex view for the raw bytes."
                         } else {
@@ -760,6 +867,7 @@ pub fn show(ui: &mut Ui, doc: &TableDoc, tab_id: u64, kind: TableKind) {
                 });
             });
         });
+    load_more
 }
 
 #[cfg(all(test, feature = "parquet"))]
@@ -808,6 +916,33 @@ pub(crate) fn write_test_parquet_fixture(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_starts_on_a_record_and_keeps_its_first_row() {
+        let input = "a,b\n\"x\ny\",2\n3,4\n\"tail";
+        let cut = complete_records_len(input);
+        assert_eq!(
+            &input[cut..],
+            "\"tail",
+            "the cut lands after the last whole record"
+        );
+        let page = parse_csv_page(&input[..cut], b',');
+        assert!(page.headers.is_empty(), "a page has no header of its own");
+        assert_eq!(page.rows.len(), 3);
+        assert_eq!(page.rows[0], ["a", "b"]);
+        assert_eq!(
+            page.rows[1],
+            ["x\ny", "2"],
+            "a quoted newline stays in the cell"
+        );
+        assert_eq!(complete_records_len("no newline here"), 0);
+        assert_eq!(records_end_after("a\nb\nc\n", 2), 4);
+        assert_eq!(
+            records_end_after("a\nb\n", 5),
+            0,
+            "fewer records than asked"
+        );
+    }
 
     #[test]
     fn csv_quotes_crlf_and_newlines() {

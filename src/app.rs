@@ -5880,12 +5880,15 @@ impl eframe::App for WhimApp {
                                 } else if let (Some(table), Some(kind)) =
                                     (doc.table(), doc.table_kind())
                                 {
-                                    table::show(
+                                    let load_more = table::show(
                                         ui,
                                         table,
                                         active_tab_id.unwrap_or(doc.generation),
                                         kind,
                                     );
+                                    if load_more && let Err(e) = doc.load_next_table_page() {
+                                        view_error = Some(e.to_string());
+                                    }
                                     if diag_codec {
                                         crate::view::stamp::paint_row_codec(
                                             ui,

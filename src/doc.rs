@@ -706,7 +706,21 @@ impl Doc {
         let bytes = read_clamped(&self.buffer, 0, table::CSV_PREFIX_BYTES)?;
         let decoded = decode_bytes(&bytes, self.encoding);
         let delimiter = table::delimiter_for(&self.name, &decoded);
-        let doc = table::parse_csv(&decoded, delimiter, len > table::CSV_PREFIX_BYTES as u64);
+        let mut doc = table::parse_csv(&decoded, delimiter, len > table::CSV_PREFIX_BYTES as u64);
+        // A UTF-8 file with bytes past the first page can load them page by page.
+        // For another codec a decoded offset is not a file offset, so the old
+        // prefix-only preview stays.
+        if len > table::CSV_PREFIX_BYTES as u64 && self.encoding == Encoding::Utf8 {
+            // The page ends after the last row the grid kept, so the next page
+            // starts with the first row it did not show.
+            let cut = table::records_end_after(&decoded, table::MAX_ROWS + 1);
+            let cut = if cut > 0 {
+                cut
+            } else {
+                table::complete_records_len(&decoded)
+            };
+            doc.next_offset = (cut > 0).then_some(cut as u64);
+        }
         self.table_cache = Some(TableCache {
             version,
             stamp: CodecStamp::of(self.encoding),
@@ -720,6 +734,64 @@ impl Doc {
 
     pub fn table(&self) -> Option<&TableDoc> {
         self.table_cache.as_ref().map(|cache| &cache.doc)
+    }
+
+    /// Appends the next block of rows to a CSV/TSV preview. Returns true when a
+    /// page was read, false when there is no next page. Rows stay bounded, so a
+    /// 5 GB CSV pages without loading it.
+    pub fn load_next_table_page(&mut self) -> Result<bool, SourceError> {
+        let Some(kind) = self.table_kind() else {
+            return Ok(false);
+        };
+        if !matches!(kind, TableKind::Csv | TableKind::Tsv) {
+            return Ok(false);
+        }
+        let Some(start) = self
+            .table_cache
+            .as_ref()
+            .and_then(|cache| cache.doc.next_offset)
+        else {
+            return Ok(false);
+        };
+        let len = self.buffer.len();
+        let bytes = read_clamped(&self.buffer, start, table::CSV_PREFIX_BYTES)?;
+        let decoded = decode_bytes(&bytes, self.encoding);
+        let delimiter = table::delimiter_for(&self.name, &decoded);
+        let room = self.table_cache.as_ref().map_or(0, |cache| {
+            table::MAX_LOADED_ROWS.saturating_sub(cache.doc.rows.len())
+        });
+        if room == 0 {
+            if let Some(cache) = self.table_cache.as_mut() {
+                cache.doc.next_offset = None;
+                cache.doc.truncated = true;
+            }
+            return Ok(false);
+        }
+        // One click adds one page of rows, never the rest of the file.
+        let want = room.min(table::MAX_ROWS) + 1;
+        let mut cut = table::records_end_after(&decoded, want);
+        if cut == 0 {
+            cut = if start.saturating_add(bytes.len() as u64) >= len {
+                decoded.len()
+            } else {
+                table::complete_records_len(&decoded)
+            };
+        }
+        let page = table::parse_csv_page(&decoded[..cut], delimiter);
+        let at_end = start.saturating_add(cut as u64) >= len;
+        if let Some(cache) = self.table_cache.as_mut() {
+            let doc = &mut cache.doc;
+            doc.rows.extend(page.rows);
+            if doc.rows.len() >= table::MAX_LOADED_ROWS {
+                doc.rows.truncate(table::MAX_LOADED_ROWS);
+                doc.truncated = true;
+                doc.next_offset = None;
+            } else {
+                doc.truncated = page.truncated;
+                doc.next_offset = (!at_end && cut > 0).then_some(start + cut as u64);
+            }
+        }
+        Ok(true)
     }
 
     /// Codec that built the cached table model, or `None` before the first build.
@@ -2605,6 +2677,35 @@ mod tests {
         assert!(!doc.showing_table());
         doc.toggle_table();
         assert!(doc.showing_table());
+    }
+
+    #[test]
+    fn a_huge_csv_pages_instead_of_stopping() {
+        let dir = TempDir::new();
+        let mut text = String::from("a,b\n");
+        while text.len() < table::CSV_PREFIX_BYTES + 8_000 {
+            text.push_str("1,2\n");
+        }
+        let path = dir.file("big.csv", text.as_bytes());
+        let opened = open_blocking(&path).unwrap();
+        let mut doc = Doc::new(opened, 1, Box::new(|| {}));
+        doc.ensure_table(Box::new(|| {})).unwrap();
+        let first_page = doc.table().expect("table").rows.len();
+        assert_eq!(doc.table().unwrap().headers, ["a", "b"]);
+        assert!(
+            doc.table().unwrap().next_offset.is_some(),
+            "the rest of the file is offered as a next page"
+        );
+        assert!(doc.load_next_table_page().unwrap(), "a page was read");
+        let table_doc = doc.table().expect("table");
+        assert!(
+            table_doc.rows.len() > first_page,
+            "the next page adds rows: {} then {}",
+            first_page,
+            table_doc.rows.len()
+        );
+        assert_eq!(table_doc.headers, ["a", "b"], "the header stays put");
+        assert!(!table_doc.rows[first_page - 1].is_empty());
     }
 
     #[test]
