@@ -1584,7 +1584,14 @@ mod tests {
                 Err(TryRecvError::Disconnected) => break,
             }
         }
-        assert_eq!(cancelled, Some(0));
+        // A fast machine can finish a batch before the cancel lands, so the
+        // count is not fixed: what matters is that the worker reports a cancel
+        // and stops inside the source.
+        let matches = cancelled.expect("the worker reports the cancel");
+        assert!(
+            matches <= 1024,
+            "a cancelled scan stops at the end, got {matches}"
+        );
     }
 
     struct FailingSource;

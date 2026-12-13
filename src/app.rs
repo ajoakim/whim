@@ -5924,7 +5924,7 @@ impl eframe::App for WhimApp {
                 });
             match folder_action {
                 FolderAction::None => {}
-                FolderAction::Close => self.folder.open = false,
+                FolderAction::Close => self.folder.close(),
                 FolderAction::PickFolder => {
                     if self.folder_dialog.is_none() {
                         self.folder_dialog =

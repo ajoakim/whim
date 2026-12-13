@@ -173,8 +173,15 @@ impl FolderBrowser {
         self.expanded.insert(dir.clone());
         self.root = Some(dir);
         self.open = true;
+        self.selected = None;
         // The user just acted in the panel, so the keys go to the tree.
         self.tree_keys = true;
+    }
+
+    /// Hides the panel and stops it taking the keys.
+    pub fn close(&mut self) {
+        self.open = false;
+        self.tree_keys = false;
     }
 
     /// Reads one folder and keeps its rows. A second read of the same folder
@@ -346,7 +353,9 @@ impl FolderBrowser {
     /// Arrow keys move the cursor, open and close folders, and Enter opens a
     /// file. The order is the one drawn last frame, which is the one on screen.
     fn keyboard(&mut self, ctx: &egui::Context, action: &mut FolderAction) {
-        if self.visible.is_empty() {
+        // A text box with the keyboard focus keeps its Enter and arrows, so the
+        // Go-to box and the search fields still work while the tree has a row.
+        if self.visible.is_empty() || ctx.memory(|memory| memory.focused().is_some()) {
             return;
         }
         let order = std::mem::take(&mut self.visible);
@@ -813,6 +822,80 @@ mod tests {
         });
         output.drop_without_applying_deltas();
         action
+    }
+
+    /// Sends one key press while a text box holds the keyboard focus.
+    fn press_key_while_a_text_box_has_focus(
+        ctx: &egui::Context,
+        browser: &mut FolderBrowser,
+        key: egui::Key,
+    ) -> FolderAction {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 400.0),
+            )),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            time: Some(1.0),
+            ..Default::default()
+        };
+        let field_id = egui::Id::unique("go_to_field_test");
+        let mut text = String::from("1");
+        let mut action = FolderAction::None;
+        let output = ctx.run_ui(input, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut text).id(field_id));
+            ui.ctx().memory_mut(|memory| memory.request_focus(field_id));
+            browser.keyboard(ctx, &mut action);
+        });
+        output.drop_without_applying_deltas();
+        action
+    }
+
+    #[test]
+    fn a_text_box_with_focus_keeps_its_enter() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        draw_panel(&ctx, &mut browser);
+        // The cursor sits on a closed folder, so Enter would open it.
+        let alpha = folder.path().join("alpha");
+        browser.selected = Some(alpha.clone());
+        let action = press_key_while_a_text_box_has_focus(&ctx, &mut browser, egui::Key::Enter);
+        assert_eq!(
+            action,
+            FolderAction::None,
+            "the tree keeps out of a focused text box"
+        );
+        assert!(
+            !browser.expanded.contains(&alpha),
+            "Enter in a text box does not open a folder"
+        );
+        // The same Enter reaches the tree once the box has no focus.
+        let field_id = egui::Id::unique("go_to_field_test");
+        ctx.memory_mut(|memory| memory.surrender_focus(field_id));
+        press_key(&ctx, &mut browser, egui::Key::Enter);
+        assert!(
+            browser.expanded.contains(&alpha),
+            "the tree answers again after the box closes"
+        );
+    }
+
+    #[test]
+    fn hiding_the_panel_stops_it_taking_the_keys() {
+        let folder = make_folder();
+        let mut browser = FolderBrowser::default();
+        browser.set_root(folder.path().to_path_buf());
+        assert!(browser.tree_keys, "opening a folder gives it the keys");
+        browser.close();
+        assert!(!browser.tree_keys, "hiding it stops the keys");
+        assert!(!browser.open, "the panel is closed");
     }
 
     #[test]
