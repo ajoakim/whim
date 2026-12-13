@@ -84,6 +84,28 @@ pub fn open_dialog_worker(
     rx
 }
 
+/// Spawns `rfd::FileDialog::pick_folder()` on a background thread for the folder
+/// browser (mirrors [`open_dialog_worker`]).
+pub fn folder_dialog_worker(
+    ctx: egui::Context,
+    last_dir: Option<PathBuf>,
+) -> Receiver<Option<PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(dir) = last_dir
+            && dir.is_dir()
+        {
+            dlg = dlg.set_directory(dir);
+        }
+        let picked = dlg.pick_folder();
+        if tx.send(picked).is_ok() {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
 /// Spawns `rfd::FileDialog::save_file()` on a background thread so the UI keeps
 /// repainting (D-06, SAVE-03; mirrors [`open_dialog_worker`]). `default_name`
 /// pre-fills the file-name box (e.g. the current doc's file name).

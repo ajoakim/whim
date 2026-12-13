@@ -9,8 +9,8 @@ use crate::config::{
 use crate::copy::{self, CopyKind, CopyMsg, CopyTier, spawn_copy};
 use crate::dialogs::{
     CloseChoice, ConfirmRequest, CopyDialog, CopyResult, SaveConflictChoice, close_dialog_worker,
-    confirm_copy_ui, confirm_dialog_worker, open_dialog_worker, save_conflict_dialog_worker,
-    save_dialog_worker,
+    confirm_copy_ui, confirm_dialog_worker, folder_dialog_worker, open_dialog_worker,
+    save_conflict_dialog_worker, save_dialog_worker,
 };
 use crate::doc::{Doc, LARGE_WRAP_LIMIT, PendingJump, PollResult, SaveOutcome, ViewMode};
 use crate::encoding::{self, Encoding};
@@ -30,6 +30,7 @@ use crate::status::{self, Status, StatusCtx, copy_size_text};
 use crate::table;
 use crate::theme;
 use crate::undo::EditOrigin;
+use crate::view::foldertree::{self, FolderAction, FolderBrowser};
 use crate::view::hexview::{self, HexEditIntent};
 use crate::view::searchpanel::{self, SearchAction, SearchPanelCtx, SearchState};
 use crate::view::textview::{TextEditIntent, TextViewCtx};
@@ -447,6 +448,10 @@ pub struct WhimApp {
     close_prompt: Option<ClosePrompt>,
     pending_dialog: Option<Receiver<Option<PathBuf>>>,
     pending_save_dialog: Option<Receiver<Option<PathBuf>>>,
+    /// Left folder browser: the open folder, its open folders and their rows.
+    folder: FolderBrowser,
+    /// In-flight native "Open Folder..." dialog for the folder browser.
+    folder_dialog: Option<Receiver<Option<PathBuf>>>,
     open_gen: u64,
     copy_gen: u64,
     copy_dialog: CopyDialog,
@@ -599,6 +604,8 @@ impl WhimApp {
             close_prompt: None,
             pending_dialog: None,
             pending_save_dialog: None,
+            folder: FolderBrowser::default(),
+            folder_dialog: None,
             open_gen: 0,
             copy_gen: 0,
             copy_dialog: CopyDialog::default(),
@@ -3211,6 +3218,18 @@ impl WhimApp {
             }
         }
 
+        // 1a. Native folder dialog result for the folder browser: the chosen
+        // folder becomes the tree root and the panel shows it.
+        if let Some(rx) = &self.folder_dialog
+            && let Ok(picked) = rx.try_recv()
+        {
+            self.folder_dialog = None;
+            if let Some(dir) = picked {
+                self.last_dir = Some(dir.clone());
+                self.folder.set_root(dir);
+            }
+        }
+
         // 1b. Native File > Save As dialog result (D-06, SAVE-03). A cancelled
         // dialog also releases a close-prompt waiting on it (Untitled save-then-
         // close), keeping the tab open.
@@ -4962,6 +4981,18 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.menu_button("View", |ui| {
+                        let folder_lbl = checked_label(self.folder.open, "Folder Browser");
+                        if ui
+                            .add(egui::Button::new(folder_lbl))
+                            .on_hover_text(
+                                "Lists a folder on the left; click a file to open it in a tab",
+                            )
+                            .clicked()
+                        {
+                            self.folder.open = !self.folder.open;
+                            ui.close();
+                        }
+                        ui.separator();
                         let has_doc = self.active_doc().is_some();
                         let (wrap_on, ln_on, hex_on, is_md, md_on, is_table, table_on) = self
                             .active_doc()
@@ -5864,6 +5895,42 @@ impl eframe::App for WhimApp {
         // active doc is mutably borrowed.
         let syntax_highlight = self.config.syntax_highlight;
         let diag_codec = self.diag_codec;
+
+        // Left folder browser: it comes out from the left edge and the editor
+        // keeps the rest of the window. Its action is applied after it lays
+        // out, so the panel never holds the tab state.
+        if self.folder.open {
+            let active_path = self.active_doc().and_then(|doc| doc.path.clone());
+            let folder = &mut self.folder;
+            let mut folder_action = FolderAction::None;
+            egui::Panel::left("folder_browser")
+                .resizable(true)
+                .default_size(foldertree::DEFAULT_WIDTH)
+                .min_size(foldertree::MIN_WIDTH)
+                .max_size(foldertree::MAX_WIDTH)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(theme::secondary())
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| {
+                    folder_action = folder.show(ui, active_path.as_deref());
+                });
+            match folder_action {
+                FolderAction::None => {}
+                FolderAction::Close => self.folder.open = false,
+                FolderAction::PickFolder => {
+                    if self.folder_dialog.is_none() {
+                        self.folder_dialog =
+                            Some(folder_dialog_worker(ctx.clone(), self.last_dir.clone()));
+                    }
+                }
+                FolderAction::Open(path) => {
+                    self.open_or_focus(&ctx, path);
+                }
+            }
+        }
+
         egui::CentralPanel::default()
             .frame(central_frame(theme::mode()))
             .show(ui, |ui| {
@@ -6634,6 +6701,30 @@ mod tests {
 
     fn test_app() -> WhimApp {
         WhimApp::bare(StartupClock::new(Instant::now(), false), false)
+    }
+
+    #[test]
+    fn the_folder_browser_shows_beside_the_editor_only_when_it_is_open() {
+        let ctx = warmed_context();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = test_app();
+        let closed = app_frame(&mut app, &ctx, &mut frame, 0.0, Vec::new());
+        assert!(
+            !closed.iter().any(|(text, _)| text == "Folders"),
+            "a closed browser paints nothing"
+        );
+        app.folder.open = true;
+        let shown = app_frame(&mut app, &ctx, &mut frame, 0.1, Vec::new());
+        assert!(
+            shown.iter().any(|(text, _)| text == "Folders"),
+            "the open browser names itself"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|(text, _)| text.starts_with("Open Folder")),
+            "and offers the folder picker"
+        );
     }
 
     #[test]
