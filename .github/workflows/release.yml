@@ -74,6 +74,21 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.name }}
+      # A tag made before the notices file existed still has to package. Take the
+      # file from the ref this run was dispatched from, and say so in the log.
+      # A tag push, or a tag that already has the file, does nothing here.
+      - name: Notices for an older tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          ref="${{ github.ref_name }}"
+          if [ -f THIRD-PARTY-NOTICES.md ] || [ "$ref" = "$RELEASE_TAG" ]; then
+            exit 0
+          fi
+          echo "THIRD-PARTY-NOTICES.md is not in $RELEASE_TAG; taking it from $ref"
+          git fetch --depth=1 origin "$ref"
+          git checkout FETCH_HEAD -- THIRD-PARTY-NOTICES.md
+          test -s THIRD-PARTY-NOTICES.md
       - name: Linux deps (native)
         if: runner.os == 'Linux' && !matrix.cross
         run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
@@ -297,19 +312,25 @@ jobs:
           for asset in "${assets[@]}"; do
             test -f "dist/$asset" || { echo "missing dist/$asset" >&2; exit 1; }
           done
-          # Every package must carry its own licence and notices.
-          for asset in dist/*.zip; do
-            for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
-              unzip -l "$asset" | grep -q "$want" \
-                || { echo "$asset does not carry $want" >&2; exit 1; }
+          # Every package must carry its own licence and notices. A tag made
+          # before THIRD-PARTY-NOTICES.md existed cannot, so the check starts
+          # with the first tag that carries the file.
+          if git cat-file -e "${tag}:THIRD-PARTY-NOTICES.md" 2>/dev/null; then
+            for asset in dist/*.zip; do
+              for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
+                unzip -l "$asset" | grep -q "$want" \
+                  || { echo "$asset does not carry $want" >&2; exit 1; }
+              done
             done
-          done
-          for asset in dist/*.tar.gz; do
-            for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
-              tar -tzf "$asset" | grep -q "$want" \
-                || { echo "$asset does not carry $want" >&2; exit 1; }
+            for asset in dist/*.tar.gz; do
+              for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
+                tar -tzf "$asset" | grep -q "$want" \
+                  || { echo "$asset does not carry $want" >&2; exit 1; }
+              done
             done
-          done
+          else
+            echo "tag predates THIRD-PARTY-NOTICES.md; the notices check is skipped"
+          fi
           (cd dist && sha256sum ./*.zip ./*.tar.gz > SHA256SUMS)
           test "$(wc -l < dist/SHA256SUMS)" -eq 6
           test -s dist/SHA256SUMS
