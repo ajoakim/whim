@@ -1,0 +1,84 @@
+name: Bug report
+description: Tell us about a bug in Whim.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing Whim. The version, the OS and the file details make a
+        report much easier to reproduce. Help > About has a "Copy version" button
+        that copies the version and the build line.
+  - type: input
+    id: version
+    attributes:
+      label: Whim version
+      description: The version and renderer from About, or the output of `whim --version`.
+      placeholder: "0.1.0-rc.3 (glow)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: Name and version, for example "Windows 11 24H2" or "Ubuntu 22.04".
+      placeholder: Windows 11 24H2
+    validations:
+      required: true
+  - type: input
+    id: file
+    attributes:
+      label: File size and type
+      description: How big is the file, and what is it? "5 KB .md" and "18 GB .log" are both fine.
+      placeholder: 18 GB .log
+    validations:
+      required: false
+  - type: dropdown
+    id: view
+    attributes:
+      label: View in use
+      description: Where did the bug happen?
+      options:
+        - Text
+        - Hex
+        - Markdown
+        - CSV, TSV or Parquet table
+        - Search or Replace panel
+        - Tail mode
+        - Folder browser
+        - Settings
+        - Start-up or start with a file from the shell
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: What did you do, one step per line?
+      placeholder: |
+        1. Open a 18 GB .log file.
+        2. Jump to line 150000.
+        3. Scroll to the end.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: Add a screenshot if you can. If the window closed, say what came just before.
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Settings you changed, a recovery prompt, or a workaround you found.
+    validations:
+      required: false

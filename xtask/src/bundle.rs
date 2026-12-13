@@ -14,6 +14,18 @@ pub const ICON_FILE: &str = "whim.icns";
 
 const ICON_BYTES: &[u8] = include_bytes!("../../assets/icons/whim.icns");
 
+/// Licence and notice files that go in `Contents/Resources`, so the bundle
+/// carries the same terms as the Windows and Linux packages.
+const NOTICE_FILES: [(&str, &[u8]); 4] = [
+    ("LICENSE-APACHE", include_bytes!("../../LICENSE-APACHE")),
+    ("LICENSE-MIT", include_bytes!("../../LICENSE-MIT")),
+    (
+        "THIRD-PARTY-NOTICES.md",
+        include_bytes!("../../THIRD-PARTY-NOTICES.md"),
+    ),
+    ("OFL.txt", include_bytes!("../../assets/fonts/OFL.txt")),
+];
+
 const HELP: &str = "cargo xtask bundle-macos [--bin PATH] [--out DIR] [--version V]\n  Assembles an unsigned Whim.app bundle in DIR (default target/bundle).";
 
 /// Minimal XML text escaping for plist `<string>` values.
@@ -137,6 +149,9 @@ pub fn build_bundle(bin: &Path, out_dir: &Path, version: &str) -> std::io::Resul
     std::fs::write(contents.join("Info.plist"), info_plist(version))?;
     std::fs::write(contents.join("PkgInfo"), b"APPL????")?;
     std::fs::write(resources_dir.join(ICON_FILE), ICON_BYTES)?;
+    for (name, bytes) in NOTICE_FILES {
+        std::fs::write(resources_dir.join(name), bytes)?;
+    }
 
     Ok(app_dir)
 }
@@ -369,6 +384,14 @@ version = "8.8.8"
         let icon = app.join("Contents/Resources").join(ICON_FILE);
         assert_eq!(std::fs::read(&icon).unwrap(), ICON_BYTES);
         assert!(ICON_BYTES.starts_with(b"icns"));
+        for (name, bytes) in NOTICE_FILES {
+            let path = app.join("Contents/Resources").join(name);
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                bytes,
+                "{name} missing or wrong"
+            );
+        }
 
         #[cfg(unix)]
         {
