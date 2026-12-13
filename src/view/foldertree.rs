@@ -7,14 +7,24 @@
 use crate::open::display_name;
 use crate::theme;
 use eframe::egui::{self, Key, Modifiers, RichText};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 /// What one worker thread sends back: the rows of a folder, and a message when
 /// it could not read them. It has no error channel of its own: a thread that
 /// stops early is a broken channel, and the panel reports that too.
 type ReadResult = (Vec<Entry>, Option<String>);
+
+/// How many reads may run at the same time. A Refresh of a wide tree asks for
+/// many reads at once, so the rest wait in line instead of making a thread each.
+const MAX_READERS: usize = 8;
+
+/// How long a read may take before the panel stops waiting for it and says so.
+/// A dead network share can hold a read for minutes, and the tree must not show
+/// `Loading…` for the rest of the session.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Width the panel starts at, and the range its divider may drag it to.
 pub const DEFAULT_WIDTH: f32 = 240.0;
@@ -117,27 +127,39 @@ pub fn list_dir(dir: &Path) -> (Vec<Entry>, Option<String>) {
     (entries, None)
 }
 
-/// The rows of one folder, kept from the read that opened it.
-enum Listing {
-    /// The worker thread is still reading. The folder row is on screen, and the
-    /// rest of the tree keeps working.
-    Loading,
-    /// The read finished, with rows or with a message in place of them.
-    Ready {
-        entries: Vec<Entry>,
-        error: Option<String>,
-    },
+/// The rows of one folder, kept from the read that opened it. A folder with no
+/// listing is one whose rows are still on their way.
+struct Listing {
+    entries: Vec<Entry>,
+    error: Option<String>,
 }
 
+/// One read that is on its way, with the moment it started.
+struct Read {
+    rx: Receiver<ReadResult>,
+    started: Instant,
+}
+
+/// Where a folder's rows come from. It is a field and not a direct call, so a
+/// test can hold the rows back and let them land when it chooses.
+type Reader = Box<dyn Fn(PathBuf, egui::Context) -> Receiver<ReadResult>>;
+
 /// Reads one folder on a worker thread and hands the rows back over a channel,
-/// so the thread that draws the window never waits for the disk.
-fn start_read(dir: PathBuf) -> Receiver<ReadResult> {
+/// so the thread that draws the window never waits for the disk. The reader
+/// wakes the window itself, because a worker wake is not a window event.
+fn start_read(dir: PathBuf, ctx: egui::Context) -> Receiver<ReadResult> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        // A send that fails only means the panel dropped the request (a new
-        // root, or the panel closed), so the thread can stop at once.
-        let _ = tx.send(list_dir(&dir));
-    });
+    // A send that fails only means the panel dropped the request (a new root, a
+    // refresh, or the panel closed), so the thread can stop at once. A thread
+    // the OS refuses never sends, so its channel reports the stop instead.
+    let _ = std::thread::Builder::new()
+        .name("folder-read".to_owned())
+        .spawn(move || {
+            let rows = list_dir(&dir);
+            if tx.send(rows).is_ok() {
+                ctx.request_repaint();
+            }
+        });
     rx
 }
 
@@ -160,10 +182,14 @@ pub struct FolderBrowser {
     scroll_to_selected: bool,
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
+    /// The rows that have landed, by folder.
     listings: HashMap<PathBuf, Listing>,
-    /// Reads that are still running, by folder. A folder has a listing from the
-    /// moment it is asked for, so the row shows while its rows load.
-    pending: HashMap<PathBuf, Receiver<ReadResult>>,
+    /// Reads that are running, by folder, with the moment each one started.
+    reads: HashMap<PathBuf, Read>,
+    /// Folders that wait for a free reader, longest wait first.
+    waiting: VecDeque<PathBuf>,
+    /// Where the rows come from. A test swaps this to hold them back.
+    reader: Reader,
 }
 
 impl Default for FolderBrowser {
@@ -178,7 +204,9 @@ impl Default for FolderBrowser {
             root: None,
             expanded: HashSet::new(),
             listings: HashMap::new(),
-            pending: HashMap::new(),
+            reads: HashMap::new(),
+            waiting: VecDeque::new(),
+            reader: Box::new(start_read),
         }
     }
 }
@@ -196,11 +224,12 @@ impl FolderBrowser {
     /// Makes `dir` the root and starts reading it. The old tree is dropped, so a
     /// new folder never shows the rows of the one before it, and reads still
     /// running for the old tree are dropped with it.
-    pub fn set_root(&mut self, dir: PathBuf) {
+    pub fn set_root(&mut self, dir: PathBuf, ctx: &egui::Context) {
         self.listings.clear();
-        self.pending.clear();
+        self.reads.clear();
+        self.waiting.clear();
         self.expanded.clear();
-        self.request(&dir);
+        self.request(&dir, ctx);
         self.expanded.insert(dir.clone());
         self.root = Some(dir);
         self.open = true;
@@ -215,76 +244,143 @@ impl FolderBrowser {
         self.tree_keys = false;
     }
 
-    /// Starts a worker read of `dir`. A read already running for it is left
-    /// alone, and rows already on screen stay until the new ones land, so a
-    /// refresh never blanks a folder.
-    fn request(&mut self, dir: &Path) {
-        if self.pending.contains_key(dir) {
+    /// Starts a worker read of `dir`. A read that is still young is left alone,
+    /// and rows already on screen stay until the new ones land, so a read never
+    /// blanks a folder. A read that ran past its time is dropped, so a folder
+    /// that hung can be read again.
+    fn request(&mut self, dir: &Path, ctx: &egui::Context) {
+        if let Some(read) = self.reads.get(dir) {
+            if read.started.elapsed() < READ_TIMEOUT {
+                return;
+            }
+            // The reader has had long enough. Let a new one try.
+            self.reads.remove(dir);
+        }
+        if self.waiting.iter().any(|waiting| waiting == dir) {
             return;
         }
-        if !self.listings.contains_key(dir) {
-            self.listings.insert(dir.to_path_buf(), Listing::Loading);
+        if self.reads.len() >= MAX_READERS {
+            // Every reader is busy, so this folder takes its turn in the line.
+            self.waiting.push_back(dir.to_path_buf());
+            return;
         }
-        self.pending
-            .insert(dir.to_path_buf(), start_read(dir.to_path_buf()));
+        self.start(dir, ctx);
     }
 
-    /// Collects the reads that finished since the last frame. A read that never
-    /// reports back leaves a message in place of its rows.
-    fn poll(&mut self) {
+    /// Starts one read and keeps the channel it answers on.
+    fn start(&mut self, dir: &Path, ctx: &egui::Context) {
+        let rx = (self.reader)(dir.to_path_buf(), ctx.clone());
+        self.reads.insert(
+            dir.to_path_buf(),
+            Read {
+                rx,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    /// Drops any read of `dir` and starts another, so a Refresh reads the folder
+    /// again even while the last read still runs.
+    fn restart(&mut self, dir: &Path, ctx: &egui::Context) {
+        self.reads.remove(dir);
+        self.waiting.retain(|waiting| waiting != dir);
+        self.request(dir, ctx);
+    }
+
+    /// Takes the rows that arrived since the last frame, gives up on the reads
+    /// that took too long, and hands free readers to the folders in line.
+    fn poll(&mut self, ctx: &egui::Context) {
         let mut landed: Vec<(PathBuf, ReadResult)> = Vec::new();
-        let mut broken: Vec<PathBuf> = Vec::new();
-        for (dir, rx) in &self.pending {
-            match rx.try_recv() {
-                Ok(result) => landed.push((dir.clone(), result)),
+        let mut gone: Vec<PathBuf> = Vec::new();
+        for (dir, read) in &self.reads {
+            match read.rx.try_recv() {
+                Ok(result) => {
+                    landed.push((dir.clone(), result));
+                    gone.push(dir.clone());
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    // The thread never started, or it stopped before it sent.
+                    let error = format!("Can't read {}: the reader stopped", display_name(dir));
+                    landed.push((dir.clone(), (Vec::new(), Some(error))));
+                    gone.push(dir.clone());
+                    continue;
+                }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => broken.push(dir.clone()),
+            }
+            if read.started.elapsed() >= READ_TIMEOUT {
+                // A dead share can hold a read for minutes. The row says so, and
+                // a Refresh or a second click asks for the folder again.
+                let error = format!("Can't read {}: it took too long", display_name(dir));
+                landed.push((dir.clone(), (Vec::new(), Some(error))));
+                gone.push(dir.clone());
             }
         }
-        for dir in broken {
-            let error = Some(format!(
-                "Can't read {}: the reader stopped",
-                display_name(&dir)
-            ));
-            landed.push((dir, (Vec::new(), error)));
+        for dir in gone {
+            self.reads.remove(&dir);
         }
         for (dir, (entries, error)) in landed {
-            self.pending.remove(&dir);
-            self.listings.insert(dir, Listing::Ready { entries, error });
+            self.listings.insert(dir, Listing { entries, error });
+        }
+        while self.reads.len() < MAX_READERS {
+            let Some(dir) = self.waiting.pop_front() else {
+                break;
+            };
+            self.start(&dir, ctx);
         }
     }
 
-    /// Opens a closed folder (reading its rows) or closes an open one.
-    fn toggle(&mut self, dir: &Path) {
+    /// A folder's rows are on their way: a reader holds it, or it waits in line.
+    fn is_loading(&self, dir: &Path) -> bool {
+        self.reads.contains_key(dir) || self.waiting.iter().any(|waiting| waiting == dir)
+    }
+
+    /// A read is running or waiting for a free reader.
+    #[cfg(test)]
+    fn reads_pending(&self) -> bool {
+        !self.reads.is_empty() || !self.waiting.is_empty()
+    }
+
+    /// Opens a closed folder (reading its rows) or closes an open one. A folder
+    /// that showed a read error is read again when it opens.
+    fn toggle(&mut self, dir: &Path, ctx: &egui::Context) {
         if self.expanded.remove(dir) {
             return;
         }
         self.expanded.insert(dir.to_path_buf());
-        if !self.listings.contains_key(dir) {
-            self.request(dir);
+        let failed = self
+            .listings
+            .get(dir)
+            .is_some_and(|listing| listing.error.is_some());
+        if failed || !self.listings.contains_key(dir) {
+            self.request(dir, ctx);
         }
     }
 
     /// Reads every open folder again, so files made outside Whim appear.
-    fn refresh(&mut self) {
+    fn refresh(&mut self, ctx: &egui::Context) {
         let open: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         for dir in open {
-            self.request(&dir);
+            self.restart(&dir, ctx);
         }
     }
 
-    /// Waits until every running read has landed, for tests that need the rows
-    /// at once. It gives up after ten seconds, so a stuck read fails the test
+    /// Waits until every read has landed, for tests that need the rows at once.
+    /// It panics after ten seconds, so a read that never finishes fails the test
     /// instead of hanging it.
     #[cfg(test)]
-    fn wait_for_reads(&mut self) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !self.pending.is_empty() && std::time::Instant::now() < deadline {
-            self.poll();
-            if !self.pending.is_empty() {
-                std::thread::sleep(std::time::Duration::from_millis(1));
+    fn wait_for_reads(&mut self, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.reads_pending() && Instant::now() < deadline {
+            self.poll(ctx);
+            if self.reads_pending() {
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
+        assert!(
+            !self.reads_pending(),
+            "a folder read did not finish in ten seconds"
+        );
     }
 
     /// Draws the panel. The returned action is applied by the caller after the
@@ -333,7 +429,7 @@ impl FolderBrowser {
     /// The panel's own content: header, buttons, and the tree.
     fn content(&mut self, ui: &mut egui::Ui, active: Option<&Path>) -> FolderAction {
         // Rows that arrived since the last frame show at once.
-        self.poll();
+        self.poll(ui.ctx());
         let tree_area = ui.max_rect();
         let keys = self.tree_keys;
         let mut action = FolderAction::None;
@@ -403,13 +499,13 @@ impl FolderBrowser {
         self.scroll_to_selected = false;
         self.visible = std::mem::take(&mut frame.rows);
         if refresh {
-            self.refresh();
+            self.refresh(ui.ctx());
         }
         if let Some(path) = frame.open {
             action = FolderAction::Open(path);
         }
         for dir in frame.toggles {
-            self.toggle(&dir);
+            self.toggle(&dir, ui.ctx());
         }
         if let Some(path) = frame.clicked {
             // A click puts the cursor on that row and gives the tree the keys.
@@ -425,11 +521,13 @@ impl FolderBrowser {
             // A click outside the panel takes the keys back to the editor.
             self.tree_keys = false;
         }
-        // A worker wake is not a window event, so the panel asks for another
-        // frame while a read runs. A read started this frame counts too, so a
-        // click or a key that opens a folder always gets its rows drawn.
-        if !self.pending.is_empty() {
-            ui.ctx().request_repaint();
+        // A reader that lands wakes the window itself. Only a read that hangs
+        // needs a frame of its own, so the panel asks for the one where it gives
+        // up on the oldest read.
+        if let Some(oldest) = self.reads.values().map(|read| read.started).min() {
+            let waited = Instant::now().saturating_duration_since(oldest);
+            ui.ctx()
+                .request_repaint_after(READ_TIMEOUT.saturating_sub(waited));
         }
         action
     }
@@ -503,7 +601,7 @@ impl FolderBrowser {
             *action = FolderAction::Open(path);
         }
         for dir in toggles {
-            self.toggle(&dir);
+            self.toggle(&dir, ctx);
         }
         if self.selected.as_ref() != Some(&order[next].path) {
             self.scroll_to_selected = true;
@@ -536,24 +634,18 @@ impl FolderBrowser {
             return;
         }
         let Some(listing) = self.listings.get(dir) else {
+            // The rows are still on their way: the folder row is on screen and
+            // the rest of the tree keeps working until they land.
+            if self.is_loading(dir) {
+                note_row(ui, depth + 1, "Loading\u{2026}", theme::muted());
+            }
             return;
         };
-        let entries = match listing {
-            Listing::Loading => {
-                note_row(ui, depth + 1, "Loading\u{2026}", theme::muted());
-                return;
-            }
-            Listing::Ready {
-                error: Some(error), ..
-            } => {
-                note_row(ui, depth + 1, error, theme::destructive());
-                return;
-            }
-            Listing::Ready {
-                entries,
-                error: None,
-            } => entries,
-        };
+        if let Some(error) = &listing.error {
+            note_row(ui, depth + 1, error, theme::destructive());
+            return;
+        }
+        let entries = &listing.entries;
         if entries.is_empty() {
             note_row(ui, depth + 1, "(empty)", theme::muted());
         }
@@ -697,6 +789,7 @@ fn paint_arrow(ui: &egui::Ui, row: egui::Rect, left: f32, open: bool) {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+    use std::sync::{Arc, Mutex};
 
     /// Two folders and two files, made so that case and the folders-first rule
     /// both have something to sort.
@@ -712,8 +805,56 @@ mod tests {
     /// Sets the root and waits for its rows, because the read runs on a worker
     /// thread and the rows land a moment later.
     fn open_root(browser: &mut FolderBrowser, dir: &Path) {
-        browser.set_root(dir.to_path_buf());
-        browser.wait_for_reads();
+        let ctx = egui::Context::default();
+        browser.set_root(dir.to_path_buf(), &ctx);
+        browser.wait_for_reads(&ctx);
+    }
+
+    /// Opens or closes a folder from a test, with a context of its own.
+    fn toggle(browser: &mut FolderBrowser, dir: &Path) {
+        browser.toggle(dir, &egui::Context::default());
+    }
+
+    /// Reads every open folder again from a test.
+    fn refresh(browser: &mut FolderBrowser) {
+        browser.refresh(&egui::Context::default());
+    }
+
+    /// Waits for every read to land from a test.
+    fn wait(browser: &mut FolderBrowser) {
+        browser.wait_for_reads(&egui::Context::default());
+    }
+
+    /// The senders of a [`held_reader`], in the order the reads asked for them.
+    type Arms = Arc<Mutex<Vec<mpsc::Sender<ReadResult>>>>;
+
+    /// A reader in the test's hand: each request starts a read and keeps its
+    /// sender, so the test decides when the rows land.
+    fn held_reader() -> (Reader, Arms) {
+        let senders: Arms = Default::default();
+        let keep = senders.clone();
+        let reader: Reader = Box::new(move |_dir, _ctx| {
+            let (tx, rx) = mpsc::channel();
+            keep.lock().expect("the arms lock").push(tx);
+            rx
+        });
+        (reader, senders)
+    }
+
+    /// One file row, for a test that lands rows of its own.
+    fn file_row(name: &str) -> Entry {
+        Entry {
+            name: name.to_owned(),
+            path: PathBuf::from(name),
+            is_dir: false,
+        }
+    }
+
+    /// Lands `rows` on the read that request `n` started.
+    fn land(arms: &Arms, n: usize, rows: Vec<Entry>, error: Option<&str>) {
+        arms.lock().expect("the arms lock")[n]
+            .send((rows, error.map(str::to_owned)))
+            .expect("the read is still wanted");
     }
 
     #[test]
@@ -760,15 +901,15 @@ mod tests {
         open_root(&mut browser, folder.path());
         let child = folder.path().join("alpha");
         assert!(!browser.listings.contains_key(&child));
-        browser.toggle(&child);
-        browser.wait_for_reads();
+        toggle(&mut browser, &child);
+        wait(&mut browser);
         assert!(
             browser.expanded.contains(&child),
             "the first press opens it"
         );
         assert!(browser.listings.contains_key(&child), "and reads its rows");
-        browser.toggle(&child);
-        browser.wait_for_reads();
+        toggle(&mut browser, &child);
+        wait(&mut browser);
         assert!(
             !browser.expanded.contains(&child),
             "the second press closes it"
@@ -784,8 +925,8 @@ mod tests {
         let first = make_folder();
         let mut browser = FolderBrowser::default();
         open_root(&mut browser, first.path());
-        browser.toggle(&first.path().join("alpha"));
-        browser.wait_for_reads();
+        toggle(&mut browser, &first.path().join("alpha"));
+        wait(&mut browser);
         let second = make_folder();
         open_root(&mut browser, second.path());
         assert!(
@@ -801,12 +942,13 @@ mod tests {
         let mut browser = FolderBrowser::default();
         open_root(&mut browser, folder.path());
         folder.file("later.txt", b"x");
-        browser.refresh();
-        browser.wait_for_reads();
-        let Listing::Ready { entries, .. } = &browser.listings[folder.path()] else {
-            panic!("the rows arrive from the worker");
-        };
-        let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
+        refresh(&mut browser);
+        wait(&mut browser);
+        let names: Vec<&str> = browser.listings[folder.path()]
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
         assert!(names.contains(&"later.txt"), "a new file appears");
     }
 
@@ -814,16 +956,16 @@ mod tests {
     fn a_folder_row_shows_before_its_rows_are_read() {
         let folder = make_folder();
         // A read that has not landed yet: the folder is open, and its rows are
-        // still on their way.
+        // still on their way from the reader.
+        let (reader, arms) = held_reader();
+        let ctx = egui::Context::default();
         let mut browser = FolderBrowser {
-            root: Some(folder.path().to_path_buf()),
+            reader,
             ..Default::default()
         };
-        browser.expanded.insert(folder.path().to_path_buf());
-        browser
-            .listings
-            .insert(folder.path().to_path_buf(), Listing::Loading);
-        let ctx = egui::Context::default();
+        browser.set_root(folder.path().to_path_buf(), &ctx);
+        assert!(browser.is_loading(folder.path()), "the read is on its way");
+        assert!(browser.listings.is_empty(), "no rows have landed yet");
         draw_panel(&ctx, &mut browser);
         assert_eq!(
             browser.visible.len(),
@@ -835,35 +977,52 @@ mod tests {
             "and it is the open folder"
         );
         assert_eq!(browser.visible[0].path, folder.path(), "on that folder");
+        // The rows land, and the tree shows them under the folder row.
+        land(&arms, 0, vec![file_row("a.txt")], None);
+        browser.poll(&ctx);
+        draw_panel(&ctx, &mut browser);
+        assert_eq!(browser.visible.len(), 2, "the file joins the folder row");
     }
 
     #[test]
     fn a_worker_read_fills_the_rows_and_leaves_no_read_pending() {
         let folder = make_folder();
         let mut browser = FolderBrowser::default();
-        browser.set_root(folder.path().to_path_buf());
+        let ctx = egui::Context::default();
+        browser.set_root(folder.path().to_path_buf(), &ctx);
         // `set_root` returns at once: the rows are read off this thread.
         assert!(
-            matches!(browser.listings[folder.path()], Listing::Loading),
+            browser.is_loading(folder.path()),
             "the read runs on a worker thread"
         );
-        browser.wait_for_reads();
-        assert!(browser.pending.is_empty(), "the read finished");
-        let Listing::Ready { entries, error } = &browser.listings[folder.path()] else {
-            panic!("the rows arrive from the worker");
-        };
-        assert!(error.is_none(), "a readable folder has no message");
-        assert_eq!(entries.len(), 4, "two folders and two files");
+        assert!(browser.listings.is_empty(), "no rows yet");
+        browser.wait_for_reads(&ctx);
+        assert!(!browser.reads_pending(), "the read finished");
+        let listing = &browser.listings[folder.path()];
+        assert!(listing.error.is_none(), "a readable folder has no message");
+        assert_eq!(listing.entries.len(), 4, "two folders and two files");
     }
 
     #[test]
     fn a_read_from_the_old_tree_never_lands_in_the_new_one() {
         let first = make_folder();
         let second = make_folder();
-        let mut browser = FolderBrowser::default();
-        browser.set_root(first.path().to_path_buf());
-        browser.set_root(second.path().to_path_buf());
-        browser.wait_for_reads();
+        let (reader, arms) = held_reader();
+        let ctx = egui::Context::default();
+        let mut browser = FolderBrowser {
+            reader,
+            ..Default::default()
+        };
+        browser.set_root(first.path().to_path_buf(), &ctx);
+        browser.set_root(second.path().to_path_buf(), &ctx);
+        // The reader of the old tree sends after the new tree took over.
+        let late = arms.lock().expect("the arms lock")[0].send((vec![file_row("old.txt")], None));
+        assert!(
+            late.is_err(),
+            "the rows of the old tree have no place to land"
+        );
+        land(&arms, 1, Vec::new(), None);
+        browser.poll(&ctx);
         assert!(
             !browser.listings.contains_key(first.path()),
             "the rows of the old root are gone"
@@ -871,6 +1030,138 @@ mod tests {
         assert!(
             browser.listings.contains_key(second.path()),
             "the new root has its rows"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_stops_reports_a_message() {
+        let folder = make_folder();
+        // A reader whose thread never starts: the channel is closed at once.
+        let mut browser = FolderBrowser {
+            reader: Box::new(|_dir, _ctx| {
+                let (_tx, rx) = mpsc::channel();
+                rx
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        browser.set_root(folder.path().to_path_buf(), &ctx);
+        browser.poll(&ctx);
+        let error = browser.listings[folder.path()]
+            .error
+            .clone()
+            .expect("a message to show");
+        assert!(error.contains("the reader stopped"), "got {error}");
+    }
+
+    #[test]
+    fn a_refresh_keeps_the_rows_until_the_new_ones_land() {
+        let folder = make_folder();
+        let (reader, arms) = held_reader();
+        let ctx = egui::Context::default();
+        let mut browser = FolderBrowser {
+            reader,
+            ..Default::default()
+        };
+        browser.set_root(folder.path().to_path_buf(), &ctx);
+        land(&arms, 0, vec![file_row("before.txt")], None);
+        browser.poll(&ctx);
+        refresh(&mut browser);
+        assert!(
+            browser.is_loading(folder.path()),
+            "a new read is on its way"
+        );
+        assert_eq!(
+            browser.listings[folder.path()].entries.len(),
+            1,
+            "the old rows stay on screen while the new ones load"
+        );
+        land(&arms, 1, vec![file_row("after.txt")], None);
+        browser.poll(&ctx);
+        let names: Vec<&str> = browser.listings[folder.path()]
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["after.txt"], "the new rows replace them");
+    }
+
+    #[test]
+    fn a_read_that_takes_too_long_is_reported_and_can_be_asked_again() {
+        let folder = make_folder();
+        let (reader, arms) = held_reader();
+        let ctx = egui::Context::default();
+        let mut browser = FolderBrowser {
+            reader,
+            ..Default::default()
+        };
+        browser.set_root(folder.path().to_path_buf(), &ctx);
+        // Wind the read back past the timeout, so the test does not wait 30 s.
+        browser
+            .reads
+            .get_mut(folder.path())
+            .expect("a read is running")
+            .started = Instant::now()
+            .checked_sub(READ_TIMEOUT)
+            .expect("the clock can go back a few seconds");
+        browser.poll(&ctx);
+        let error = browser.listings[folder.path()]
+            .error
+            .clone()
+            .expect("a message to show");
+        assert!(error.contains("took too long"), "got {error}");
+        assert!(
+            !browser.is_loading(folder.path()),
+            "the panel stops waiting"
+        );
+        // A Refresh asks again, and this read lands.
+        refresh(&mut browser);
+        assert!(browser.is_loading(folder.path()), "a second read runs");
+        land(&arms, 1, vec![file_row("back.txt")], None);
+        browser.poll(&ctx);
+        assert!(
+            browser.listings[folder.path()].error.is_none(),
+            "the message is gone"
+        );
+    }
+
+    #[test]
+    fn a_wide_refresh_waits_its_turn_instead_of_making_a_thread_each() {
+        let (reader, arms) = held_reader();
+        let ctx = egui::Context::default();
+        let mut browser = FolderBrowser {
+            reader,
+            ..Default::default()
+        };
+        let dirs: Vec<PathBuf> = (0..MAX_READERS + 4)
+            .map(|n| PathBuf::from(format!("/folder{n}")))
+            .collect();
+        for dir in &dirs {
+            browser.request(dir, &ctx);
+        }
+        assert_eq!(
+            browser.reads.len(),
+            MAX_READERS,
+            "only so many reads run at once"
+        );
+        assert_eq!(browser.waiting.len(), 4, "the rest wait in line");
+        assert!(
+            browser.is_loading(&dirs[MAX_READERS]),
+            "a folder in line still counts as loading"
+        );
+        // A landing frees a reader, and the folder at the head of the line starts.
+        land(&arms, 0, Vec::new(), None);
+        browser.poll(&ctx);
+        assert_eq!(
+            browser.reads.len(),
+            MAX_READERS,
+            "the next folder takes the slot"
+        );
+        assert_eq!(browser.waiting.len(), 3, "three folders still wait");
+        assert_eq!(
+            arms.lock().expect("the arms lock").len(),
+            MAX_READERS + 1,
+            "one new read started"
         );
     }
 
@@ -1144,7 +1435,7 @@ mod tests {
 
         press_key(&ctx, &mut browser, egui::Key::ArrowRight);
         assert!(browser.expanded.contains(&src), "Right opens it");
-        browser.wait_for_reads();
+        wait(&mut browser);
         draw_panel(&ctx, &mut browser);
         press_key(&ctx, &mut browser, egui::Key::ArrowRight);
         assert_eq!(

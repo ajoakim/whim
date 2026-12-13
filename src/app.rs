@@ -3226,7 +3226,7 @@ impl WhimApp {
             self.folder_dialog = None;
             if let Some(dir) = picked {
                 self.last_dir = Some(dir.clone());
-                self.folder.set_root(dir);
+                self.folder.set_root(dir, ctx);
             }
         }
 
