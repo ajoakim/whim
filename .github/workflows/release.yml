@@ -136,10 +136,11 @@ jobs:
           if (!(Test-Path $bin)) { throw "missing $bin" }
           New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
           Copy-Item $bin "dist/$name/"
-          foreach ($f in @("LICENSE-APACHE", "LICENSE-MIT")) {
+          foreach ($f in @("LICENSE-APACHE", "LICENSE-MIT", "THIRD-PARTY-NOTICES.md")) {
             if (!(Test-Path $f)) { throw "missing $f" }
             Copy-Item $f "dist/$name/"
           }
+          Copy-Item "assets/fonts/OFL.txt" "dist/$name/OFL.txt"
           Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip" -Force
           if (!(Test-Path "dist/$name.zip")) { throw "zip was not created" }
       - name: Package (Linux)
@@ -160,7 +161,8 @@ jobs:
           install -m 0644 assets/whim.desktop "dist/$name/whim.desktop"
           install -m 0644 assets/icons/whim-256.png "dist/$name/whim-256.png"
           install -m 0644 assets/icons/whim-512.png "dist/$name/whim-512.png"
-          install -m 0644 LICENSE-APACHE LICENSE-MIT "dist/$name/"
+          install -m 0644 LICENSE-APACHE LICENSE-MIT THIRD-PARTY-NOTICES.md "dist/$name/"
+          install -m 0644 assets/fonts/OFL.txt "dist/$name/OFL.txt"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           test -s "dist/$name.tar.gz"
           tar -tzf "dist/$name.tar.gz" | grep -qx "$name/whim"
@@ -182,6 +184,72 @@ jobs:
           ditto -c -k --sequesterRsrc --keepParent "$app" \
             "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
           test -s "dist/whim-${RELEASE_TAG}-${{ matrix.name }}.zip"
+      # Start the packaged file, not just the build output. Linux x64 has Xvfb and
+      # Mesa, and the macOS runner starts a real window, so both open a file.
+      # The Windows VM has no GL driver, so the exe is started with --version and
+      # the version in its output is checked. linux-arm64 is cross-built and no
+      # arm64 runner is available here, so its archive is checked only.
+      - name: Smoke the packaged binary (Linux x64)
+        if: matrix.name == 'linux-x64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="whim-${RELEASE_TAG}-${{ matrix.name }}"
+          rm -rf smoke && mkdir -p smoke
+          tar -C smoke -xzf "dist/$name.tar.gz"
+          printf '# smoke\n\nhello\n' > smoke/notes.md
+          xvfb-run -a -s "-screen 0 1280x800x24 +extension GLX" \
+            "smoke/$name/whim" --bench --bench-exit-after 3 smoke/notes.md
+          "smoke/$name/whim" --version
+      - name: Smoke the packaged app (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="whim-${RELEASE_TAG}-${{ matrix.name }}"
+          rm -rf smoke && mkdir -p smoke
+          ditto -x -k "dist/$name.zip" smoke
+          bin="smoke/Whim.app/Contents/MacOS/whim"
+          test -x "$bin"
+          "$bin" --version
+          if [ "${{ matrix.name }}" = "macos-arm64" ]; then
+            printf '# smoke\n\nhello\n' > smoke/notes.md
+            "$bin" --bench --bench-exit-after 3 smoke/notes.md
+          fi
+      - name: Smoke the packaged binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "whim-$env:RELEASE_TAG-${{ matrix.name }}"
+          if (Test-Path smoke) { Remove-Item -Recurse -Force smoke }
+          Expand-Archive -Path "dist/$name.zip" -DestinationPath smoke
+          $exe = (Get-ChildItem -Recurse -Path smoke -Filter whim.exe | Select-Object -First 1)
+          if ($null -eq $exe) { throw "zip has no whim.exe" }
+          # The exe uses the windows subsystem, so a plain `& $exe --version`
+          # captures nothing in PowerShell. A redirected file handle is kept by
+          # attach_parent_console, so the line lands in the file.
+          $versionFile = Join-Path (Get-Location).Path "smoke/version.txt"
+          $p = Start-Process -FilePath $exe.FullName -ArgumentList '--version' `
+            -RedirectStandardOutput $versionFile -NoNewWindow -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "whim.exe --version exited $($p.ExitCode)" }
+          if (!(Test-Path $versionFile)) { throw "--version wrote no output" }
+          $out = (Get-Content $versionFile -Raw)
+          if (!$out) { throw "--version printed nothing" }
+          Write-Host $out.Trim()
+          $want = $env:RELEASE_TAG -replace '^v', ''
+          if ($out -notmatch [regex]::Escape($want)) {
+            throw "--version printed '$out', which does not name $want"
+          }
+      - name: Smoke the packaged file (Linux arm64, cross-built)
+        if: matrix.name == 'linux-arm64'
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="whim-${RELEASE_TAG}-${{ matrix.name }}"
+          test -s "dist/$name.tar.gz"
+          tar -tzf "dist/$name.tar.gz" | grep -qx "$name/whim"
+          echo "cross-built: no arm64 runner here, so this checks the archive only"
       # Only the archives: the staging folders under `dist/` must not reach the
       # draft job, or the checksums and the upload would pick up directories.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -228,6 +296,19 @@ jobs:
           )
           for asset in "${assets[@]}"; do
             test -f "dist/$asset" || { echo "missing dist/$asset" >&2; exit 1; }
+          done
+          # Every package must carry its own licence and notices.
+          for asset in dist/*.zip; do
+            for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
+              unzip -l "$asset" | grep -q "$want" \
+                || { echo "$asset does not carry $want" >&2; exit 1; }
+            done
+          done
+          for asset in dist/*.tar.gz; do
+            for want in LICENSE-MIT THIRD-PARTY-NOTICES.md OFL.txt; do
+              tar -tzf "$asset" | grep -q "$want" \
+                || { echo "$asset does not carry $want" >&2; exit 1; }
+            done
           done
           (cd dist && sha256sum ./*.zip ./*.tar.gz > SHA256SUMS)
           test "$(wc -l < dist/SHA256SUMS)" -eq 6
