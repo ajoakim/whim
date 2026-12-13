@@ -130,6 +130,77 @@ pub fn delimiter_for(name: &str, text: &str) -> u8 {
         .map_or(b',', |(index, _)| delimiters[index])
 }
 
+/// What one character means for the field text, according to the CSV quoting
+/// rule. It is the same answer for the parser and for the paging scanners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuoteStep {
+    /// Ordinary field text, or a character inside a quoted field.
+    Text,
+    /// A quote that opens a quoted field; it is not field text.
+    Opened,
+    /// A quote that closes the quoted field; it is not field text.
+    Closed,
+    /// The first of two quotes inside a quoted field. The caller skips the
+    /// second one and keeps a single quote as text.
+    Escaped,
+}
+
+/// The one place the CSV quoting rule lives.
+///
+/// A quote opens a quoted field only at the start of a field. Inside a quoted
+/// field, two quotes in a row are one quote and a single quote closes it. A
+/// delimiter, a line ending or a record end starts a new field. The parser steps
+/// this machine for every character, and the paging scanners do the same, so the
+/// rule cannot drift between them.
+#[derive(Clone, Copy, Debug)]
+struct Quotes {
+    in_quotes: bool,
+    at_field_start: bool,
+}
+
+impl Quotes {
+    fn new() -> Self {
+        Self {
+            in_quotes: false,
+            at_field_start: true,
+        }
+    }
+
+    /// True while a quoted field is open: a delimiter or line ending inside it is
+    /// field text, not a boundary.
+    fn quoted(self) -> bool {
+        self.in_quotes
+    }
+
+    /// Steps over one character. `peek` is the character after it, which decides
+    /// whether a quote inside a quoted field is escaped.
+    fn step(&mut self, ch: char, peek: Option<char>) -> QuoteStep {
+        if self.in_quotes {
+            if ch == '"' {
+                if peek == Some('"') {
+                    return QuoteStep::Escaped;
+                }
+                self.in_quotes = false;
+                self.at_field_start = false;
+                return QuoteStep::Closed;
+            }
+            return QuoteStep::Text;
+        }
+        if ch == '"' && self.at_field_start {
+            self.in_quotes = true;
+            return QuoteStep::Opened;
+        }
+        self.at_field_start = false;
+        QuoteStep::Text
+    }
+
+    /// A delimiter, a line ending or a record end starts a new field.
+    fn next_field(&mut self) {
+        self.in_quotes = false;
+        self.at_field_start = true;
+    }
+}
+
 /// Parses a fixed prefix of CSV/TSV text. The parser is intentionally lenient: malformed
 /// quoting never aborts the preview, it only marks the result truncated. `input_truncated`
 /// records that the caller supplied less than the whole file.
@@ -139,33 +210,33 @@ pub fn parse_csv(input: &str, delimiter: u8, input_truncated: bool) -> TableDoc 
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
-    let mut in_quotes = false;
+    let mut quotes = Quotes::new();
     let mut quoted_record = false;
     let mut columns_capped = false;
     let mut chars = input.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    push_cell_char(&mut field, '"', &mut truncated);
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                push_cell_char(&mut field, ch, &mut truncated);
+        let inside = quotes.quoted();
+        match quotes.step(ch, chars.peek().copied()) {
+            QuoteStep::Escaped => {
+                chars.next();
+                push_cell_char(&mut field, '"', &mut truncated);
+                continue;
             }
-            continue;
+            QuoteStep::Opened => {
+                quoted_record = true;
+                continue;
+            }
+            QuoteStep::Closed => continue,
+            QuoteStep::Text => {}
         }
-
-        if ch == '"' && field.is_empty() {
-            in_quotes = true;
-            quoted_record = true;
+        if inside {
+            push_cell_char(&mut field, ch, &mut truncated);
             continue;
         }
 
         if ch as u32 == u32::from(delimiter) {
+            quotes.next_field();
             push_csv_field(&mut row, &mut field, &mut truncated, &mut columns_capped);
             continue;
         }
@@ -174,6 +245,7 @@ pub fn parse_csv(input: &str, delimiter: u8, input_truncated: bool) -> TableDoc 
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 chars.next();
             }
+            quotes.next_field();
             if !(row.is_empty() && field.is_empty() && !quoted_record) {
                 push_csv_field(&mut row, &mut field, &mut truncated, &mut columns_capped);
                 records.push(std::mem::take(&mut row));
@@ -192,7 +264,7 @@ pub fn parse_csv(input: &str, delimiter: u8, input_truncated: bool) -> TableDoc 
         push_cell_char(&mut field, ch, &mut truncated);
     }
 
-    if in_quotes {
+    if quotes.quoted() {
         // An unterminated quote consumes the rest of the prefix; show what we have.
         truncated = true;
     }
@@ -246,74 +318,58 @@ pub fn parse_csv(input: &str, delimiter: u8, input_truncated: bool) -> TableDoc 
     }
 }
 
-/// Byte index just past the last record that ends inside `input`. A page is cut
-/// there, so the next page starts on a record and no row is split in two.
-/// Quoting follows the parser: a quote opens a quoted field only at its start.
-pub fn complete_records_len(input: &str) -> usize {
-    let mut in_quotes = false;
-    let mut at_field_start = true;
-    let mut end = 0usize;
+/// The byte end of each complete record in `input`, up to `limit` records.
+///
+/// This is the one walk over the text for paging. It steps the same [`Quotes`]
+/// machine as [`parse_csv`], so a page is cut where the parser would end a
+/// record. A `\n` inside a quoted field does not end a record; a `\r` starts a
+/// new field but is not counted as a record end, which matches the parser's
+/// `\r\n` handling.
+fn record_ends(input: &str, limit: Option<usize>) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut quotes = Quotes::new();
     let mut chars = input.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek().map(|(_, next)| *next) == Some('"') {
-                    chars.next();
-                } else {
-                    in_quotes = false;
+        let peek = chars.peek().map(|(_, next)| *next);
+        match quotes.step(ch, peek) {
+            QuoteStep::Escaped => {
+                chars.next();
+            }
+            QuoteStep::Opened | QuoteStep::Closed => {}
+            QuoteStep::Text if !quotes.quoted() => match ch {
+                '\n' => {
+                    ends.push(index + 1);
+                    quotes.next_field();
+                    if limit.is_some_and(|limit| ends.len() >= limit) {
+                        break;
+                    }
                 }
-            }
-            continue;
-        }
-        match ch {
-            '"' if at_field_start => in_quotes = true,
-            '\n' => {
-                end = index + 1;
-                at_field_start = true;
-            }
-            ',' | '\t' | ';' | '|' | '\r' => at_field_start = true,
-            _ => at_field_start = false,
+                '\r' => quotes.next_field(),
+                _ => {}
+            },
+            QuoteStep::Text => {}
         }
     }
-    end
+    ends
+}
+
+/// Byte index just past the last record that ends inside `input`. A page is cut
+/// there, so the next page starts on a record and no row is split in two.
+pub fn complete_records_len(input: &str) -> usize {
+    record_ends(input, None).last().copied().unwrap_or(0)
 }
 
 /// Byte index just past the `count`-th complete record in `input`, or 0 when the
 /// text holds fewer than `count` records. A page is cut here, so the rows beyond
 /// the cap stay for the next page instead of being skipped.
 pub fn records_end_after(input: &str, count: usize) -> usize {
-    if count == 0 {
-        return 0;
+    match count {
+        0 => 0,
+        count => record_ends(input, Some(count))
+            .get(count - 1)
+            .copied()
+            .unwrap_or(0),
     }
-    let mut in_quotes = false;
-    let mut at_field_start = true;
-    let mut seen = 0usize;
-    let mut chars = input.char_indices().peekable();
-    while let Some((index, ch)) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek().map(|(_, next)| *next) == Some('"') {
-                    chars.next();
-                } else {
-                    in_quotes = false;
-                }
-            }
-            continue;
-        }
-        match ch {
-            '"' if at_field_start => in_quotes = true,
-            '\n' => {
-                seen += 1;
-                at_field_start = true;
-                if seen == count {
-                    return index + 1;
-                }
-            }
-            ',' | '\t' | ';' | '|' | '\r' => at_field_start = true,
-            _ => at_field_start = false,
-        }
-    }
-    0
 }
 
 /// Parses a page that starts at a record boundary: the first record is a row,
@@ -942,6 +998,17 @@ mod tests {
             0,
             "fewer records than asked"
         );
+    }
+
+    #[test]
+    fn the_page_cut_agrees_with_the_parser_on_quotes() {
+        // A delimiter and a doubled quote inside a quoted field: the cut must
+        // land after the same records the parser builds fields for.
+        let input = "a,b\n\"x,\"\"y\",2\n3,4\n";
+        assert_eq!(complete_records_len(input), input.len());
+        let doc = parse_csv(input, b',', false);
+        assert_eq!(doc.rows.len(), 2);
+        assert_eq!(doc.rows[0], ["x,\"y", "2"]);
     }
 
     #[test]
