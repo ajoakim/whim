@@ -722,12 +722,18 @@ fn tree_row(
     response
 }
 
-/// A muted line under a folder, such as `(empty)` or a read error. It is not a
-/// row: nothing to open, so it takes no click.
+/// A muted line under a folder, such as `(empty)`, `Loading…` or a read error.
+/// It is not a row: nothing to open, so it takes no click. A long message wraps
+/// inside the panel, so the whole text is readable.
 fn note_row(ui: &mut egui::Ui, depth: usize, text: &str, color: egui::Color32) {
+    let indent = depth as f32 * INDENT + ARROW_W + ARROW_GAP;
+    // A horizontal layout gives its children as much width as they ask for, so
+    // the note is capped by hand or a long message runs past the panel edge.
+    let width = (ui.available_width() - indent).max(1.0);
     ui.horizontal(|ui| {
-        ui.add_space(depth as f32 * INDENT + ARROW_W + ARROW_GAP);
-        ui.label(RichText::new(text).size(11.0).color(color));
+        ui.add_space(indent);
+        ui.set_max_width(width);
+        ui.add(egui::Label::new(RichText::new(text).size(11.0).color(color)).wrap());
     });
 }
 
@@ -1162,6 +1168,39 @@ mod tests {
             arms.lock().expect("the arms lock").len(),
             MAX_READERS + 1,
             "one new read started"
+        );
+    }
+
+    #[test]
+    fn a_long_read_error_wraps_inside_the_panel() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(180.0, 300.0),
+            )),
+            ..Default::default()
+        };
+        let mut short = 0.0;
+        let mut long = 0.0;
+        let output = ctx.run_ui(input, |ui| {
+            let top = ui.min_rect().bottom();
+            note_row(ui, 1, "Access is denied", theme::destructive());
+            short = ui.min_rect().bottom() - top;
+            let top = ui.min_rect().bottom();
+            note_row(
+                ui,
+                1,
+                "Can't read System Volume Information: Access is denied (os error 5)",
+                theme::destructive(),
+            );
+            long = ui.min_rect().bottom() - top;
+        });
+        output.drop_without_applying_deltas();
+        assert!(short > 0.0, "the note takes a line, got {short}");
+        assert!(
+            long > short * 1.5,
+            "a long message takes more than one line, got {long} against {short}"
         );
     }
 
