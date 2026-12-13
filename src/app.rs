@@ -4743,6 +4743,19 @@ impl eframe::App for WhimApp {
                         // the opening and the closing of the submenu.
                         self.recent_probe
                             .frame(&ctx, &self.config.recent_paths, recent_open);
+                        ui.separator();
+                        let folder_lbl = checked_label(self.folder.open, "Folder Browser");
+                        if ui
+                            .add(egui::Button::new(folder_lbl))
+                            .on_hover_text(
+                                "Lists a folder on the left; click a file to open it in a tab",
+                            )
+                            .clicked()
+                        {
+                            self.folder.open = !self.folder.open;
+                            ui.close();
+                        }
+                        ui.separator();
                         let pending_table_edit = self
                             .active_tab()
                             .is_some_and(|t| t.markdown_table_states.has_pending_edit());
@@ -4981,18 +4994,6 @@ impl eframe::App for WhimApp {
                         }
                     });
                     ui.menu_button("View", |ui| {
-                        let folder_lbl = checked_label(self.folder.open, "Folder Browser");
-                        if ui
-                            .add(egui::Button::new(folder_lbl))
-                            .on_hover_text(
-                                "Lists a folder on the left; click a file to open it in a tab",
-                            )
-                            .clicked()
-                        {
-                            self.folder.open = !self.folder.open;
-                            ui.close();
-                        }
-                        ui.separator();
                         let has_doc = self.active_doc().is_some();
                         let (wrap_on, ln_on, hex_on, is_md, md_on, is_table, table_on) = self
                             .active_doc()
