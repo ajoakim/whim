@@ -30,7 +30,7 @@ use crate::status::{self, Status, StatusCtx, copy_size_text};
 use crate::table;
 use crate::theme;
 use crate::undo::EditOrigin;
-use crate::view::foldertree::{self, FolderAction, FolderBrowser};
+use crate::view::foldertree::{FolderAction, FolderBrowser};
 use crate::view::hexview::{self, HexEditIntent};
 use crate::view::searchpanel::{self, SearchAction, SearchPanelCtx, SearchState};
 use crate::view::textview::{TextEditIntent, TextViewCtx};
@@ -5903,15 +5903,20 @@ impl eframe::App for WhimApp {
             let active_path = self.active_doc().and_then(|doc| doc.path.clone());
             let folder = &mut self.folder;
             let mut folder_action = FolderAction::None;
+            // The panel owns its divider strip, so the width comes from the
+            // panel state and not from egui's own resize handle, which loses a
+            // press to the editor beside it.
             egui::Panel::left("folder_browser")
-                .resizable(true)
-                .default_size(foldertree::DEFAULT_WIDTH)
-                .min_size(foldertree::MIN_WIDTH)
-                .max_size(foldertree::MAX_WIDTH)
+                .exact_size(folder.width())
                 .frame(
                     egui::Frame::NONE
                         .fill(theme::secondary())
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                        .inner_margin(egui::Margin {
+                            left: 8,
+                            right: 2,
+                            top: 4,
+                            bottom: 4,
+                        }),
                 )
                 .show(ui, |ui| {
                     folder_action = folder.show(ui, active_path.as_deref());

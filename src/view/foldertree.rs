@@ -18,6 +18,18 @@ pub const MAX_WIDTH: f32 = 520.0;
 /// parent can only be opened by a click, but the cap keeps the walk bounded.
 const MAX_DEPTH: usize = 32;
 
+/// Width of the divider strip at the panel's right edge. The strip is part of
+/// the panel, so a drag on it never reaches the editor behind.
+pub const STRIP_W: f32 = 8.0;
+
+/// Left offset of each nesting level, and the width of the triangle before a
+/// folder name. Files leave the triangle space empty, so file names and folder
+/// names share one column at every level.
+const INDENT: f32 = 14.0;
+const ARROW_W: f32 = 12.0;
+/// Gap between the triangle and the name.
+const ARROW_GAP: f32 = 4.0;
+
 /// One row of a folder: a file or another folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -79,17 +91,35 @@ struct Listing {
 }
 
 /// State of the left panel: which folder is the root, which folders are open,
-/// and the rows read for each of them.
-#[derive(Default)]
+/// the rows read for each of them, and how wide the panel is.
 pub struct FolderBrowser {
     /// The panel is on screen. View > Folder Browser sets this.
     pub open: bool,
+    /// Width of the panel in points, set by a drag on the divider.
+    width: f32,
     root: Option<PathBuf>,
     expanded: HashSet<PathBuf>,
     listings: HashMap<PathBuf, Listing>,
 }
 
+impl Default for FolderBrowser {
+    fn default() -> Self {
+        Self {
+            open: false,
+            width: DEFAULT_WIDTH,
+            root: None,
+            expanded: HashSet::new(),
+            listings: HashMap::new(),
+        }
+    }
+}
+
 impl FolderBrowser {
+    /// Width the app gives the panel this frame, kept inside its range.
+    pub fn width(&self) -> f32 {
+        self.width.clamp(MIN_WIDTH, MAX_WIDTH)
+    }
+
     pub fn root(&self) -> Option<&Path> {
         self.root.as_deref()
     }
@@ -135,6 +165,48 @@ impl FolderBrowser {
     /// Draws the panel. The returned action is applied by the caller after the
     /// panel has laid out, so the panel never borrows the app's tab state.
     pub fn show(&mut self, ui: &mut egui::Ui, active: Option<&Path>) -> FolderAction {
+        // The divider is the last strip inside the panel. Drawing the content in
+        // a child ui keeps that strip free, so a press on it reaches the divider
+        // and not the editor that starts after the panel.
+        let full = ui.max_rect();
+        let divider =
+            egui::Rect::from_min_max(egui::pos2(full.right() - STRIP_W, full.top()), full.max);
+        let content =
+            egui::Rect::from_min_max(full.min, egui::pos2(full.right() - STRIP_W, full.bottom()));
+        let mut list = ui.new_child(egui::UiBuilder::new().max_rect(content));
+        let action = self.content(&mut list, active);
+        self.divider(ui, divider);
+        action
+    }
+
+    /// The divider strip: a visible line that drags the panel wider or narrower.
+    fn divider(&mut self, ui: &mut egui::Ui, strip: egui::Rect) {
+        let response = ui.interact(
+            strip,
+            ui.scope_id().with("folder_divider"),
+            egui::Sense::click_and_drag(),
+        );
+        if response.dragged() {
+            self.width = (self.width + response.drag_delta().x).clamp(MIN_WIDTH, MAX_WIDTH);
+        }
+        let hot = response.hovered() || response.dragged();
+        if hot {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let stroke = egui::Stroke::new(
+            if hot { 2.0 } else { 1.0 },
+            if hot {
+                theme::accent()
+            } else {
+                theme::separator()
+            },
+        );
+        ui.painter()
+            .vline(strip.left() + STRIP_W * 0.5, strip.y_range(), stroke);
+    }
+
+    /// The panel's own content: header, buttons, and the tree.
+    fn content(&mut self, ui: &mut egui::Ui, active: Option<&Path>) -> FolderAction {
         let mut action = FolderAction::None;
         let mut toggles: Vec<PathBuf> = Vec::new();
         let mut refresh = false;
@@ -172,9 +244,12 @@ impl FolderBrowser {
 
         match self.root.clone() {
             Some(root) => {
-                egui::ScrollArea::both()
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        // Rows are full-width and carry their own height, so the
+                        // tree does not need a gap between them.
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         self.tree(ui, &root, 0, active, &mut action, &mut toggles);
                     });
             }
@@ -209,15 +284,7 @@ impl FolderBrowser {
         toggles: &mut Vec<PathBuf>,
     ) {
         let expanded = self.expanded.contains(dir);
-        let clicked = ui
-            .horizontal(|ui| {
-                ui.add_space(depth as f32 * 12.0);
-                paint_arrow(ui, expanded);
-                ui.selectable_label(false, RichText::new(display_name(dir)).strong())
-                    .clicked()
-            })
-            .inner;
-        if clicked {
+        if tree_row(ui, depth, &display_name(dir), Some(expanded), false).clicked() {
             toggles.push(dir.to_path_buf());
         }
         if !expanded || depth >= MAX_DEPTH {
@@ -227,15 +294,9 @@ impl FolderBrowser {
             return;
         };
         if let Some(error) = &listing.error {
-            ui.horizontal(|ui| {
-                ui.add_space((depth as f32 + 1.0) * 12.0);
-                ui.label(RichText::new(error).size(11.0).color(theme::destructive()));
-            });
+            note_row(ui, depth + 1, error, theme::destructive());
         } else if listing.entries.is_empty() {
-            ui.horizontal(|ui| {
-                ui.add_space((depth as f32 + 1.0) * 12.0);
-                ui.label(RichText::new("(empty)").size(11.0).color(theme::muted()));
-            });
+            note_row(ui, depth + 1, "(empty)", theme::muted());
         }
         for entry in &listing.entries {
             if entry.is_dir {
@@ -243,24 +304,96 @@ impl FolderBrowser {
                 continue;
             }
             let selected = active.is_some_and(|path| path == entry.path);
-            let clicked = ui
-                .horizontal(|ui| {
-                    ui.add_space((depth as f32 + 1.0) * 12.0);
-                    ui.selectable_label(selected, RichText::new(&entry.name))
-                        .clicked()
-                })
-                .inner;
-            if clicked {
+            if tree_row(ui, depth + 1, &entry.name, None, selected).clicked() {
                 *action = FolderAction::Open(entry.path.clone());
             }
         }
     }
 }
 
-/// A small triangle: down when the folder is open, right when it is closed.
-fn paint_arrow(ui: &mut egui::Ui, open: bool) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
-    let centre = rect.center();
+/// One full-width row of the tree. The whole row answers a click, so a press on
+/// the triangle, on the name or on the empty space to its right all act.
+/// `arrow` is `Some(open)` for a folder and `None` for a file; a file leaves the
+/// triangle space empty, so both kinds share one name column.
+fn tree_row(
+    ui: &mut egui::Ui,
+    depth: usize,
+    name: &str,
+    arrow: Option<bool>,
+    selected: bool,
+) -> egui::Response {
+    let height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        if selected {
+            ui.painter().rect_filled(rect, 4.0, theme::selection());
+        } else if response.hovered() {
+            ui.painter()
+                .rect_filled(rect, 4.0, theme::selection_inactive());
+        }
+        if let Some(open) = arrow {
+            paint_arrow(ui, rect, name_left(rect, depth), open);
+        }
+        let left = name_left(rect, depth) + ARROW_W + ARROW_GAP;
+        let galley = ui.painter().layout_job(name_job(
+            ui,
+            name,
+            (rect.right() - left).max(0.0),
+            theme::text(),
+        ));
+        let pos = egui::pos2(left, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(pos, galley, theme::text());
+    }
+    response
+}
+
+/// A muted line under a folder, such as `(empty)` or a read error. It is not a
+/// row: nothing to open, so it takes no click.
+fn note_row(ui: &mut egui::Ui, depth: usize, text: &str, color: egui::Color32) {
+    ui.horizontal(|ui| {
+        ui.add_space(depth as f32 * INDENT + ARROW_W + ARROW_GAP);
+        ui.label(RichText::new(text).size(11.0).color(color));
+    });
+}
+
+/// Left edge of the triangle for `depth`.
+fn name_left(rect: egui::Rect, depth: usize) -> f32 {
+    rect.left() + depth as f32 * INDENT
+}
+
+/// One line of a row name. A name wider than `width` ends in an ellipsis, so a
+/// long name never runs past the panel edge or under the scrollbar.
+fn name_job(ui: &egui::Ui, name: &str, width: f32, color: egui::Color32) -> egui::text::LayoutJob {
+    let size = ui
+        .style()
+        .text_styles
+        .get(&egui::TextStyle::Body)
+        .map_or(14.0, |font| font.size);
+    let mut job = egui::text::LayoutJob::single_section(
+        name.to_owned(),
+        egui::TextFormat {
+            font_id: egui::FontId::proportional(size),
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('\u{2026}'),
+    };
+    job
+}
+
+/// A small triangle inside `row`: down when the folder is open, right when it is
+/// closed. It is part of the row, so the row's click covers it.
+fn paint_arrow(ui: &egui::Ui, row: egui::Rect, left: f32, open: bool) {
+    let centre = egui::pos2(left + ARROW_W * 0.5, row.center().y);
     let points = if open {
         vec![
             centre + egui::vec2(-4.0, -2.0),
@@ -388,6 +521,174 @@ mod tests {
         assert!(names.contains(&"later.txt"), "a new file appears");
     }
 
+    /// Draws one tree row headlessly and returns its rect and click state.
+    fn row_frame(ctx: &egui::Context, events: Vec<egui::Event>, time: f64) -> (egui::Rect, bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 120.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut clicked = false;
+        let mut rect = egui::Rect::NOTHING;
+        let output = ctx.run_ui(input, |ui| {
+            let response = tree_row(ui, 0, "folder", Some(false), false);
+            clicked = response.clicked();
+            rect = response.rect;
+        });
+        output.drop_without_applying_deltas();
+        (rect, clicked)
+    }
+
+    #[test]
+    fn a_click_on_the_empty_right_part_of_a_row_still_acts() {
+        let ctx = egui::Context::default();
+        let (rect, _) = row_frame(&ctx, Vec::new(), 0.0);
+        assert!(
+            rect.width() > 250.0,
+            "a row spans the panel, got {}",
+            rect.width()
+        );
+        // Far right of the row, well past the name and the triangle.
+        let point = egui::pos2(rect.right() - 3.0, rect.center().y);
+        let press = egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::default(),
+        };
+        row_frame(&ctx, vec![egui::Event::PointerMoved(point), press], 0.1);
+        let release = egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let (_, clicked) = row_frame(&ctx, vec![egui::Event::PointerMoved(point), release], 0.2);
+        assert!(clicked, "the right end of a row answers a click");
+    }
+
+    #[test]
+    fn a_long_name_stays_inside_its_row() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 120.0),
+            )),
+            ..Default::default()
+        };
+        let mut width = f32::INFINITY;
+        let mut rows = 0;
+        let output = ctx.run_ui(input, |ui| {
+            let job = name_job(
+                ui,
+                "a-very-long-folder-name-that-does-not-fit-in-the-panel",
+                90.0,
+                theme::text(),
+            );
+            let galley = ui.painter().layout_job(job);
+            width = galley.size().x;
+            rows = galley.rows.len();
+        });
+        assert!(width <= 90.5, "the name is cut to the row, got {width}");
+        assert_eq!(rows, 1, "a row shows one line");
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn files_and_folders_share_one_name_column() {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 20.0));
+        // A folder keeps the triangle space empty for a file, so both kinds of
+        // row put their name at the same x for a given depth.
+        for depth in 0..4 {
+            assert!(name_left(rect, depth) + ARROW_W + ARROW_GAP > name_left(rect, depth));
+            assert!(name_left(rect, depth + 1) > name_left(rect, depth));
+        }
+    }
+
+    /// Runs one headless frame that draws only the divider strip of `browser`.
+    fn divider_frame(
+        ctx: &egui::Context,
+        browser: &mut FolderBrowser,
+        events: Vec<egui::Event>,
+        time: f64,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(300.0, 200.0),
+            )),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let output = ctx.run_ui(input, |ui| {
+            let full = ui.max_rect();
+            let strip =
+                egui::Rect::from_min_max(egui::pos2(full.right() - STRIP_W, full.top()), full.max);
+            browser.divider(ui, strip);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn dragging_the_divider_strip_changes_the_width() {
+        let ctx = egui::Context::default();
+        let mut browser = FolderBrowser::default();
+        let start = DEFAULT_WIDTH;
+        assert_eq!(
+            browser.width(),
+            start,
+            "the panel starts at its default width"
+        );
+        let point = egui::pos2(300.0 - STRIP_W * 0.5, 100.0);
+        // egui needs one frame to know the strip, one to press, one to drag.
+        divider_frame(&ctx, &mut browser, Vec::new(), 0.0);
+        divider_frame(
+            &ctx,
+            &mut browser,
+            vec![
+                egui::Event::PointerMoved(point),
+                egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                },
+            ],
+            0.1,
+        );
+        divider_frame(
+            &ctx,
+            &mut browser,
+            vec![egui::Event::PointerMoved(point + egui::vec2(40.0, 0.0))],
+            0.2,
+        );
+        assert!(
+            browser.width() > start + 30.0,
+            "a drag widens the panel, got {}",
+            browser.width()
+        );
+    }
+
+    #[test]
+    fn the_width_stays_inside_its_range() {
+        let wide = FolderBrowser {
+            width: 10_000.0,
+            ..Default::default()
+        };
+        assert_eq!(wide.width(), MAX_WIDTH);
+        let narrow = FolderBrowser {
+            width: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(narrow.width(), MIN_WIDTH);
+    }
+
     #[test]
     fn the_panel_leaves_the_rest_of_the_window_to_the_editor() {
         let folder = make_folder();
@@ -405,12 +706,17 @@ mod tests {
         let mut panel_width = 0.0;
         let mut editor_left = 0.0;
         let output = ctx.run_ui(input, |ui| {
-            let response = egui::Panel::left("folder_browser_test").show(ui, |ui| {
-                action = browser.show(ui, None);
-            });
+            // The app sizes the panel from the browser's own width.
+            let response = egui::Panel::left("folder_browser_test")
+                .exact_size(browser.width())
+                .show(ui, |ui| {
+                    action = browser.show(ui, None);
+                });
             panel_width = response.response.rect.width();
             editor_left = ui.available_rect_before_wrap().left();
         });
+        let painted = !output.shapes.is_empty();
+        output.drop_without_applying_deltas();
         assert!(
             panel_width >= MIN_WIDTH,
             "the panel takes its starting width, got {panel_width}"
@@ -420,7 +726,6 @@ mod tests {
             "the editor starts where the panel ends"
         );
         assert_eq!(action, FolderAction::None, "no click, no action");
-        assert!(!output.shapes.is_empty(), "the panel paints");
-        output.drop_without_applying_deltas();
+        assert!(painted, "the panel paints");
     }
 }
