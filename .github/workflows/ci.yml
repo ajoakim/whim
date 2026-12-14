@@ -327,13 +327,25 @@ jobs:
         if: matrix.backend == 'wgpu'
         shell: bash
         run: cargo xtask check-size --label ${{ matrix.os }}-wgpu
+      # The software GL URL and hash live in one file, so this workflow and
+      # release.yml cannot pin different builds.
+      - name: Read the Mesa pin
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s .github/mesa.env
+          grep -v '^[[:space:]]*#' .github/mesa.env | grep -v '^[[:space:]]*$' >> "$GITHUB_ENV"
       - name: Install Mesa llvmpipe (Windows, glow)
         if: runner.os == 'Windows' && matrix.backend == 'glow'
         shell: pwsh
         run: |
-          # pal1000/mesa-dist-win 26.2.5, SHA-256 verified before extraction.
-          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.2.5/mesa3d-26.2.5-release-msvc.7z' -OutFile mesa.7z
-          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne '997123ef4ce8896204ab912d5b54f19372c487ff9835bcefafa2fca23b8953c2') { throw 'mesa hash mismatch' }
+          # pal1000/mesa-dist-win, pinned in .github/mesa.env, hash checked before extraction.
+          if (!$env:MESA_URL -or !$env:MESA_SHA256) {
+            throw 'the Mesa pin is empty; check .github/mesa.env'
+          }
+          Invoke-WebRequest -Uri $env:MESA_URL -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw 'mesa hash mismatch' }
           7z x mesa.7z -omesa
           7z l mesa.7z | Select-String 'x64'
           Copy-Item mesa/x64/opengl32.dll target/release/

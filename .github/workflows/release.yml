@@ -231,6 +231,15 @@ jobs:
             printf '# smoke\n\nhello\n' > smoke/notes.md
             "$bin" --bench --bench-exit-after 3 smoke/notes.md
           fi
+      # The software GL URL and hash live in one file, so this workflow and
+      # ci.yml cannot pin different builds.
+      - name: Read the Mesa pin
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s .github/mesa.env
+          grep -v '^[[:space:]]*#' .github/mesa.env | grep -v '^[[:space:]]*$' >> "$GITHUB_ENV"
       - name: Smoke the packaged binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -264,10 +273,13 @@ jobs:
             Write-Host "no software GL for ${{ matrix.name }} here; the app is not started"
             exit 0
           }
-          # Same software GL as the gate job in ci.yml: Mesa llvmpipe, checked
-          # against its SHA-256, with the DLLs next to the exe.
-          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.2.5/mesa3d-26.2.5-release-msvc.7z' -OutFile mesa.7z
-          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne '997123ef4ce8896204ab912d5b54f19372c487ff9835bcefafa2fca23b8953c2') { throw 'mesa hash mismatch' }
+          # Same software GL as the gate job in ci.yml, from the pin in
+          # .github/mesa.env, with the DLLs next to the exe.
+          if (!$env:MESA_URL -or !$env:MESA_SHA256) {
+            throw 'the Mesa pin is empty; check .github/mesa.env'
+          }
+          Invoke-WebRequest -Uri $env:MESA_URL -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne $env:MESA_SHA256) { throw 'mesa hash mismatch' }
           7z x mesa.7z -omesa | Out-Null
           Copy-Item mesa/x64/opengl32.dll $exe.Directory.FullName
           Copy-Item mesa/x64/libgallium_wgl.dll $exe.Directory.FullName
