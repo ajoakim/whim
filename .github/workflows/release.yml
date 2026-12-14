@@ -256,6 +256,45 @@ jobs:
           if ($out -notmatch [regex]::Escape($want)) {
             throw "--version printed '$out', which does not name $want"
           }
+
+          # The version line only proves the exe runs. Start it as an app too, so
+          # a package that cannot open a window fails the release. The software GL
+          # below is an x64 build, so the arm64 runner stays on the version line.
+          if ('${{ matrix.name }}' -ne 'windows-x64') {
+            Write-Host "no software GL for ${{ matrix.name }} here; the app is not started"
+            exit 0
+          }
+          # Same software GL as the gate job in ci.yml: Mesa llvmpipe, checked
+          # against its SHA-256, with the DLLs next to the exe.
+          Invoke-WebRequest -Uri 'https://github.com/pal1000/mesa-dist-win/releases/download/26.2.5/mesa3d-26.2.5-release-msvc.7z' -OutFile mesa.7z
+          if ((Get-FileHash mesa.7z -Algorithm SHA256).Hash -ne '997123ef4ce8896204ab912d5b54f19372c487ff9835bcefafa2fca23b8953c2') { throw 'mesa hash mismatch' }
+          7z x mesa.7z -omesa | Out-Null
+          Copy-Item mesa/x64/opengl32.dll $exe.Directory.FullName
+          Copy-Item mesa/x64/libgallium_wgl.dll $exe.Directory.FullName
+          if (Test-Path mesa/x64/libglapi.dll) { Copy-Item mesa/x64/libglapi.dll $exe.Directory.FullName }
+
+          # --bench prints backend, startup_ms and first_frame_unix_us once the
+          # second frame is on screen. Missing lines mean the window never drew.
+          $notes = Join-Path (Get-Location).Path 'smoke/notes.md'
+          Set-Content -Path $notes -Value "# smoke`n`nhello`n"
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $benchOut = Join-Path (Get-Location).Path 'smoke/bench.out'
+          $benchErr = Join-Path (Get-Location).Path 'smoke/bench.err'
+          $p = Start-Process -FilePath $exe.FullName `
+            -ArgumentList @('--bench', '--bench-exit-after', '5', "`"$notes`"") `
+            -RedirectStandardOutput $benchOut -RedirectStandardError $benchErr -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'whim.exe --bench did not exit in 120 s' }
+          if ($p.ExitCode -ne 0) {
+            if (Test-Path $benchErr) { Get-Content $benchErr }
+            throw "whim.exe --bench exited $($p.ExitCode)"
+          }
+          $lines = Get-Content $benchOut
+          $lines | Select-Object -First 20 | ForEach-Object { Write-Host $_ }
+          foreach ($need in @('backend=glow', 'startup_ms=', 'first_frame_unix_us=')) {
+            if (!($lines | Select-String -SimpleMatch $need)) {
+              throw "no '$need' in the bench output, so the window did not draw"
+            }
+          }
       - name: Smoke the packaged file (Linux arm64, cross-built)
         if: matrix.name == 'linux-arm64'
         shell: bash
