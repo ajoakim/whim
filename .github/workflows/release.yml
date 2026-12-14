@@ -74,21 +74,27 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.name }}
-      # A tag made before the notices file existed still has to package. Take the
-      # file from the ref this run was dispatched from, and say so in the log.
-      # A tag push, or a tag that already has the file, does nothing here.
-      - name: Notices for an older tag
+      # A tag made before these files existed still has to build and package.
+      # Take what the tag lacks from the ref this run was dispatched from, and
+      # say so in the log. A new tag, or a tag push, does nothing here.
+      - name: Support files for an older tag
         shell: bash
         run: |
           set -euo pipefail
           ref="${{ github.ref_name }}"
-          if [ -f THIRD-PARTY-NOTICES.md ] || [ "$ref" = "$RELEASE_TAG" ]; then
+          missing=""
+          for f in THIRD-PARTY-NOTICES.md .github/mesa.env; do
+            [ -f "$f" ] || missing="$missing $f"
+          done
+          if [ -z "$missing" ] || [ "$ref" = "$RELEASE_TAG" ]; then
             exit 0
           fi
-          echo "THIRD-PARTY-NOTICES.md is not in $RELEASE_TAG; taking it from $ref"
+          echo "$RELEASE_TAG has no${missing}; taking them from $ref"
           git fetch --depth=1 origin "$ref"
-          git checkout FETCH_HEAD -- THIRD-PARTY-NOTICES.md
-          test -s THIRD-PARTY-NOTICES.md
+          for f in $missing; do
+            git checkout FETCH_HEAD -- "$f"
+            test -s "$f"
+          done
       - name: Linux deps (native)
         if: runner.os == 'Linux' && !matrix.cross
         run: sudo apt-get update && sudo apt-get install -y $LINUX_GL_DEPS
@@ -238,7 +244,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test -s .github/mesa.env
+          test -s .github/mesa.env \
+            || { echo "no .github/mesa.env in this tree" >&2; exit 1; }
           grep -v '^[[:space:]]*#' .github/mesa.env | grep -v '^[[:space:]]*$' >> "$GITHUB_ENV"
       - name: Smoke the packaged binary (Windows)
         if: runner.os == 'Windows'
